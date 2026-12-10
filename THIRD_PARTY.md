@@ -158,3 +158,16 @@ The list is defined in `Core/FilterListCatalog.swift`. Update or inspect them fr
 ## Screensaver effects
 
 The screensaver effects in `Core/ScreensaverEffects.swift` are a Swift reimplementation in the style of [TerminalTextEffects](https://github.com/ChrisBuilds/terminaltexteffects) (tte), which Omarchy's screensaver runs. No tte code is included. Some default character sets and timings follow tte's effect defaults (rain, matrix, decrypt, wave and beam). tte is published under the MIT license: Copyright (c) 2023 ChrisBuilds. The MIT permission notice and disclaimer are the same as the Omarchy notice at the top of this file.
+
+## Workspace hover preview
+
+OPad's Waybar workspace hover preview (`shared/opad-core/src/workspace_preview.rs`, `App/WorkspacePreviewPopup.swift`) is inspired by [omarchy-spaces](https://github.com/tornikegomareli/omarchy-spaces) by Tornike Gomareli. No code from `omarchy-spaces` is included; the cross-platform layout engine and live-thumbnail popup are implemented from scratch for OPad under its MIT license.
+
+## Android terminal, SSH, and local Linux runtime
+
+The Android build (`android/`) uses the following open-source components under their own licenses:
+
+- **[xterm.js](https://github.com/xtermjs/xterm.js)** and **@xterm/addon-fit** — MIT License (bundled in `android/app/src/main/assets/terminal/` with `XTERM-LICENSE` and `FIT-LICENSE`).
+- **[mwiede/jsch](https://github.com/mwiede/jsch)** — BSD-3-Clause License (SSH2 PTY transport).
+- **[Apache Commons Compress](https://commons.apache.org/proper/commons-compress/)** — Apache License 2.0 (streaming Arch Linux ARM rootfs extraction).
+- **[Termux PRoot](https://github.com/termux/proot)** (`v5.1.107.96`) — GPL-2.0 License, plus Termux `libtalloc` (LGPL-3.0) and `libandroid-shmem` (Apache-2.0), built reproducibly from upstream source via `scripts/fetch-android-proot.sh`.

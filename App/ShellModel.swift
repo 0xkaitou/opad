@@ -108,6 +108,7 @@ struct TileContext: Equatable {
     /// Bar tray drawer (the ‹ chevron) holding OPad's extra controls.
     @Published var trayExpanded = false
     @Published var pendingSSHConfigImport = false
+    var pendingSetupTUITile: UUID? = nil
     @Published var widgetTooltip: WaybarTooltipState?
     @Published var showsHeaders: Bool = {
         let defaults = UserDefaults.standard
@@ -160,6 +161,9 @@ struct TileContext: Equatable {
     let fileServer = FileServerController()
     let control = ControlController()
     let clipboard = ClipboardHistoryStore.shared
+    let pluginStore = PluginStoreController()
+    let workspaceSnapshots = WorkspaceSnapshotCache()
+    let workspaceHover = WorkspaceHoverController()
     private var toastExpiry: Task<Void,Never>?
     var hardwarePanel = false
     func bell(_ tile: UUID) {
@@ -1230,7 +1234,7 @@ struct TileContext: Equatable {
             }
             if GuestFocus.ends(action) { desk.guest = nil; desk.uncoverFocus(in: area) }
         }
-        if action == "Omarchy Menu" || action == "Clipboard" || PickerPanels.names.contains(action) { hardwarePanel = hardware }
+        if action == "Omarchy Menu" || action == "Clipboard" || action == "Plugin Store" || PickerPanels.names.contains(action) { hardwarePanel = hardware }
         if action == "Themes" || action == "Backgrounds" || action == "AppGrid" || action == "Omarchy Menu" { Theme.refresh() }
         if action == "terminal-escape", let tile = currentTile {
             if dictation.state.isListening { dictation.stopAndCommit(); return }
@@ -1330,9 +1334,19 @@ struct TileContext: Equatable {
             return
         }
         if action.hasPrefix("ws"), let num = Int(action.dropFirst(2)), (1...9).contains(num) {
-            // R22h w-G4: a workspace switch ends the guest focus (it used to come back on return).
-            // R22j w-J1: arriving with the workspace's focus on a window hidden under a pinned pop-out moves it off.
-            flushNotes(); desk.guest = nil; desk.active = num-1; desk.uncoverFocus(in: area); dismiss(); return
+            switchWorkspace(to: num - 1)
+            return
+        }
+        if action.hasPrefix("workspace-preview-"), let num = Int(action.dropFirst("workspace-preview-".count)), (1...9).contains(num) {
+            if workspacePreviewEnabled, desk.spaces[num - 1].root != nil {
+                dismiss()
+                workspaceHover.showImmediately(num - 1)
+            }
+            return
+        }
+        if action == "workspace-preview-dismiss" {
+            workspaceHover.dismissImmediately()
+            return
         }
         if action == "scratchpad" { desk.toggleScratchpad(defaultHost: config.hosts?.first?.id); dismiss(); return }
         if action == "move-scratchpad" {
@@ -1382,6 +1396,7 @@ struct TileContext: Equatable {
         switch action {
         case "Settings / Hosts":
             if let settings = desk.current.root?.layout(in:area).first(where:{ $0.0.kind == .settings }) { desk.scratchpad?.visible = false; desk.current.focus = settings.0.id; dismiss() } else { open(.settings) }
+        case "setup-tui": openSetupTUI()
         case "terminal": if (config.hosts?.count ?? 0) > 1 { panel = "Connect" } else { open(.terminal, config.hosts?.first?.id) }
         case "web": open(.web)
         case PrivateBrowsing.action: place(PrivateBrowsing.tile(), overflow: false)
@@ -1405,6 +1420,9 @@ struct TileContext: Equatable {
                 CaptureAnnotate.removeUnderlay(for: tile, in: documents)
             }
             desk.current.close()
+            if desk.current.root == nil {
+                workspaceSnapshots.invalidate(workspace: desk.active)
+            }
             desk.current.pruneFloating()
         case "tile-private":
             togglePrivate()
@@ -2737,6 +2755,9 @@ final class ShellApp: UIResponder, UIApplicationDelegate {
         ContentBlockerStore.shared.prepare()
         return true
     }
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        ProcessInfo.processInfo.environment["OPAD_PARITY_LANDSCAPE"] == "1" ? .landscapeRight : .all
+    }
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: connectingSceneSession.role == .windowApplication ? "Tablet" : "External monitor", sessionRole: connectingSceneSession.role)
         config.delegateClass = ShellScene.self
@@ -2752,6 +2773,10 @@ final class ShellScene: UIResponder, UIWindowSceneDelegate {
     }
     func sceneDidBecomeActive(_ scene: UIScene) {
         WaybarPower.shared.sceneActive(scene, true)
+        if ProcessInfo.processInfo.environment["OPAD_PARITY_LANDSCAPE"] == "1",
+           let windowScene = scene as? UIWindowScene {
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+        }
     }
     func sceneDidEnterBackground(_ scene: UIScene) {
         WaybarPower.shared.sceneActive(scene, false)

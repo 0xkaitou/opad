@@ -14,3 +14,9 @@ local/
 Vendor/libtailscale.xcframework/
 Vendor/*.xcframework/
 scripts/private-patterns.local
+shared/opad-core/target/
+shared/opad-core/generated/android/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

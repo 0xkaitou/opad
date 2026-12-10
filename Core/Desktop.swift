@@ -314,6 +314,11 @@ struct WMPreferences: Codable, Equatable {
 struct PointerPreferences: Codable { var followFocus: Bool? }
 /// `"discovery": { "bonjour": false }` turns off the Nearby LAN hosts list (kiosks, demo films).
 struct DiscoveryConfig: Codable, Equatable { var bonjour: Bool? }
+struct PluginsConfig: Codable, Equatable {
+    var installed: [String]?
+    var workspacePreviewEnabled: Bool?
+    var emojiShortcodesEnabled: Bool?
+}
 struct Config: Codable {
     var wm: WMPreferences?
     var font: FontPreferences?
@@ -328,6 +333,7 @@ struct Config: Codable {
     var removedWebApps: [String]?
     var removedTUIApps: [String]?
     var widgets: WidgetsConfig?
+    var plugins: PluginsConfig?
     var menu: OmarchyMenuExtension?
     var tailscale: TailscaleConfig?
     var tailnet: TailscaleConfig?

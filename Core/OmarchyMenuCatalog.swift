@@ -184,6 +184,8 @@ enum OmarchyMenuAction: Equatable {
     case openSettings
     case importSSHConfig
     case runSetupAgain
+    /// Opens the interactive ANSI Setup & Permissions Checklist inside Terminal.
+    case openSetupTUI
     /// Types the OPad setup prompt into a connected SSH terminal (no Enter), or copies it.
     case sendAgentSetupPrompt
     case omarchySync(OmarchySyncStep)
@@ -198,6 +200,7 @@ enum OmarchyMenuAction: Equatable {
     case toggleBarHidden(hide: Bool)
     case toggleTelemetry
     case toggleWaybarImport
+    case toggleWorkspacePreview
     case toggleScratchpad
     case toggleMonocle
     case toggleFullscreen
@@ -313,6 +316,7 @@ struct OmarchyMenuContext {
     var focusedTilePrivate: Bool? = nil
     var customWidgets: [WaybarWidgetDefinition]
     var extensions: OmarchyMenuExtension?
+    var workspacePreviewEnabled: Bool = true
 }
 
 /// Builds the exact upstream `quattro` root `'Go'` hierarchy (Section 13.2).
@@ -490,6 +494,8 @@ enum OmarchyMenuCatalog {
             OmarchyMenuItem(id: "setup.keyboard.cmdOption", icon: "󰌌", label: "Command + Option", description: "⌘⌥ as Super", checked: context.leader == .cmdOption, action: .setLeader(.cmdOption))
         ]
         var pluginChildren: [OmarchyMenuItem] = [
+            OmarchyMenuItem(id: "setup.plugins.store", icon: "󰏗", label: "Browse Store", description: "Themes, widgets & web apps", aliases: ["plugin", "store", "plugins", "marketplace"], action: .openPanel("Plugin Store")),
+            OmarchyMenuItem(id: "setup.plugins.workspace-preview", icon: "󰖯", label: "Workspace Hover Preview", aliases: ["hover", "preview", "spaces"], checked: context.workspacePreviewEnabled, action: .toggleWorkspacePreview),
             OmarchyMenuItem(id: "setup.plugins.telemetry", icon: "󰍛", label: "Host Stats", checked: context.telemetryEnabled, action: .toggleTelemetry),
             OmarchyMenuItem(id: "setup.plugins.waybar", icon: "󰒓", label: "Import Host Waybar", checked: context.waybarImportEnabled, action: .toggleWaybarImport)
         ]
@@ -554,12 +560,14 @@ enum OmarchyMenuCatalog {
             ]),
             OmarchyMenuItem(id: "setup.sendAgentPrompt", icon: "󰚩", label: "Send OPad Setup to Agent", description: "Claude Code / Codex / OpenCode",
                             aliases: ["agent", "claude", "codex", "opencode", "prompt", "onboarding", "setup"], action: .sendAgentSetupPrompt),
+            OmarchyMenuItem(id: "setup.tuiChecklist", icon: "󰄬", label: "Setup Checklist (TUI)", description: "Permissions, keyboard & Guided Access", aliases: ["/setup", "/opad", "setup", "permissions", "checklist", "tui", "wizard"], action: .openSetupTUI),
             OmarchyMenuItem(id: "setup.again", icon: "󰑐", label: "Run setup again", aliases: ["onboarding"], action: .runSetupAgain)
         ]
         setupChildren.append(contentsOf: extraItems(for: "Setup"))
 
         // 6. Install (Web App, TUI)
         var installChildren: [OmarchyMenuItem] = [
+            OmarchyMenuItem(id: "install.plugin-store", icon: "󰏗", label: "Plugin Store", description: "Themes, widgets & web apps", aliases: ["plugin", "store", "plugins", "themes", "widgets"], action: .openPanel("Plugin Store")),
             OmarchyMenuItem(id: "install.webapp", icon: "󰖟", label: "Web App", description: "Add web app to omarchy-pad.json", action: .promptInstallWebApp),
             OmarchyMenuItem(id: "install.tui", icon: "󰞷", label: "TUI", description: "Add TUI app to omarchy-pad.json", action: .promptInstallTUI)
         ]

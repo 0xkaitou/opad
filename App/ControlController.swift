@@ -76,7 +76,7 @@ import UIKit
                     "sceneCount": UIApplication.shared.connectedScenes.count, "idleTimerDisabled": UIApplication.shared.isIdleTimerDisabled,
                     "brightness": Double(UIScreen.main.brightness), "locked": wm.lock.isLocked, "theme": wm.desk.theme]
         case .switchWorkspace(let n):
-            wm.desk.active = n - 1
+            wm.switchWorkspace(to: n - 1)
             return ["ok": true, "workspace": n]
         case .openURL(let url):
             return wm.open(.web, url) != nil ? ["ok": true] : ["ok": false, "error": "no room"]
@@ -98,7 +98,8 @@ import UIKit
         case .wake:
             return ["ok": true, "screensaver": wm.screensaver.isActive]
         case .runPaletteAction(let action):
-            guard KeybindingsCatalog.entries(leader: wm.config.wm?.leader ?? .option).contains(where: { $0.action == action }) || BarPanelKind(rawValue: action) != nil || action.hasPrefix("web-") else { return ["ok": false, "error": "unknown action"] }
+            let pluginOrPreview = action == "Plugin Store" || action == "setup-tui" || action == "workspace-preview-dismiss" || (action.hasPrefix("workspace-preview-") && Int(action.dropFirst("workspace-preview-".count)).map((1...9).contains) == true)
+            guard pluginOrPreview || KeybindingsCatalog.entries(leader: wm.config.wm?.leader ?? .option).contains(where: { $0.action == action }) || BarPanelKind(rawValue: action) != nil || action.hasPrefix("web-") else { return ["ok": false, "error": "unknown action"] }
             wm.run(action)
             return ["ok": true]
         }

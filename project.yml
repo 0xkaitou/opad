@@ -10,6 +10,7 @@ settings:
   OPAD_TSNET: "NO"
   "OPAD_TSNET_SLICE[sdk=iphoneos*]": "ios-arm64"
   "OPAD_TSNET_SLICE[sdk=iphonesimulator*]": "ios-arm64-simulator"
+  "EXCLUDED_ARCHS[sdk=iphonesimulator*]": "x86_64"
   OPAD_TSNET_SWIFT_FLAG_YES: "-DOPAD_TSNET -I$(PROJECT_DIR)/Vendor/libtailscale.xcframework/$(OPAD_TSNET_SLICE)/Headers"
   OPAD_TSNET_LDFLAGS_YES: "-L$(PROJECT_DIR)/Vendor/libtailscale.xcframework/$(OPAD_TSNET_SLICE) -ltailscale -lresolv"
   OTHER_SWIFT_FLAGS: "$(inherited) $(OPAD_WIFI_SWIFT_FLAG_$(OPAD_MANAGED_WIFI)) $(OPAD_TSNET_SWIFT_FLAG_$(OPAD_TSNET))"
@@ -17,8 +18,8 @@ settings:
   SWIFT_VERSION: "5.0"
   TARGETED_DEVICE_FAMILY: "1,2"
   GENERATE_INFOPLIST_FILE: YES
-  MARKETING_VERSION: "0.1.2"
-  CURRENT_PROJECT_VERSION: "3"
+  MARKETING_VERSION: "0.2.0"
+  CURRENT_PROJECT_VERSION: "4"
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
@@ -53,6 +54,8 @@ targets:
     dependencies:
       - package: SwiftTerm
       - package: Citadel
+      - framework: Frameworks/OPadCore.xcframework
+        embed: false
   CoreTests:
     type: bundle.unit-test
     platform: iOS
@@ -64,6 +67,9 @@ targets:
       - {path: Resources/Catalog, type: folder, buildPhase: resources}
       - {path: Resources/Wallpapers, type: folder, buildPhase: resources}
       - {path: Resources/Games, type: folder, buildPhase: resources}
+    dependencies:
+      - framework: Frameworks/OPadCore.xcframework
+        embed: false
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.coretests
   ShellIntegrationTests:

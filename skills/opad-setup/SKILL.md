@@ -9,7 +9,9 @@ Works with any coding agent that can run shell commands (Claude Code, Codex, Gem
 
 ## No Mac? Use SideStore or AltStore
 
-Building OPad needs a Mac with Xcode. Without one, skip steps 2 and 3: download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and have the user install it with SideStore or AltStore and a free Apple ID (human step). A free Apple ID's signature lasts 7 days, so SideStore or AltStore must refresh it. Then continue at step 4. `seed-ssh.sh` and `screen-ipad.sh` work from Linux too, through pymobiledevice3.
+Building OPad needs a Mac with Xcode. Without one, skip steps 2 and 3: download `OPad-v0.2.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and have the user install it with SideStore or AltStore and a free Apple ID (human step). A free Apple ID's signature lasts 7 days, so SideStore or AltStore must refresh it.
+
+For zero-form wireless pairing (no USB-C required after install), have the user open Terminal in OPad and press Enter on **SSH Host & Agent** in the Setup TUI, then run `scripts/pair.sh <ipad-ip>:<port> <code>` on their Mac or Linux machine (it fetches OPad's ephemeral Ed25519 key over `:8492`, appends it idempotently to `~/.ssh/authorized_keys`, and sends the host details so the user confirms with one Enter press on the iPad). USB-C seeding (`seed-ssh.sh` and `screen-ipad.sh`) also still works from Linux via pymobiledevice3.
 
 ## Rules
 
@@ -133,6 +135,16 @@ Install the capture tool on the setup computer with `uv tool install pymobiledev
 ## 6. Walk onboarding and prove the connection
 
 Capture after each step. Connect to the host from a terminal tile and confirm a live shell in a screenshot; the Local Network dialog must already be answered. OPad skips satisfied keyboard and network steps and verifies usable seeded credentials automatically. What remains is physical.
+
+## 6b. Trigger OPad's live Setup & Permissions TUI from SSH
+
+If a user reports Face ID, Local Network, Photos, or Dictation permissions not working (or wants to toggle Backtick `->` Esc / Notes Autocorrect before Guided Access), open OPad's live Setup TUI right inside their connected SSH terminal without dropping the session:
+
+```bash
+printf '\033]777;opad;setup\007'
+```
+
+Or tell them to type `/setup` (or `/opad`) at the prompt, or open **Super + Space -> Setup -> Setup Checklist (TUI)**. Pressing `d` or `Esc` returns cleanly to the live shell.
 
 ## 7a. 30-second pre-flight (ask the user, before step 7)
 

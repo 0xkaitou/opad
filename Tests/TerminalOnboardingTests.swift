@@ -34,7 +34,7 @@ final class TerminalOnboardingTests: XCTestCase {
         XCTAssertEqual(slot, (items.firstIndex(of: "pin:terminal") ?? -99) + 1)
         XCTAssertEqual(TerminalOnboarding.arrowSlot(itemIDs: ["pin:web", "pin:terminal"], leadingSlots: 1), 2)
         XCTAssertNil(TerminalOnboarding.arrowSlot(itemIDs: ["pin:web"], leadingSlots: 1))
-        XCTAssertEqual(TerminalOnboarding.arrowTitle, "Open Terminal")
+        XCTAssertEqual(TerminalOnboarding.arrowTitle, "Get Started")
         XCTAssertEqual(TerminalOnboarding.arrowHint(leader: "⌥"), "Click here or press ⌥ + Return")
     }
 
@@ -245,12 +245,16 @@ final class TerminalOnboardingTests: XCTestCase {
 
     func testFirstBootBreathesBeforeTheToastsAndTheArrowButNeverUnderTests() {
         XCTAssertEqual(SplashModel.firstRunCleanPauseMilliseconds, 1500)
-        XCTAssertEqual(SplashModel.firstRunArrowDelayMilliseconds, 1750)
+        XCTAssertEqual(SplashModel.firstRunArrowDelayMilliseconds, 4100)
         XCTAssertEqual(SplashModel.firstRunToastDelayMilliseconds(choreographed: true), 1500)
-        XCTAssertEqual(SplashModel.firstRunArrowDelayMilliseconds(choreographed: true), 1750)
+        XCTAssertEqual(SplashModel.firstRunArrowDelayMilliseconds(choreographed: true), 4100)
         XCTAssertEqual(SplashModel.firstRunToastDelayMilliseconds(choreographed: false), 0, "tests and Reduce Motion: immediate")
         XCTAssertEqual(SplashModel.firstRunArrowDelayMilliseconds(choreographed: false), 0)
-        XCTAssertGreaterThan(SplashModel.firstRunArrowDelayMilliseconds, SplashModel.firstRunCleanPauseMilliseconds, "toasts, then the arrow")
+        // Full 2+ seconds calm pause after the 2nd staggered welcome toast settles (1500 + 140 + 250 = 1890 ms).
+        let toastsSettled = SplashModel.firstRunCleanPauseMilliseconds
+            + SplashModel.welcomeToastStaggerMilliseconds * (FirstRunToasts.all.count - 1)
+            + NotificationDeckLayout.arriveMilliseconds
+        XCTAssertGreaterThanOrEqual(SplashModel.firstRunArrowDelayMilliseconds - toastsSettled, 2200, "2.2s calm pause after toasts settle")
     }
 
     func testWelcomeToastsGlideInOneAfterTheOtherBeforeTheArrow() {

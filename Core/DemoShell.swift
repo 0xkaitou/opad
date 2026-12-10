@@ -64,7 +64,7 @@ enum DemoShell {
             ("⌃ V", "clipboard history"), ("W", "close tile"), ("K", "all keybindings"),
         ]
         var lines = ["\u{1b}[1mCommands\u{1b}[0m",
-                     "  connect  ssh user@host  agent  esc  theme  tour  guided  keys  welcome",
+                     "  /setup  connect  ssh user@host  agent  esc  theme  tour  guided  keys  welcome",
                      "  help  clear  pwd  date  whoami  echo <text>  stty size  palette",
                      "",
                      "\u{1b}[1mChords\u{1b}[0m"]
@@ -131,7 +131,7 @@ enum DemoShell {
 
     /// A line the demo shell hands to OPad instead of answering itself.
     enum Command: Equatable {
-        case connect, agent, esc, theme, keys
+        case setup, connect, agent, esc, theme, keys
         case ssh(SSHTarget)
     }
 
@@ -147,6 +147,7 @@ enum DemoShell {
     static func command(_ raw: String) -> Command? {
         let words = raw.trimmingCharacters(in: .whitespaces).split(separator: " ").map(String.init)
         switch words.first ?? "" {
+        case "setup", "/setup", "/opad": return .setup
         case "connect": return .connect
         case "agent": return .agent
         case "esc": return .esc

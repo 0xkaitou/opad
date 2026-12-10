@@ -1,0 +1,4 @@
+module opad_coreFFI {
+    header "opad_coreFFI.h"
+    export *
+}

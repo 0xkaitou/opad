@@ -4,7 +4,7 @@ import Foundation
 /// Terminal slot until the user opens a Terminal. Other windows (Browser, Files, Notes, games) leave it pointing. The terminal itself then carries the onboarding (`DemoShell`).
 enum TerminalOnboarding {
     static let arrowDismissedKey = "onboarding.terminalArrowDismissed"
-    static let arrowTitle = "Open Terminal"
+    static let arrowTitle = "Get Started"
     static func arrowHint(leader: String) -> String { "Click here or press \(leader) + Return" }
     /// The arrow's entrance: it rises 14 pt out from the Dock's edge while fading in, over 420 ms. Reduce Motion: no travel.
     static let arrowRise: CGFloat = 14

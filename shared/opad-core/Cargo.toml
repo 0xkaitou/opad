@@ -1,0 +1,31 @@
+[package]
+name = "opad-core"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Shared cross-platform Rust core for OPad (iPadOS + Android via UniFFI)"
+
+[lib]
+name = "opad_core"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[dependencies]
+uniffi = { version = "0.28" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+
+[profile.release]
+opt-level = "s"
+debug = false
+codegen-units = 1

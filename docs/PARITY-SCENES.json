@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 2,
+  "theme": "kanagawa",
+  "foldCanvas": {
+    "widthDp": 816,
+    "heightDp": 616,
+    "density": 2.0,
+    "widthPx": 1632,
+    "heightPx": 1232
+  },
+  "scenes": [
+    {
+      "id": "01-empty-desktop-dock",
+      "title": "Empty Kanagawa Desktop + Waybar + Glassy Dock",
+      "focus": "Exact OmarchyMark vector, workspace glyphs, frosted glassy Dock shelf, 3x3 AppsGrid & icon centering"
+    },
+    {
+      "id": "02-bsp-3pane",
+      "title": "3-Pane BSP Dwindle (Terminal + Folio Files + Notes)",
+      "focus": "4 pt BSP gaps, 2 pt focused accent border, translucent Terminal over wallpaper"
+    },
+    {
+      "id": "03-floating-titlebars",
+      "title": "Floating Layout with Active & Inactive Titlebars",
+      "focus": "30 pt sharp 0 px titlebars, active vs inactive borders, 4 monochrome controls"
+    },
+    {
+      "id": "04-scrolling-layout",
+      "title": "Scrolling Workspace Layout",
+      "focus": "Scrolling workspace glyph (circle), multi-column horizontal tiling geometry"
+    },
+    {
+      "id": "05-omarchy-menu-root",
+      "title": "Omarchy Menu Root (Super + Space)",
+      "focus": "300 dp Walker-style vertical menu, borderless Go search, 9 canonical sections"
+    },
+    {
+      "id": "06-theme-switcher",
+      "title": "Theme Switcher Skewed Carousel (Super + Ctrl + T)",
+      "focus": "SkewedCard parallelogram carousel, dimmed overlapping side slices, 24 pt label"
+    },
+    {
+      "id": "07-plugin-store",
+      "title": "Plugin Store (Menu -> Install -> Plugin Store)",
+      "focus": "Inline search in tab row, top-right URL/Refresh/Esc, subtle charcoal rows"
+    },
+    {
+      "id": "08-workspace-hover-preview",
+      "title": "Waybar Workspace Hover Preview Popup",
+      "focus": "Anchored sharp preview card, proportional Rust opad-core tile boxes & focused outline"
+    },
+    {
+      "id": "09-settings-hosts",
+      "title": "Settings \u2014 Setup & Hosts",
+      "focus": "Single-column scrollable Omarchy Settings with Zero-Form Agent Pairing"
+    },
+    {
+      "id": "10-settings-appearance",
+      "title": "Settings \u2014 Appearance (Bar & Dock)",
+      "focus": "Sharp Omarchy square-thumb toggles & full-width flush segmented bars"
+    },
+    {
+      "id": "11-settings-input",
+      "title": "Settings \u2014 Keyboard & Input",
+      "focus": "Option/Alt default Super key bar, Backtick -> Esc, Notes Autocorrect toggles"
+    },
+    {
+      "id": "12-notifications-keybindings",
+      "title": "24 pt Drop-In Notification + Keybindings Sheet",
+      "focus": "Notification card above Walker-style Keybindings sheet (chords left -> action right)"
+    },
+    {
+      "id": "13-app-grid",
+      "title": "AppGrid Overlay (Dock 3x3 / Super + A)",
+      "focus": "Centered sharp bg card, 2 pt fg border, Search apps header, uniform app/webapp/game icon grid"
+    },
+    {
+      "id": "14-setup-tui",
+      "title": "Interactive Setup TUI inside Translucent Terminal",
+      "focus": "Open Charm-style terminal flow (~ > /setup, OPAD wordmark, sections, blinking ~ > prompt)"
+    },
+    {
+      "id": "15-theme-transition-midframe",
+      "title": "Slanted-Cut -0.18 Wallpaper Transition Mid-Frame",
+      "focus": "Symmetrical center-outward -0.18 diagonal curtain-cut between two wallpapers"
+    },
+    {
+      "id": "16-dock-minimized-restore",
+      "title": "Dock Minimized Window Indicator & Restore",
+      "focus": "Floating workspace with minimized tile showing muted Dock dot ready to restore"
+    },
+    {
+      "id": "17-lock-screen",
+      "title": "Omarchy Lock Screen (Super + Ctrl + L)",
+      "focus": "48 pt blurred wallpaper, bold top Hyprlock clock + date, centered 381x67 sharp input field"
+    },
+    {
+      "id": "18-welcome-toasts-dock-arrow",
+      "title": "First-Run Welcome Toasts + 14 pt Dock Terminal Arrow",
+      "focus": "Two stacked welcome toasts top-right + accent Open Terminal callout & mitered arrow over Dock"
+    },
+    {
+      "id": "19-screensaver",
+      "title": "Omarchy ASCII Screensaver (Trigger -> Screensaver)",
+      "focus": "Full-screen theme bg, pixel-snapped Omarchy ASCII logo in active accent, zero hint text"
+    }
+  ]
+}

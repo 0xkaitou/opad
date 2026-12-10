@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <link rel="stylesheet" href="xterm.css" />
+  <style>
+    @font-face {
+      font-family: "JetBrainsMonoNerd";
+      src: url("https://appassets.androidplatform.net/assets/Fonts/JetBrainsMonoNerdFont-Regular.ttf") format("truetype");
+      font-weight: 400;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "JetBrainsMonoNerd";
+      src: url("https://appassets.androidplatform.net/assets/Fonts/JetBrainsMonoNerdFont-Bold.ttf") format("truetype");
+      font-weight: 700;
+      font-style: normal;
+    }
+    html, body, #terminal {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    #terminal {
+      box-sizing: border-box;
+      padding: 8px 10px;
+    }
+    .xterm, .xterm-viewport, .xterm-screen {
+      background-color: transparent !important;
+    }
+    .xterm-viewport::-webkit-scrollbar {
+      width: 4px;
+    }
+    .xterm-viewport::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.22);
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <script src="xterm.js"></script>
+  <script src="addon-fit.js"></script>
+  <script>
+    (function () {
+      try {
+        var container = document.getElementById("terminal");
+        var fitAddon = (window.FitAddon && window.FitAddon.FitAddon) ? new window.FitAddon.FitAddon() : null;
+        var term = new Terminal({
+          allowTransparency: true,
+          cursorBlink: true,
+          cursorStyle: "block",
+          fontFamily: "\"JetBrainsMonoNerd\", monospace",
+          fontSize: 13,
+          lineHeight: 1.18,
+          scrollback: 4000,
+          convertEol: false,
+          theme: {
+            background: "rgba(0, 0, 0, 0)",
+            foreground: "#dcd7ba",
+            cursor: "#c8c093",
+            selectionBackground: "rgba(126, 156, 216, 0.32)"
+          }
+        });
+        if (fitAddon) {
+          term.loadAddon(fitAddon);
+        }
+        term.open(container);
+
+        // Disable xterm hidden textarea capture so Android TerminalWebView owns
+        // hardware keys + IME cleanly without double-echoing characters.
+        if (term.textarea) {
+          term.textarea.setAttribute("readonly", "readonly");
+          term.textarea.style.pointerEvents = "none";
+        }
+
+        var lastCols = 0;
+        var lastRows = 0;
+        function syncFit() {
+          try {
+            if (fitAddon && container.clientWidth > 20 && container.clientHeight > 20) {
+              fitAddon.fit();
+            }
+            if (term.cols !== lastCols || term.rows !== lastRows) {
+              lastCols = term.cols;
+              lastRows = term.rows;
+              if (window.OPadTerminalBridge && window.OPadTerminalBridge.onResize) {
+                window.OPadTerminalBridge.onResize(term.cols, term.rows);
+              }
+            }
+          } catch (err) {
+            console.error("OPadTerminal syncFit error:", err);
+          }
+        }
+
+        if (typeof ResizeObserver !== "undefined") {
+          new ResizeObserver(function () { syncFit(); }).observe(container);
+        }
+        window.addEventListener("resize", syncFit);
+        setTimeout(syncFit, 30);
+        setTimeout(syncFit, 180);
+        if (document.fonts && document.fonts.ready) {
+          document.fonts.ready.then(function () { syncFit(); });
+        }
+
+        var readySent = false;
+        function notifyReady() {
+          syncFit();
+          if (!readySent && window.OPadTerminalBridge && window.OPadTerminalBridge.onReady) {
+            readySent = true;
+            window.OPadTerminalBridge.onReady(term.cols || 80, term.rows || 24);
+          }
+        }
+
+        window.opadTerminal = {
+          writeBase64: function (b64) {
+            try {
+              var bin = atob(b64);
+              var bytes = new Uint8Array(bin.length);
+              for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              term.write(bytes);
+            } catch (err) {
+              console.error("OPadTerminal writeBase64 error:", err);
+            }
+          },
+          writeText: function (txt) {
+            term.write(txt);
+          },
+          clear: function () {
+            term.clear();
+          },
+          reset: function () {
+            term.reset();
+          },
+          setFontSize: function (pt) {
+            term.options.fontSize = Math.max(9, Math.min(28, pt));
+            syncFit();
+          },
+          setThemeJson: function (jsonStr) {
+            try {
+              var themeObj = JSON.parse(jsonStr);
+              themeObj.background = "rgba(0, 0, 0, 0)";
+              term.options.theme = themeObj;
+            } catch (err) {
+              console.error("OPadTerminal setThemeJson error:", err);
+            }
+          },
+          fit: syncFit,
+          notifyReady: notifyReady
+        };
+
+        notifyReady();
+      } catch (err) {
+        console.error("OPadTerminal init fatal:", err);
+      }
+    })();
+  </script>
+</body>
+</html>

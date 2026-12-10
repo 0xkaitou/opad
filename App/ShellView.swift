@@ -234,6 +234,9 @@ struct ShellView: View {
                 }
                 WaybarTooltipOverlay(wm: wm).accessibilityHidden(lock.isLocked)
                 WaybarContextBarOverlay(wm: wm).accessibilityHidden(lock.isLocked)
+                WorkspacePreviewOverlay(wm: wm, hover: wm.workspaceHover, snapshots: wm.workspaceSnapshots, size: geometry.size)
+                    .accessibilityHidden(lock.isLocked)
+                    .zIndex(45)
                 ShellPanelLayer(wm: wm, size: geometry.size).accessibilityHidden(lock.isLocked)
                 if wm.presentation != nil {
                     PresentationView(wm: wm).accessibilityHidden(lock.isLocked).zIndex(90)
@@ -540,7 +543,12 @@ private struct ShellPanelLayer: View {
                         .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
                         .id(panel).transition(BarPanelTransition(anchor: UnitPoint(x: anchorX, y: barBottom ? 1 : 0)))
                     }
-                } else if panel == "Omarchy Menu" || PickerPanels.names.contains(panel) || panel == "Clipboard" {
+                } else if let guideKind = SetupSettingsGuide(panelName: panel) {
+                    SetupSettingsGuideView(wm: wm, kind: guideKind)
+                        .frame(width: size.width, height: size.height)
+                        .id(panel)
+                        .transition(StockLayerTransition())
+                } else if panel == "Omarchy Menu" || PickerPanels.names.contains(panel) || panel == "Clipboard" || panel == "Plugin Store" {
                     // The menu draws its own scrim, border and centred card (upstream Menu.qml), full screen.
                     ShellPanel(wm: wm, name: panel)
                         .frame(width: size.width, height: size.height)
@@ -754,7 +762,10 @@ struct Waybar: View {
     @ViewBuilder private func workspaceCell(_ index: Int) -> some View {
         let active = wm.desk.active == index
         let occupied = wm.desk.spaces[index].root != nil || wm.urgent.contains(index)
-        Button { wm.run(active ? "layout" : "ws\(index+1)") } label: {
+        Button {
+            wm.workspaceHover.dismissImmediately()
+            wm.run(active ? "layout" : "ws\(index+1)")
+        } label: {
             Group {
                 if active && BarWorkspaces.activeShowsNumber(slots: slots, active: index) {
                     // Past a gap the glyph alone can't say which workspace this is: its number, underlined as active.
@@ -766,6 +777,14 @@ struct Waybar: View {
             }.opacity(BarWorkspaces.opacity(occupied: occupied, active: active))
             .frame(width:CGFloat(BarWorkspaces.cell),height:ShellGeometry.waybarHeight).contentShape(Rectangle())
         }.buttonStyle(BarInstantPressStyle())
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { wm.workspaceHover.anchorFrames[index] = $0 }
+        .onHover { hovering in
+            if hovering {
+                wm.workspaceHover.pointerEnteredPill(index, occupied: occupied, enabled: wm.workspacePreviewEnabled)
+            } else {
+                wm.workspaceHover.pointerExitedPill(index)
+            }
+        }
         .accessibilityLabel("Workspace \(index+1)").accessibilityValue(active ? "Active" : wm.urgent.contains(index) ? "Urgent" : "Inactive")
     }
 

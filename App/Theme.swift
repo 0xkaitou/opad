@@ -119,7 +119,7 @@ struct Theme: Identifiable, Equatable {
     }
     private static var hosts = hostThemes()
     static var all: [Theme] { stock + imported + hosts }
-    static func refresh() { imported = themes(in: userDirectory, source: "user"); hosts = hostThemes() }
+    static func refresh(userDirectory: URL? = nil) { imported = themes(in: userDirectory ?? Self.userDirectory, source: "user"); hosts = hostThemes() }
     static func current(_ value: String) -> Theme {
         if let theme = all.first(where: { $0.id == value || $0.name.caseInsensitiveCompare(value) == .orderedSame || $0.id == "builtin:" + value }) {
             return theme

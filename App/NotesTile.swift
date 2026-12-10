@@ -682,6 +682,7 @@ struct MarkdownEditorSurface: UIViewRepresentable {
         var frozen = false
         var claimTask: Task<Void, Never>?
         var registration: (tile: UUID, token: UUID)?
+        var autocorrectObserver: NSObjectProtocol?
         /// R24o k-P1: the editor's text changes, counted; and the count the last push (or outside set) carried.
         var revision = 0
         var pushedRevision = 0
@@ -993,10 +994,8 @@ struct MarkdownEditorSurface: UIViewRepresentable {
         editor.backgroundColor = theme.bg
         editor.tintColor = theme.accent
         editor.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
-        editor.autocorrectionType = .no
+        Self.applyAutocorrectPreference(to: editor)
         editor.autocapitalizationType = .none
-        editor.smartQuotesType = .no
-        editor.smartDashesType = .no
         editor.smartInsertDeleteType = .no
         editor.spellCheckingType = .no
         editor.inlinePredictionType = .no
@@ -1029,12 +1028,32 @@ struct MarkdownEditorSurface: UIViewRepresentable {
             guard let coordinator, let editor else { return }
             coordinator.claimFocus(editor)
         }
+        context.coordinator.autocorrectObserver = NotificationCenter.default.addObserver(
+            forName: SetupTUIPermissions.notesAutocorrectChangedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak editor] _ in
+            guard let editor else { return }
+            Self.applyAutocorrectPreference(to: editor)
+            editor.reloadInputViews()
+        }
         context.coordinator.applyHighlighting(to: editor)
         return editor
     }
 
+    private static func applyAutocorrectPreference(to editor: NotesEditorView) {
+        let enabled = SetupTUIPermissions.notesAutocorrectEnabled
+        editor.autocorrectionType = enabled ? .default : .no
+        editor.smartQuotesType = enabled ? .default : .no
+        editor.smartDashesType = enabled ? .default : .no
+    }
+
     static func dismantleUIView(_ editor: NotesEditorView, coordinator: Coordinator) {
         coordinator.claimTask?.cancel()
+        if let observer = coordinator.autocorrectObserver {
+            NotificationCenter.default.removeObserver(observer)
+            coordinator.autocorrectObserver = nil
+        }
         if let registration = coordinator.registration {
             coordinator.parent.responders?.unregister(registration.tile, token: registration.token)
         }
@@ -1045,6 +1064,7 @@ struct MarkdownEditorSurface: UIViewRepresentable {
         editor.onSave = onSaveShortcut
         editor.backgroundColor = theme.bg
         editor.tintColor = theme.accent
+        Self.applyAutocorrectPreference(to: editor)
         // R24e f-N3: on a focus change SwiftUI can pass a copy of the text from before the last keys; writing it back
         // dropped them. Only a value from outside (a loaded or switched note) replaces the live text.
         // R24o k-P1: decided by a revision count and buffer identity; the old three whole-text compares per pass kept a

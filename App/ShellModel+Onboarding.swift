@@ -75,10 +75,24 @@ extension WindowManager {
         notice = "Copied OPad setup prompt — open SSH + your agent and paste"
     }
 
+    /// Opens the interactive ANSI Setup & Permissions TUI inside a local terminal tile.
+    func openSetupTUI() {
+        if let tile = currentTile, tile.kind == .terminal,
+           let session = remote.sessions[tile.id], (!session.connected || session.demo) {
+            NotificationCenter.default.post(name: Notification.Name("opad.openSetupTUI"), object: tile.id)
+            return
+        }
+        let tile = Tile(kind: .terminal, address: nil, onboardingLocal: true)
+        pendingSetupTUITile = tile.id
+        place(tile, overflow: true)
+    }
+
     /// The OPad side of a demo-shell command: what it does, and the lines the terminal prints.
     func runTerminalOnboarding(_ command: DemoShell.Command) -> [String] {
         let glyph = leader.glyph
         switch command {
+        case .setup:
+            return []
         case .connect:
             run("Settings / Hosts")
             return DemoShell.connectOpened(leader: glyph)

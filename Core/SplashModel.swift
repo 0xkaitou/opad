@@ -35,7 +35,8 @@ enum SplashModel {
     /// Dock) for `firstRunCleanPauseMilliseconds`, then the welcome toasts glide in, and the Dock's Terminal arrow
     /// follows a beat later. Both are immediate under tests and Reduce Motion (`choreographed` false).
     static let firstRunCleanPauseMilliseconds = 1500
-    static let firstRunArrowDelayMilliseconds = 1750
+    /// 1500 ms clean pause + 140 ms toast stagger + 250 ms toast arrive (~1890 ms) + ~2.2 s calm breathing pause.
+    static let firstRunArrowDelayMilliseconds = 4100
     static func firstRunToastDelayMilliseconds(choreographed: Bool) -> Int { choreographed ? firstRunCleanPauseMilliseconds : 0 }
     static func firstRunArrowDelayMilliseconds(choreographed: Bool) -> Int { choreographed ? firstRunArrowDelayMilliseconds : 0 }
     /// The two welcome toasts glide down one after the other, 140 ms apart, like real Omarchy notifications.

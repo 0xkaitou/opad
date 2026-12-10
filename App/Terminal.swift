@@ -298,6 +298,7 @@ final class ShellTerminalView: TerminalView {
 
     var imagePaste: ((UIImage) -> Void)?
     var bareLink: ((String) -> Void)?
+    var onTerminalTapRow: ((Int) -> Bool)?
     func installBareLinkTap() {
         for case let tap as UITapGestureRecognizer in gestureRecognizers ?? [] where tap.numberOfTapsRequired == 1 {
             tap.addTarget(self, action: #selector(didTapText(_:)))
@@ -306,12 +307,13 @@ final class ShellTerminalView: TerminalView {
     @objc private func didTapText(_ tap: UITapGestureRecognizer) {
         guard tap.state == .ended else { return }
         let point = tap.location(in: self)
-        if let known = linkRequest(at: point), known.isExplicit || TerminalDestination(known.link) != nil { return }
-        onTapToType?()
         let pixels = max(1, traitCollection.displayScale)
         let cellWidth = max(1, ("W".size(withAttributes: [.font:font]).width * pixels).rounded() / pixels)
         let cellHeight = max(1, ceil((CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)) * lineSpacing))
         let row = Int(floor((point.y - bounds.minY) / cellHeight))
+        if onTerminalTapRow?(row) == true { return }
+        if let known = linkRequest(at: point), known.isExplicit || TerminalDestination(known.link) != nil { return }
+        onTapToType?()
         let column = Int(floor((point.x - bounds.minX) / cellWidth))
         let rows = terminalStateSnapshot().visibleRows
         guard rows.indices.contains(row), rows[row].cellWidths.indices.contains(column) else { return }
@@ -500,6 +502,8 @@ final class ShellTerminalView: TerminalView {
     var onUploadComplete: ((String) -> Void)?
     var disconnected: (() -> Void)?
     private var notificationScanner = TerminalNotificationScanner()
+    private var setupOSCScanner = SetupOSCScanner()
+    private var slashTracker = SetupSlashLineTracker()
     var knownHosts: (() -> [Host])?
     var tailscaleRoute: ((Host) -> TailscaleRoutingDecision)?
     var openTailscaleForward: ((Host) async throws -> TailscaleLoopbackForwarder)?
@@ -587,6 +591,18 @@ final class ShellTerminalView: TerminalView {
     /// Saves the typed `ssh` target with its password and returns the host to connect to.
     var saveSSH: ((DemoShell.SSHTarget, String) throws -> Host)?
     var onSoftKeyAction: ((String) -> Void)?
+    var onStartSetupTUI: (() -> Void)?
+    var onStartLiveSSHSetupTUI: (() -> Void)?
+    @Published private(set) var setupTUIActive = false
+    private var setupTUIState = SetupTUIState()
+    private weak var setupWM: WindowManager?
+    private var setupPendingHost: Host?
+    private var setupTUIReturnsToSSH = false
+    private var setupTriggerBusy = false
+    private var pairingServer: AgentPairingServer?
+    private var setupAnimationTimer: Timer?
+    private var setupAutoWalkTask: Task<Void, Never>?
+    private var setupAutoWalkCancelled = false
     private var pendingSSH: DemoShell.SSHTarget?
     private var secret = ""
     @Published private(set) var title = ""
@@ -598,6 +614,7 @@ final class ShellTerminalView: TerminalView {
         (view as? ShellTerminalView)?.bareLink = { [weak self] raw in self?.openLink?(raw) }
         (view as? ShellTerminalView)?.imagePaste = { [weak self] image in Task { await self?.sendImage(image) } }
         (view as? ShellTerminalView)?.softKeyAction = { [weak self] action in self?.onSoftKeyAction?(action) }
+        (view as? ShellTerminalView)?.onTerminalTapRow = { [weak self] row in self?.handleSetupTUITap(row: row) ?? false }
         (view as? ShellTerminalView)?.onTapToType = { [weak self] in
             guard self != nil else { return }
             KeyboardPresence.shared.requestSoftKeyboard()
@@ -616,6 +633,8 @@ final class ShellTerminalView: TerminalView {
         center.addObserver(self, selector: #selector(foreground), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(background), name: UIScene.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(foreground), name: UIScene.didActivateNotification, object: nil)
+        center.addObserver(self, selector: #selector(setupTUISystemStateChanged), name: UIAccessibility.guidedAccessStatusDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(setupTUISystemStateChanged), name: SetupTUIPermissions.guideReviewedNotification, object: nil)
         // Metal by default: the CoreGraphics path costs ~45 ms of main-thread time per keystroke echo on a 159x48 grid (Metal ~2 ms).
         // Earlier builds saw glyph pitch overflow with Metal on device; Settings > GPU terminal renderer switches back to CoreGraphics.
         try? view.setUseMetal(UserDefaults.standard.object(forKey: "terminal.metal") as? Bool ?? true)
@@ -623,8 +642,12 @@ final class ShellTerminalView: TerminalView {
         view.feed(text: DemoShell.banner(leader: leaderGlyph))
     }
     deinit {
+        setupAnimationTimer?.invalidate()
+        setupAutoWalkTask?.cancel()
+        let server = pairingServer
         let terminal = view
         Task { @MainActor in
+            server?.stop()
             while !terminal.updateUiClosed() { try? await Task.sleep(for: .milliseconds(16)) }
         }
     }
@@ -674,12 +697,17 @@ final class ShellTerminalView: TerminalView {
     @objc private func background() {
         guard !asleep else { return }
         asleep = true
+        stopSetupAnimationTimer()
         resumeDeadline = nil
         wasLiveAtBackground = connected || reconnecting
         recoveryTask?.cancel(); recoveryTask = nil
     }
     @objc private func foreground() {
         asleep = false
+        if setupTUIActive {
+            refreshSetupTUIStatus()
+            startSetupAnimationTimerIfNeeded()
+        }
         guard wasLiveAtBackground, !stopped else { return }
         wasLiveAtBackground = false
         if connected && transport?.isActive == true {
@@ -868,7 +896,12 @@ final class ShellTerminalView: TerminalView {
             switch event {
             case let .data(bytes):
                 self.resumeDeadline = nil
-                self.view.feed(byteArray: bytes[...])
+                if self.setupOSCScanner.feed(bytes) {
+                    self.onStartLiveSSHSetupTUI?()
+                }
+                if !self.setupTUIActive {
+                    self.view.feed(byteArray: bytes[...])
+                }
             case let .exit(code):
                 exitCode = code
             case let .closed(err):
@@ -1021,6 +1054,9 @@ final class ShellTerminalView: TerminalView {
                             for note in self.notificationScanner.feed(chunk) {
                                 self.onNotification?(note)
                             }
+                            if self.setupOSCScanner.feed(chunk) {
+                                self.onStartLiveSSHSetupTUI?()
+                            }
                             if self.checkingAutoTmux {
                                 let text = String(decoding: chunk, as: UTF8.self).lowercased()
                                 if text.contains("tmux") && (text.contains("not found") || text.contains("no such file")) {
@@ -1030,11 +1066,13 @@ final class ShellTerminalView: TerminalView {
                             }
                             let feedStart = CACurrentMediaTime()
                             defer { let ms = (CACurrentMediaTime() - feedStart) * 1000; MainActor.assumeIsolated { TermLatency.feeds.append(ms); if TermLatency.feeds.count > 60 { TermLatency.feeds.removeFirst() } } }
-                            self.predictiveEcho.handleRemoteOutput(
-                                chunk[...],
-                                feedControl: { seq in self.view.feed(text: seq) },
-                                feedRaw: { slice in self.view.feed(byteArray: slice) }
-                            )
+                            if !self.setupTUIActive {
+                                self.predictiveEcho.handleRemoteOutput(
+                                    chunk[...],
+                                    feedControl: { seq in self.view.feed(text: seq) },
+                                    feedRaw: { slice in self.view.feed(byteArray: slice) }
+                                )
+                            }
                         }
                     }
                 }
@@ -1084,7 +1122,7 @@ final class ShellTerminalView: TerminalView {
         recoveryTask?.cancel(); recoveryTask = nil; recoveryAttempts = 0; reconnecting = false
         wakeInput.removeAll(); wakeHost = nil
         pendingKey = nil; pendingTrustHost = nil; fingerprint = nil
-        footerNote = ""; checkingAutoTmux = false; predictiveEcho.reset()
+        footerNote = ""; checkingAutoTmux = false; predictiveEcho.reset(); slashTracker.reset(); setupOSCScanner.reset(); setupTUIReturnsToSSH = false
         stopped = true; wasLiveAtBackground = false; retryAfterWorker = false; connected = false
         outbound?.finish(); outbound = nil; worker?.cancel(); worker = nil
         if let jump = jumpChain { Task { await jump.close() }; jumpChain = nil }
@@ -1097,13 +1135,453 @@ final class ShellTerminalView: TerminalView {
         }
         if let transport { Task { try? await transport.close() }; self.transport = nil }
     }
+    // MARK: - Interactive ANSI Setup TUI
+
+    func startSetupTUI(wm: WindowManager, pendingHost: Host? = nil, preserveLiveSSH: Bool = false) {
+        setupWM = wm
+        setupPendingHost = preserveLiveSSH ? nil : pendingHost
+        setupTUIReturnsToSSH = preserveLiveSSH && outbound != nil && connected
+        setupTUIActive = true
+        setupTriggerBusy = false
+        slashTracker.reset()
+        if !setupTUIReturnsToSSH {
+            demo = true
+            hintColor = nil
+            line = ""
+        }
+        let leaderText = wm.leader == .option ? "⌥ Option" : wm.leader.glyph
+        setupTUIState = SetupTUIState(
+            status: SetupTUIPermissions.snapshot(wm: wm),
+            themeName: wm.theme.name,
+            leaderLabel: leaderText,
+            shaderPalette: SetupShaderPalette(palette: wm.theme.palette)
+        )
+        renderSetupTUI()
+        startSetupAnimationTimerIfNeeded()
+        if let rawGuide = ProcessInfo.processInfo.environment["OPAD_PREVIEW_SETUP_GUIDE"],
+           let guide = SetupSettingsGuide(rawValue: rawGuide) {
+            wm.panel = guide.panelName
+        } else if !setupTUIReturnsToSSH {
+            startSetupPermissionAutoWalkIfNeeded(wm: wm)
+        }
+    }
+
+    func exitSetupTUI(connectHost: Host? = nil, thenRun command: String? = nil) {
+        guard setupTUIActive else { return }
+        cancelSetupAutoWalk()
+        stopSetupAnimationTimer()
+        stopPairingServer()
+        setupTUIActive = false
+        setupTriggerBusy = false
+        let returnToSSH = setupTUIReturnsToSSH
+        setupTUIReturnsToSSH = false
+        let targetHost = connectHost ?? setupPendingHost
+        setupPendingHost = nil
+        slashTracker.reset()
+        UserDefaults.standard.set(true, forKey: SetupTUI.dismissedKey)
+        view.feed(text: SetupTUI.showCursor + SetupTUI.clearHome)
+        if command == nil {
+            setupWM?.notifications.post(
+                title: "Setup TUI closed",
+                body: "Reopen anytime: /setup or Super + Space -> Setup",
+                kind: .info
+            )
+        }
+        if returnToSSH, let outbound, connected, connectHost == nil {
+            if let command, !command.isEmpty {
+                outbound.yield(.bytes(Array((command + "\r").utf8)))
+            } else {
+                // Seamlessly resume the live SSH session and redraw the remote prompt cleanly.
+                outbound.yield(.bytes([0x0C]))
+            }
+        } else if let command, !command.isEmpty {
+            demo = true
+            line = ""
+            view.feed(text: DemoShell.prompt + command)
+            demoEnter(command)
+        } else if let targetHost {
+            host = targetHost
+            connect()
+        } else {
+            demo = true
+            line = ""
+            view.feed(text: DemoShell.banner(leader: leaderGlyph))
+        }
+    }
+
+    func rerenderSetupTUIIfActive(theme: Theme) {
+        guard setupTUIActive else { return }
+        setupTUIState.themeName = theme.name
+        setupTUIState.shaderPalette = SetupShaderPalette(palette: theme.palette)
+        if let wm = setupWM {
+            let prev = setupTUIState.status
+            let next = SetupTUIPermissions.snapshot(wm: wm)
+            setupTUIState.autoAdvance(from: prev, to: next)
+            setupTUIState.syncProgress(from: prev.grantedPermissionsCount, animated: StockMotion.enabled)
+        }
+        renderSetupTUI()
+    }
+
+    @objc private func setupTUISystemStateChanged() {
+        guard setupTUIActive else { return }
+        refreshSetupTUIStatus()
+    }
+
+    private func refreshSetupTUIStatus() {
+        guard setupTUIActive, let wm = setupWM else { return }
+        let prev = setupTUIState.status
+        let next = SetupTUIPermissions.snapshot(wm: wm)
+        setupTUIState.autoAdvance(from: prev, to: next)
+        setupTUIState.syncProgress(from: prev.grantedPermissionsCount, animated: StockMotion.enabled)
+        setupTUIState.themeName = wm.theme.name
+        setupTUIState.shaderPalette = SetupShaderPalette(palette: wm.theme.palette)
+        renderSetupTUI()
+    }
+
+    private func startSetupAnimationTimerIfNeeded() {
+        guard setupTUIActive, !asleep, StockMotion.enabled, NSClassFromString("XCTestCase") == nil else {
+            stopSetupAnimationTimer()
+            return
+        }
+        guard setupAnimationTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickSetupTUIAnimation()
+            }
+        }
+        timer.tolerance = 0.015
+        RunLoop.main.add(timer, forMode: .common)
+        setupAnimationTimer = timer
+    }
+
+    private func stopSetupAnimationTimer() {
+        setupAnimationTimer?.invalidate()
+        setupAnimationTimer = nil
+    }
+
+    private func tickSetupTUIAnimation() {
+        guard setupTUIActive, !asleep else {
+            stopSetupAnimationTimer()
+            return
+        }
+        guard StockMotion.enabled else {
+            stopSetupAnimationTimer()
+            setupTUIState.syncProgress(animated: false)
+            renderSetupTUI()
+            return
+        }
+        guard setupTUIState.advanceAnimation(dt: 0.075, animated: true) else { return }
+        let dims = view.terminalInputStateSnapshot()?.dimensions
+        let rawCols = (dims?.cols ?? 0) > 0 ? dims!.cols : grid.columns
+        let cols = max(rawCols, 56)
+        view.feed(text: setupTUIState.renderAnimationPatch(cols: cols))
+    }
+
+    private func renderSetupTUI() {
+        guard setupTUIActive else { return }
+        let dims = view.terminalInputStateSnapshot()?.dimensions
+        let rawCols = (dims?.cols ?? 0) > 0 ? dims!.cols : grid.columns
+        let rawRows = (dims?.rows ?? 0) > 0 ? dims!.rows : grid.rows
+        let cols = max(rawCols, 56)
+        let rows = max(rawRows, 24)
+        let frame = setupTUIState.render(cols: cols, rows: rows)
+        view.feed(text: frame)
+    }
+
+    private func cancelSetupAutoWalk() {
+        setupAutoWalkCancelled = true
+        setupAutoWalkTask?.cancel()
+        setupAutoWalkTask = nil
+    }
+
+    private func startSetupPermissionAutoWalkIfNeeded(wm: WindowManager) {
+        cancelSetupAutoWalk()
+        guard SetupPermissionAutoWalk.shouldRun() else { return }
+        var runner = SetupPermissionAutoWalk.Runner(status: setupTUIState.status)
+        UserDefaults.standard.set(true, forKey: SetupPermissionAutoWalk.completedKey)
+        guard !runner.isFinished else { return }
+        setupAutoWalkCancelled = false
+
+        setupAutoWalkTask = Task { @MainActor [weak self, weak wm] in
+            // Let the user see the OPAD header, living aurora shader, and checklist settle first.
+            try? await Task.sleep(for: .milliseconds(SetupPermissionAutoWalk.settleDelayMilliseconds))
+            guard let self, let wm, !Task.isCancelled, self.setupTUIActive, !self.setupAutoWalkCancelled else { return }
+
+            while !Task.isCancelled, self.setupTUIActive, !self.setupAutoWalkCancelled {
+                let currentStatus = SetupTUIPermissions.snapshot(wm: wm)
+                self.setupTUIState.status = currentStatus
+                guard let item = runner.nextItem(currentStatus: currentStatus) else { break }
+
+                // Skip opening iPadOS Settings automatically for already-denied items during auto-walk.
+                if case .denied = currentStatus.badge(for: item) { continue }
+
+                self.setupTriggerBusy = true
+                let previous = self.setupTUIState.status
+                self.setupTUIState.selectedIndex = item.rawValue
+                self.setupTUIState.probingItem = item
+                self.renderSetupTUI()
+
+                var localState = self.setupTUIState
+                _ = await SetupTUIPermissions.trigger(item, state: &localState, wm: wm)
+                self.setupTriggerBusy = false
+
+                guard self.setupTUIActive else { return }
+                localState.probingItem = nil
+                localState.animationPhase = self.setupTUIState.animationPhase
+                localState.spinnerStep = self.setupTUIState.spinnerStep
+                localState.progressSpring = self.setupTUIState.progressSpring
+                localState.completionSweep = self.setupTUIState.completionSweep
+                self.setupTUIState = localState
+
+                let next = SetupTUIPermissions.snapshot(wm: wm)
+                self.setupTUIState.status = next
+                self.setupTUIState.syncProgress(from: previous.grantedPermissionsCount, animated: StockMotion.enabled)
+                self.setupTUIState.themeName = wm.theme.name
+                self.setupTUIState.shaderPalette = SetupShaderPalette(palette: wm.theme.palette)
+                self.renderSetupTUI()
+
+                guard !Task.isCancelled, !self.setupAutoWalkCancelled else { break }
+                try? await Task.sleep(for: .milliseconds(SetupPermissionAutoWalk.stepPauseMilliseconds))
+            }
+
+            guard !Task.isCancelled, self.setupTUIActive, !self.setupAutoWalkCancelled else { return }
+            self.setupTUIState.probingItem = nil
+            self.setupTUIState.selectedIndex = SetupTUIItem.sshHost.rawValue
+            self.setupTUIState.log(SetupPermissionAutoWalk.completionHint)
+            self.renderSetupTUI()
+            self.setupAutoWalkTask = nil
+        }
+    }
+
+    private func handleSetupTUITap(row: Int) -> Bool {
+        guard setupTUIActive, let idx = setupTUIState.rowIndex(forTerminalRow: row),
+              let item = SetupTUIItem(rawValue: idx) else { return false }
+        cancelSetupAutoWalk()
+        setupTUIState.selectedIndex = idx
+        renderSetupTUI()
+        activateSetupTUIItem(item)
+        return true
+    }
+
+    private func handleSetupTUIInput(_ bytes: Data) {
+        if setupAutoWalkTask != nil && !setupAutoWalkCancelled && Array(bytes) == [0x1B] && setupTUIState.promptBuffer.isEmpty && setupTUIState.pairing == nil {
+            cancelSetupAutoWalk()
+            setupTUIState.probingItem = nil
+            setupTUIState.log("Permission walk paused — press Enter on any row, or Esc again to exit.")
+            renderSetupTUI()
+            return
+        }
+        let action = setupTUIState.handleInput(bytes)
+        switch action {
+        case .none:
+            break
+        case .editPrompt, .exit:
+            cancelSetupAutoWalk()
+        default:
+            break
+        }
+        switch action {
+        case .none:
+            break
+        case .move, .editPrompt:
+            renderSetupTUI()
+        case .activate(let item):
+            cancelSetupAutoWalk()
+            activateSetupTUIItem(item)
+        case .runCommand(let cmd):
+            cancelSetupAutoWalk()
+            runSetupTUICommand(cmd)
+        case .copyPairingPrompt:
+            if let active = setupTUIState.pairing {
+                UIPasteboard.general.string = AgentPairing.clipboardText(ip: active.ip, port: active.port, code: active.code)
+                setupTUIState.log("Copied to clipboard — paste into your agent on Mac/Linux!")
+                renderSetupTUI()
+            }
+        case .confirmPairing(let resolved):
+            confirmAgentPairing(resolved)
+        case .rejectPairing:
+            renderSetupTUI()
+        case .cancelPairing:
+            stopPairingServer()
+            setupTUIState.log("Pairing cancelled.")
+            renderSetupTUI()
+        case .exit:
+            exitSetupTUI()
+        }
+    }
+
+    private func startAgentPairing() {
+        stopPairingServer()
+        let server = AgentPairingServer()
+        pairingServer = server
+        setupTUIState.pairing = SetupTUIState.PairingViewState(
+            ip: server.session.displayIP,
+            port: server.session.listenPort,
+            code: server.session.code
+        )
+        server.onPortReady = { [weak self] boundPort in
+            guard let self, self.setupTUIActive, self.setupTUIState.pairing != nil else { return }
+            if self.setupTUIState.pairing?.port != boundPort {
+                self.setupTUIState.pairing?.port = boundPort
+                self.renderSetupTUI()
+            }
+        }
+        server.onRequest = { [weak self] resolved in
+            guard let self, self.setupTUIActive, self.setupTUIState.pairing != nil else { return }
+            self.setupTUIState.pairing?.pending = resolved
+            self.setupTUIState.log("Pairing request: \(resolved.username)@\(resolved.name) (\(resolved.hostname)) — Accept? [Y/n]")
+            self.renderSetupTUI()
+        }
+        server.onTimeout = { [weak self] in
+            guard let self else { return }
+            self.pairingServer = nil
+            guard self.setupTUIActive, self.setupTUIState.pairing != nil else { return }
+            self.setupTUIState.pairing = nil
+            self.setupTUIState.log("Pairing session timed out (5 min) — press Enter on SSH Host to retry.")
+            self.renderSetupTUI()
+        }
+        server.start()
+        renderSetupTUI()
+    }
+
+    private func confirmAgentPairing(_ resolved: AgentPairing.ResolvedHost) {
+        guard let wm = setupWM, let server = pairingServer else {
+            stopPairingServer()
+            setupTUIState.pairing = nil
+            renderSetupTUI()
+            return
+        }
+        let pairedHost = Host(
+            name: resolved.name,
+            hostname: resolved.hostname,
+            username: resolved.username,
+            port: resolved.port == 22 ? nil : resolved.port,
+            viaTailscale: resolved.viaTailscale ? true : nil
+        )
+        do {
+            try server.storeKey(for: pairedHost)
+            var hosts = wm.config.hosts ?? []
+            hosts.removeAll { $0.id == pairedHost.id }
+            hosts.insert(pairedHost, at: 0)
+            wm.config.hosts = hosts
+            try wm.saveConfig()
+            stopPairingServer()
+            setupTUIState.pairing = nil
+            setupTUIState.status = SetupTUIPermissions.snapshot(wm: wm)
+            setupTUIState.log("Paired with \(resolved.username)@\(resolved.name) (Ed25519 key installed)! Press ↵ to connect.")
+        } catch {
+            setupTUIState.log("Could not save paired host: \(error.localizedDescription)")
+        }
+        renderSetupTUI()
+    }
+
+    private func stopPairingServer() {
+        pairingServer?.stop()
+        pairingServer = nil
+    }
+
+    private func runSetupTUICommand(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "done", "exit", "quit", "q", "d":
+            exitSetupTUI()
+        case "theme":
+            if let wm = setupWM, let name = wm.switchToRandomDarkTheme() {
+                setupTUIState.themeName = name
+                setupTUIState.shaderPalette = SetupShaderPalette(palette: wm.theme.palette)
+                setupTUIState.log("Theme -> \(name)")
+                renderSetupTUI()
+            }
+        case "esc":
+            if let wm = setupWM {
+                wm.graveAsEscape.toggle()
+                do { try wm.saveConfig() } catch { wm.notice = "Could not save settings" }
+                setupTUIState.status = SetupTUIPermissions.snapshot(wm: wm)
+                setupTUIState.log("Backtick ` -> Esc: \(wm.graveAsEscape ? "ON" : "OFF")")
+                renderSetupTUI()
+            }
+        case "keys", "?":
+            setupWM?.run("Keybindings")
+            setupTUIState.log("Opened Keybindings")
+            renderSetupTUI()
+        case "settings", "o":
+            SetupTUIPermissions.openSystemSettings(state: &setupTUIState)
+            renderSetupTUI()
+        case "setup", "/setup", "/opad":
+            if let wm = setupWM {
+                setupTUIState.status = SetupTUIPermissions.snapshot(wm: wm)
+                setupTUIState.themeName = wm.theme.name
+            }
+            setupTUIState.log("Refreshed permissions")
+            renderSetupTUI()
+        default:
+            exitSetupTUI(thenRun: trimmed)
+        }
+    }
+
+    private func activateSetupTUIItem(_ item: SetupTUIItem) {
+        guard !setupTriggerBusy, let wm = setupWM else { return }
+        setupTriggerBusy = true
+        let previous = setupTUIState.status
+        if item.isPermission {
+            setupTUIState.probingItem = item
+            renderSetupTUI()
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.setupTriggerBusy = false
+                if self.setupTUIState.probingItem == item {
+                    self.setupTUIState.probingItem = nil
+                }
+            }
+            var localState = self.setupTUIState
+            let outcome = await SetupTUIPermissions.trigger(item, state: &localState, wm: wm)
+            guard self.setupTUIActive else { return }
+            // Preserve live animation counters while merging updated hints/guides from the trigger.
+            localState.probingItem = nil
+            localState.animationPhase = self.setupTUIState.animationPhase
+            localState.spinnerStep = self.setupTUIState.spinnerStep
+            localState.progressSpring = self.setupTUIState.progressSpring
+            localState.completionSweep = self.setupTUIState.completionSweep
+            self.setupTUIState = localState
+            switch outcome {
+            case .stay:
+                let next = SetupTUIPermissions.snapshot(wm: wm)
+                self.setupTUIState.autoAdvance(from: previous, to: next)
+                self.setupTUIState.syncProgress(from: previous.grantedPermissionsCount, animated: StockMotion.enabled)
+                self.setupTUIState.themeName = wm.theme.name
+                self.setupTUIState.shaderPalette = SetupShaderPalette(palette: wm.theme.palette)
+                self.renderSetupTUI()
+            case .connectHost(let host):
+                self.exitSetupTUI(connectHost: host)
+            case .startPairing:
+                self.startAgentPairing()
+            case .openGuide(let guide):
+                wm.panel = guide.panelName
+                self.renderSetupTUI()
+            }
+        }
+    }
+
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
         if TermLatency.keyAt == 0 { TermLatency.key() }
+        if setupTUIActive {
+            handleSetupTUIInput(Data(data))
+            return
+        }
         if reconnecting, wakeHost == host?.id {
             wakeInput.append(contentsOf: data)
             return
         }
         if let outbound {
+            let inAltScreen = view.terminalInputStateSnapshot()?.isAlternateBuffer ?? false
+            if slashTracker.consume(data, inAlternateScreen: inAltScreen) {
+                outbound.yield(.bytes([0x15])) // Ctrl+U clears `/setup` off remote prompt
+                onStartLiveSSHSetupTUI?()
+                return
+            }
             predictiveEcho.isEnabled = (host?.predictiveEcho == true) || UserDefaults.standard.bool(forKey: "terminal.predictiveEcho")
             if predictiveEcho.isEnabled {
                 let cursorX = view.terminalStateSnapshot().cursor.col
@@ -1136,6 +1614,10 @@ final class ShellTerminalView: TerminalView {
     private func demoEnter(_ entered: String) {
         guard let command = DemoShell.command(entered), let handler = onDemoCommand else {
             view.feed(text: DemoShell.run(entered, leader: leaderGlyph, size: (grid.rows, grid.columns)))
+            return
+        }
+        if command == .setup {
+            onStartSetupTUI?()
             return
         }
         if case .ssh(let target) = command {
@@ -1180,6 +1662,7 @@ final class ShellTerminalView: TerminalView {
         let newSize = GridSize(columns: newCols, rows: newRows)
         guard newSize != grid else { return }
         grid = newSize
+        if setupTUIActive { renderSetupTUI() }
         scheduleResize()
     }
 
@@ -1531,6 +2014,7 @@ struct TerminalSurface: UIViewRepresentable {
         if context.coordinator.theme != theme {
             theme.apply(to:view); context.coordinator.theme = theme
             session.rethemeFirstRunHint(color: theme.fgMuted)
+            session.rerenderSetupTUIIfActive(theme: theme)
         }
     }
 }

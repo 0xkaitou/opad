@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "catalogUrl": "https://raw.githubusercontent.com/0xkaitou/opad/main/catalog/plugins.json",
+  "plugins": [
+    {
+      "slug": "dracula",
+      "name": "Dracula",
+      "kind": "theme",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "High-contrast dark theme with purple, pink, and cyan accents.",
+      "icon": "󰏘",
+      "tags": ["dark", "purple", "classic"],
+      "colorsToml": "mode = \"dark\"\nbackground = \"#282a36\"\nforeground = \"#f8f8f2\"\naccent = \"#bd93f9\"\ncursor = \"#f8f8f2\"\nselection_background = \"#44475a\"\nselection_foreground = \"#f8f8f2\"\ncolor0 = \"#21222c\"\ncolor1 = \"#ff5555\"\ncolor2 = \"#50fa7b\"\ncolor3 = \"#f1fa8c\"\ncolor4 = \"#bd93f9\"\ncolor5 = \"#ff79c6\"\ncolor6 = \"#8be9fd\"\ncolor7 = \"#f8f8f2\"\ncolor8 = \"#6272a4\"\ncolor9 = \"#ff6e6e\"\ncolor10 = \"#69ff94\"\ncolor11 = \"#ffffa5\"\ncolor12 = \"#d6acff\"\ncolor13 = \"#ff92df\"\ncolor14 = \"#a4ffff\"\ncolor15 = \"#ffffff\"\n"
+    },
+    {
+      "slug": "one-dark",
+      "name": "One Dark",
+      "kind": "theme",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Balanced charcoal dark palette inspired by Atom One Dark.",
+      "icon": "󰏘",
+      "tags": ["dark", "blue", "balanced"],
+      "colorsToml": "mode = \"dark\"\nbackground = \"#282c34\"\nforeground = \"#abb2bf\"\naccent = \"#61afef\"\ncursor = \"#528bff\"\nselection_background = \"#3e4451\"\nselection_foreground = \"#abb2bf\"\ncolor0 = \"#282c34\"\ncolor1 = \"#e06c75\"\ncolor2 = \"#98c379\"\ncolor3 = \"#e5c07b\"\ncolor4 = \"#61afef\"\ncolor5 = \"#c678dd\"\ncolor6 = \"#56b6c2\"\ncolor7 = \"#abb2bf\"\ncolor8 = \"#5c6370\"\ncolor9 = \"#e06c75\"\ncolor10 = \"#98c379\"\ncolor11 = \"#e5c07b\"\ncolor12 = \"#61afef\"\ncolor13 = \"#c678dd\"\ncolor14 = \"#56b6c2\"\ncolor15 = \"#ffffff\"\n"
+    },
+    {
+      "slug": "solarized-dark",
+      "name": "Solarized Dark",
+      "kind": "theme",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Precision low-glare deep teal palette with calibrated accent hues.",
+      "icon": "󰏘",
+      "tags": ["dark", "teal", "precision"],
+      "colorsToml": "mode = \"dark\"\nbackground = \"#002b36\"\nforeground = \"#839496\"\naccent = \"#268bd2\"\ncursor = \"#93a1a1\"\nselection_background = \"#073642\"\nselection_foreground = \"#eee8d5\"\ncolor0 = \"#073642\"\ncolor1 = \"#dc322f\"\ncolor2 = \"#859900\"\ncolor3 = \"#b58900\"\ncolor4 = \"#268bd2\"\ncolor5 = \"#d33682\"\ncolor6 = \"#2aa198\"\ncolor7 = \"#eee8d5\"\ncolor8 = \"#586e75\"\ncolor9 = \"#cb4b16\"\ncolor10 = \"#586e75\"\ncolor11 = \"#657b83\"\ncolor12 = \"#839496\"\ncolor13 = \"#6c71c4\"\ncolor14 = \"#93a1a1\"\ncolor15 = \"#fdf6e3\"\n"
+    },
+    {
+      "slug": "docker-count",
+      "name": "Docker Containers",
+      "kind": "widget",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Waybar pill showing running Docker container count over SSH.",
+      "icon": "󰡨",
+      "tags": ["waybar", "docker", "containers"],
+      "widget": {
+        "name": "docker-count",
+        "exec": "sh -c 'n=$(docker ps -q 2>/dev/null | wc -l | tr -d \" \"); printf \"{\\\"text\\\":\\\"󰡨 %s\\\",\\\"tooltip\\\":\\\"%s running containers\\\"}\" \"$n\" \"$n\"'",
+        "returnType": "json",
+        "interval": 15,
+        "onClick": "lazydocker"
+      }
+    },
+    {
+      "slug": "git-status",
+      "name": "Git Repo Status",
+      "kind": "widget",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Shows current Git branch and dirty indicator for your host workspace.",
+      "icon": "󰊢",
+      "tags": ["waybar", "git", "dev"],
+      "widget": {
+        "name": "git-status",
+        "exec": "sh -c 'b=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo \"-\"); d=$(git status --porcelain 2>/dev/null | wc -l | tr -d \" \"); m=\"\"; [ \"$d\" != \"0\" ] && m=\"*\"; printf \"{\\\"text\\\":\\\"󰊢 %s%s\\\",\\\"tooltip\\\":\\\"Branch %s (%s changed)\\\"}\" \"$b\" \"$m\" \"$b\" \"$d\"'",
+        "returnType": "json",
+        "interval": 10,
+        "onClick": "lazygit"
+      }
+    },
+    {
+      "slug": "gpu-load",
+      "name": "Host GPU / Thermal",
+      "kind": "widget",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Displays host GPU utilization or CPU package temperature on Waybar.",
+      "icon": "󰢮",
+      "tags": ["waybar", "gpu", "thermal"],
+      "widget": {
+        "name": "gpu-load",
+        "exec": "sh -c 'if command -v nvidia-smi >/dev/null 2>&1; then s=$(nvidia-smi --query-gpu=utilization.gpu,temperature.gpu --format=csv,noheader,nounits | head -n1 | awk -F\", \" \"{printf \\\"%s%% %sC\\\", \\$1, \\$2}\"); else t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0); s=\"$((t/1000))C\"; fi; printf \"{\\\"text\\\":\\\"󰢮 %s\\\",\\\"tooltip\\\":\\\"Host thermal/GPU: %s\\\"}\" \"$s\" \"$s\"'",
+        "returnType": "json",
+        "interval": 5,
+        "onClick": "btop"
+      }
+    },
+    {
+      "slug": "github",
+      "name": "GitHub",
+      "kind": "web-app",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Repositories, pull requests, issues, and Actions in a native web tile.",
+      "icon": "󰊤",
+      "tags": ["dev", "code", "git"],
+      "webApp": {
+        "name": "GitHub",
+        "url": "https://github.com"
+      }
+    },
+    {
+      "slug": "linear",
+      "name": "Linear",
+      "kind": "web-app",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Fast keyboard-first issue tracking and sprint planning.",
+      "icon": "󰄬",
+      "tags": ["productivity", "issues", "planning"],
+      "webApp": {
+        "name": "Linear",
+        "url": "https://linear.app"
+      }
+    },
+    {
+      "slug": "excalidraw",
+      "name": "Excalidraw",
+      "kind": "web-app",
+      "version": "1.0.0",
+      "author": "opad-community",
+      "summary": "Collaborative hand-drawn architecture diagrams and whiteboarding.",
+      "icon": "󰏪",
+      "tags": ["design", "diagrams", "whiteboard"],
+      "webApp": {
+        "name": "Excalidraw",
+        "url": "https://excalidraw.com"
+      }
+    }
+  ]
+}

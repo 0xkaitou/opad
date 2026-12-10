@@ -25,7 +25,7 @@ struct ShellPanel: View {
         ("Keybindings","⌥ K","Keybindings"),("Run setup again","","Setup"),
         ("Capture","⌥ ⇧ C","capture-annotate"),("Capture to Pencil (annotate)","⌥ ⇧ A","capture-pencil"),("Capture modes","","capture-modes"),("Capture workspace","","capture-workspace"),
         ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
-        ("Clipboard history","⌥ ⌃ V","Clipboard"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
+        ("Clipboard history","⌥ ⌃ V","Clipboard"),("Plugin Store","","Plugin Store"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
         ("Replay notifications","⌥ ⇧ N","replay-notifications"),("Voice dictation","⌥ ⇧ X","voice-dictation"),
         ("Share a folder over the file server…","","file-server-add-folder"),
         ("Connect to tailnet…","","tailnet-connect")
@@ -108,6 +108,8 @@ struct ShellPanel: View {
             KeybindingsMenuView(wm: wm)
         } else if name == "Clipboard" {
             ClipboardModalView(wm: wm, store: wm.clipboard)
+        } else if name == "Plugin Store" {
+            PluginStoreView(wm: wm, store: wm.pluginStore)
         } else {
         VStack(spacing:0) {
             do {

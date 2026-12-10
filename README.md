@@ -4,7 +4,7 @@
 
 Unofficial. Not affiliated with Omarchy or 37signals. Not Linux on iPad: a native iPadOS shell that SSHes into your Linux box.
 
-![OPad in the Kanagawa theme: Terminal, Folio Files, Notes, Waybar and Liquid Glass Dock tiled on iPadOS](docs/assets/kanagawa-hero.png)
+![OPad in the Kanagawa theme: a terminal, Files, Notes and the translucent Omarchy dock tiled under the Omarchy bar](docs/assets/kanagawa-hero.png)
 
 ## Quickstart: Let Your AI Agent Set Up OPad
 
@@ -22,8 +22,9 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.1.2.ipa from the Releases page with
-   AltStore or SideStore, then type `ssh <user>@<address>` in OPad's Terminal.
+   On Linux (no Xcode): tell me to install OPad-v0.2.0.ipa from the Releases page with
+   AltStore or SideStore, then open OPad's Terminal, press Enter on "SSH Host & Agent"
+   in the Setup TUI, and run the 1-line `scripts/pair.sh` command it shows on this computer.
 ```
 
 When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-paired iPad connects straight to that host; then run your agent there and choose **Omarchy Menu › Setup › Send OPad Setup to Agent** so it can tune your themes, web apps and keybindings.
@@ -32,7 +33,7 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.1.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
+| **AltStore / SideStore** | Download `OPad-v0.2.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
@@ -138,7 +139,7 @@ OPad sends a 16 kHz mono WAV as multipart `file=dictation.wav` with `response_fo
 
 The shell uses SwiftUI and UIKit. SwiftTerm 1.99.4 renders terminal cells, Citadel 0.9.2 provides SSH, WebKit hosts web content and PencilKit handles drawing. Rendering targets ProMotion on compatible hardware; frame rate and Pencil latency have to be measured on a physical iPad (Simulator screenshots show layout only).
 
-A fresh launch opens an empty desktop in a random dark stock theme, with an arrow on the Dock's Terminal (click it or press Option–Return). There is no setup wizard: the terminal greets you with three numbered steps (connect a host, launch your AI agent over SSH, turn on Guided Access) and commands to try (`connect`, `ssh user@host`, `theme`, `esc`, `tour`, `keys`). A host seeded with `setup-mac.sh --seed-host` gets the same desktop, and its Terminal connects straight to that host. You can also add an SSH host with Option–comma or **Setup › Run setup again** in the Omarchy Menu.
+A fresh launch opens an empty desktop in a random dark stock theme, with a **Get Started** arrow rising above the Dock's Terminal (click it or press Option–Return). Opening Terminal launches OPad's interactive ANSI **Setup TUI** right inside the shell (reopen anytime with `/setup` or **Omarchy Menu › Setup**): a live permissions checklist for Face ID, Local Network, Photos, and Mic + Dictation, instant toggles for Backtick → Esc and Notes Autocorrect, **Zero-Form SSH Agent Pairing** via `scripts/pair.sh` (one command on Mac/Linux, one Enter press to confirm on iPad), and a live bottom prompt (`theme`, `ssh user@host`, `esc`, `keys`, `done`). A host seeded with `setup-mac.sh --seed-host` connects straight over SSH, and you can still edit hosts anytime with Option–comma.
 
 ## Set up with an AI agent
 
@@ -232,7 +233,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.1.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.2.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh
@@ -373,5 +374,10 @@ Connect a USB-C monitor to put workspaces 1–5 on the monitor and 6–9 on the 
 Builds can embed userspace Tailscale so SSH tiles reach hosts on your private network without a separate VPN app. It is off by default and needs a locally built framework; see [docs/EMBEDDED-TAILSCALE.md](docs/EMBEDDED-TAILSCALE.md).
 
 ## License
+
+## Plugin Store & Workspace Hover Preview
+
+- **PR-Backed Plugin Store** (**Omarchy Menu → Install → Plugin Store** or **Setup → Plugins → Browse Store**): 1-tap install and removal of community Themes, Waybar Host Widgets, and Web Apps backed by [`catalog/plugins.json`](catalog/plugins.json) (offline-ready with bundled fallback), plus **Install from URL** validated by the shared Rust `opad-core` engine. See [docs/CONTRIBUTING-PLUGINS.md](docs/CONTRIBUTING-PLUGINS.md) to add a plugin via a 1-file PR.
+- **Workspace Hover Preview**: Hovering over an occupied Waybar workspace pill (1–9) reveals a sharp Omarchy preview card (live cached thumbnail or proportional tile schematic, inspired by [tornikegomareli/omarchy-spaces](https://github.com/tornikegomareli/omarchy-spaces)) with click-to-focus on individual miniature tiles. Toggleable under **Plugin Store → Built-in** or **Setup → Plugins**.
 
 OPad source is available under the [MIT License](LICENSE). Dependency and theme credits are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

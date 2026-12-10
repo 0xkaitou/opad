@@ -862,6 +862,14 @@ struct TerminalTile: View {
             session.disconnected = { [weak manager] in manager?.remote.detach(sourceID) }
             session.onDemoCommand = { [weak manager] command in manager?.runTerminalOnboarding(command) ?? [] }
             session.onSoftKeyAction = { [weak manager] action in manager?.run(action) }
+            session.onStartSetupTUI = { [weak manager, weak session] in
+                guard let manager, let session else { return }
+                session.startSetupTUI(wm: manager, pendingHost: session.host)
+            }
+            session.onStartLiveSSHSetupTUI = { [weak manager, weak session] in
+                guard let manager, let session else { return }
+                session.startSetupTUI(wm: manager, pendingHost: nil, preserveLiveSSH: session.connected && !session.demo)
+            }
             session.resolveSSH = { [weak manager] target in
                 guard let manager, let host = manager.savedHost(for: target) else { return nil }
                 manager.setTileAddress(host.id, for: sourceID)
@@ -884,13 +892,28 @@ struct TerminalTile: View {
                             leader: wm.leader, color: wm.theme.fgMuted)
                     }
                 }
+            } else if wm.pendingSetupTUITile == tile.id {
+                wm.pendingSetupTUITile = nil
+                session.startSetupTUI(wm: wm, pendingHost: nil)
             } else if tile.onboardingLocal == true {
-                session.firstRunHint(leader: wm.leader, color: wm.theme.fgMuted)
+                if SetupTUI.shouldAutoStart() {
+                    session.startSetupTUI(wm: wm, pendingHost: nil)
+                } else {
+                    session.firstRunHint(leader: wm.leader, color: wm.theme.fgMuted)
+                }
             } else if session.host == nil, let host = wm.config.hosts?.first(where: { $0.id == tile.address }) ?? wm.config.hosts?.first {
-                session.host = host
-                session.connect()
+                if SetupTUI.shouldAutoStart() {
+                    session.startSetupTUI(wm: wm, pendingHost: host)
+                } else {
+                    session.host = host
+                    session.connect()
+                }
             } else if session.host == nil {
-                session.localBanner(leader: wm.leader)
+                if SetupTUI.shouldAutoStart() {
+                    session.startSetupTUI(wm: wm, pendingHost: nil)
+                } else {
+                    session.localBanner(leader: wm.leader)
+                }
             }
             publishTitle()
             wm.remote.reconcile(wm.desk)
@@ -914,6 +937,10 @@ struct TerminalTile: View {
         }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("opad.terminalReconnect"),object:session)) { event in
             NotificationCenter.default.post(name:Notification.Name("opad.workspaceReconnect"),object:tile.id,userInfo:event.userInfo)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opad.openSetupTUI"))) { event in
+            guard (event.object as? UUID) == tile.id else { return }
+            session.startSetupTUI(wm: wm, pendingHost: session.host)
         }
         .alert("Trust SSH host key?", isPresented: Binding(get:{ session.fingerprint != nil },set:{ _ in })) {
             Button("Trust") { session.trust(true) }

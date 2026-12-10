@@ -585,6 +585,9 @@ struct OmarchyMenuView: View {
         case .runSetupAgain:
             wm.dismiss()
             wm.run("Setup")
+        case .openSetupTUI:
+            wm.dismiss()
+            wm.openSetupTUI()
         case .sendAgentSetupPrompt:
             wm.dismiss()
             wm.sendAgentSetupPrompt()
@@ -618,6 +621,9 @@ struct OmarchyMenuView: View {
             navigator.refresh(root: wm.buildOmarchyMenuRoot())
         case .toggleWaybarImport:
             wm.toggleActiveHostWaybarImport()
+            navigator.refresh(root: wm.buildOmarchyMenuRoot())
+        case .toggleWorkspacePreview:
+            wm.setWorkspacePreviewEnabled(!wm.workspacePreviewEnabled)
             navigator.refresh(root: wm.buildOmarchyMenuRoot())
         case .toggleScratchpad:
             wm.run("scratchpad")

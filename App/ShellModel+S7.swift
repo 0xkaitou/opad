@@ -251,7 +251,8 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             activeHostName: activeHost?.name,
             focusedTilePrivate: currentTile?.isPrivate,
             customWidgets: widgets.activeDefinitions(for: activeHost),
-            extensions: mergedExt
+            extensions: mergedExt,
+            workspacePreviewEnabled: workspacePreviewEnabled
         )
         return OmarchyMenuCatalog.buildRoot(context: context)
     }
@@ -332,5 +333,103 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             AppPasteboard.board.string = [ctx.title, ctx.host].compactMap { $0 }.joined(separator: " · ")
             notice = "Copied tile context"
         }
+    }
+}
+
+// MARK: - Plugin Store & Built-in QoL Module Helpers
+
+extension WindowManager {
+    var workspacePreviewEnabled: Bool {
+        config.plugins?.workspacePreviewEnabled ?? true
+    }
+
+    var emojiShortcodesEnabled: Bool {
+        config.plugins?.emojiShortcodesEnabled ?? true
+    }
+
+    func setWorkspacePreviewEnabled(_ enabled: Bool) {
+        var plugins = config.plugins ?? PluginsConfig()
+        plugins.workspacePreviewEnabled = enabled
+        config.plugins = plugins
+        try? saveConfig()
+        if !enabled {
+            workspaceHover.dismissImmediately()
+        }
+        notice = enabled ? "Workspace hover preview enabled" : "Workspace hover preview disabled"
+    }
+
+    /// Switches to workspace `index` (0...8), capturing a lightweight downscaled snapshot of the
+    /// occupied workspace being left and optionally focusing a specific tile upon arrival.
+    func switchWorkspace(to index: Int, focusing tileID: UUID? = nil) {
+        guard desk.spaces.indices.contains(index) else { return }
+        workspaceHover.dismissImmediately()
+        let previous = desk.active
+        if previous != index {
+            let prevTiles = desk.spaces[previous].root?.tiles ?? []
+            if !prevTiles.isEmpty {
+                let hasPrivate = prevTiles.contains { $0.isPrivate || $0.isIncognito }
+                if !hasPrivate {
+                    let topInset: CGFloat = (!barHidden && barPosition == .top) ? ShellGeometry.waybarHeight : 0
+                    workspaceSnapshots.capture(
+                        workspace: previous,
+                        tileCount: prevTiles.count,
+                        from: sceneWindow,
+                        cropTopInset: topInset
+                    )
+                }
+            } else {
+                workspaceSnapshots.invalidate(workspace: previous)
+            }
+        }
+        // R22h w-G4: a workspace switch ends the guest focus (it used to come back on return).
+        // R22j w-J1: arriving with the workspace's focus on a window hidden under a pinned pop-out moves it off.
+        flushNotes()
+        desk.guest = nil
+        desk.active = index
+        desk.uncoverFocus(in: area)
+        dismiss()
+        if let tileID {
+            focusTile(tileID, claim: true)
+        }
+    }
+
+    func setEmojiShortcodesEnabled(_ enabled: Bool) {
+        var plugins = config.plugins ?? PluginsConfig()
+        plugins.emojiShortcodesEnabled = enabled
+        config.plugins = plugins
+        try? saveConfig()
+        notice = enabled ? ":shortcode: emoji picker enabled" : ":shortcode: emoji picker disabled"
+    }
+
+    func applyPluginInstall(_ manifest: PluginManifest, result: PluginInstallResult) {
+        _ = reloadConfigFromDisk()
+        switch manifest.kind {
+        case .theme:
+            Theme.refresh(userDirectory: documents.appendingPathComponent("Themes", isDirectory: true))
+            if let slug = result.themeSlug {
+                choose("user:" + slug)
+            }
+        case .widget:
+            widgets.tick()
+        case .webApp:
+            refreshUserIcons()
+        }
+        notice = "Installed \(manifest.name)"
+    }
+
+    func applyPluginRemove(_ manifest: PluginManifest, result: PluginRemoveResult) {
+        _ = reloadConfigFromDisk()
+        switch manifest.kind {
+        case .theme:
+            Theme.refresh(userDirectory: documents.appendingPathComponent("Themes", isDirectory: true))
+            if let removedSlug = result.removeThemeSlug, theme.id == "user:" + removedSlug {
+                choose("builtin:tokyo-night")
+            }
+        case .widget:
+            widgets.tick()
+        case .webApp:
+            refreshUserIcons()
+        }
+        notice = "Removed \(manifest.name)"
     }
 }

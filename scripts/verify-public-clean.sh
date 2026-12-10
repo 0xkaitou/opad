@@ -29,7 +29,7 @@ allowed = ["somali", "0xkaitou"]
 
 rx = re.compile("|".join(re.escape(p) for p in patterns), re.I)
 allow = re.compile("|".join(re.escape(a) for a in allowed), re.I)
-skip_dirs = {".git", "DerivedData", ".build", "build", "xcuserdata"}
+skip_dirs = {".git", "DerivedData", ".build", "build", "xcuserdata", "target"}
 self_paths = {os.path.join("scripts", "verify-public-clean.sh"), os.path.join("scripts", "private-patterns.local")}
 
 hits = 0

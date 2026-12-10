@@ -29,7 +29,7 @@ Pick the entry point that matches what your human asked for:
 | `Tests/` | `CoreTests` (unit tests for `Core/`). |
 | `AppTests/` | `ShellIntegrationTests`, hosted in the app. |
 | `UITests/` | `ShellUITests` (hardware-keyboard UI tests, driven by `scripts/test-simulator.py`). |
-| `scripts/` | Setup (`setup-mac.sh`, `setup-linux.sh`, `seed-ssh.sh`, `screen-ipad.sh`), checks, and the host GUI helper. |
+| `scripts/` | Setup (`setup-mac.sh`, `setup-linux.sh`, `seed-ssh.sh`, `pair.sh`, `screen-ipad.sh`), checks, and the host GUI helper. |
 | `tools/opad-ctl` | Python CLI for the local Control API on port 8491: state, screenshot, open, web, toast, notify, bar-widget. |
 | `examples/omarchy-pad.json` | Sample seed config (hosts, web apps, workspaces). |
 
@@ -47,7 +47,7 @@ Pick the entry point that matches what your human asked for:
 | Omarchy Menu and AppGrid | `Core/OmarchyMenuCatalog.swift` (items and `OmarchyMenuAction`), `App/OmarchyMenuView.swift`, `App/Pickers.swift` (`AppGridView` lists the menu's `root.apps` group), `Core/AppIconResolver.swift` (app glyphs) |
 | Keybindings | `App/KeyboardBindings.swift` (chord table), `WindowManager.run(_:)` in `App/ShellModel.swift` (actions), `Core/KeybindingsCatalog.swift` (the Option–Shift–/ sheet) |
 | Browser and Shields | `App/NativeTiles.swift` (web tiles), `App/BrowserChrome.swift`, `App/Shields.swift`, `Core/BrowserShield.swift`, `Core/ContentBlockerRules.swift`, `Core/AdblockListParser.swift`, `Core/FilterListCatalog.swift`, `Core/PrivateBrowsing.swift`, `App/WebFullscreenExit.swift` |
-| Terminal and SSH | `App/Terminal.swift` (SwiftTerm and Citadel), `Core/SSHConfigParser.swift`, `App/ProxyJumpTransport.swift`, `App/PredictiveEcho.swift`, `Core/PredictiveEchoEngine.swift`, `App/LoopbackForward.swift`, `Core/BonjourSSHDiscovery.swift` |
+| Terminal and SSH | `App/Terminal.swift` (SwiftTerm and Citadel), `Core/SSHConfigParser.swift`, `App/ProxyJumpTransport.swift`, `App/PredictiveEcho.swift`, `Core/PredictiveEchoEngine.swift`, `App/LoopbackForward.swift`, `Core/BonjourSSHDiscovery.swift`, `Core/AgentPairing.swift`, `App/AgentPairingServer.swift` |
 | Files and SFTP | `Core/FilesModel.swift`, `Core/FilesBackend.swift`, `App/FilesTile.swift`, `App/FilesSFTP.swift` |
 | Remote Display (Linux GUI apps) | `App/RemoteDisplayTile.swift`, `App/RemoteDisplayBridge.swift`, `Core/RemoteDisplaySpec.swift`, host helper `scripts/host-gui-stream.sh` |
 | Dictation | `App/VoiceDictation.swift`, `App/DictationAudioCapture.swift`, `Core/VoiceDictationModel.swift`, `Core/DictationEngine.swift` |
@@ -143,6 +143,16 @@ A game is a folder `<slug>/index.html` (with an optional `icon.svg`) next to a s
 **Theme.** Any Omarchy `colors.toml` works. Users drop it at Files › On My iPad › OPad › Themes/<name>/colors.toml (optionally with a `background` image) and pick it with Option–T. To ship one, add `Resources/Themes/<name>/colors.toml`. `Core/OmarchyPalette.swift` parses it; the format is in [DESIGN.md](DESIGN.md).
 
 **Keybinding.** Add a row to the chord table in `App/KeyboardBindings.swift` (`.init(code:.keyboardX, input:"x", action:"my-action", flags:[.alternate,.shift])`; Option is SUPER). Handle `"my-action"` in `WindowManager.run(_:)` in `App/ShellModel.swift`. List it in `Core/KeybindingsCatalog.swift` so the Option–Shift–/ sheet shows it. Check the table for a chord that is already taken (`Tests/KeyboardTests.swift`). Cmd chords belong to iPadOS.
+
+### 5. Opening OPad's Setup & Permissions TUI from SSH
+
+If a user reports Face ID, Local Network, Photos, or Dictation permissions not working, open OPad's live Interactive Setup TUI right inside their SSH terminal without disconnecting by emitting `OSC 777;opad;setup`:
+
+```bash
+printf '\033]777;opad;setup\007'
+```
+
+Users can also reopen it anytime by typing `/setup` (or `/opad`) in DemoShell or any primary-screen SSH prompt, or via **Super + Space -> Setup -> Setup Checklist (TUI)**.
 
 ## More
 
