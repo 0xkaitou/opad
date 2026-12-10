@@ -53,6 +53,7 @@ struct TileView: View {
         case .pencil: return "Sketch"
         case .settings: return "Settings / Hosts"
         case .remoteDisplay: return wm.guiStream.label(for: tile)
+        case .gameStream: return wm.gameStream.label(for: tile)
         case .notes: return wm.tileContexts[tile.id]?.title ?? "Notes"
         case .share: return "Shared folder"
         case .files: return wm.tileContexts[tile.id]?.title ?? "Files"
@@ -102,6 +103,7 @@ struct TileView: View {
             case .pencil: sketch
             case .settings: SettingsForm(wm:wm)
             case .remoteDisplay: RemoteDisplayTile(wm:wm,tile:tile,focused:current)
+            case .gameStream: GameStreamTile(wm:wm,tile:tile,focused:current)
             case .notes: NotesTile(wm:wm, tile:tile, focused:current)
             case .share: UnavailableTile(wm: wm, title: "Shared folder")
             case .files: FilesTile(wm:wm, tile:tile, focused:current)
@@ -343,6 +345,9 @@ struct TileView: View {
                     NerdIcon(session.syncClipboard ? BarGlyph.clipboard : BarGlyph.clipboardOutline)
                         .foregroundStyle(Color(session.syncClipboard ? theme.accent : theme.fgMuted))
                 }.accessibilityLabel("Sync clipboard").accessibilityValue(session.syncClipboard ? "On" : "Off")
+            }
+            if tile.kind == .gameStream {
+                Text(wm.gameStream.hostLabel(for: tile)).foregroundStyle(Color(theme.fgMuted)).lineLimit(1)
             }
             if focused { Circle().fill(Color(theme.accent)).frame(width:6,height:6) }
             Button("×") { focus(); wm.run("close") }.frame(width:24,height:24).accessibilityLabel("Close " + label).accessibilityValue(focused ? "Focused" : "").accessibilityIdentifier(wm.desk.scratchpad?.tile.id == tile.id ? "scratchpad-close-\(tile.kind.rawValue)" : "workspace-\(workspaceIndex ?? -1)-close-\(tile.kind.rawValue)")
@@ -822,11 +827,6 @@ struct TerminalTile: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
                 .accessibilityIdentifier("tui-exit-footer")
-            } else if !session.status.isEmpty {
-                // R24b n-N10: inset like the exit footer, so a narrow tile's error never starts on the border.
-                Button(session.status) { session.connect() }.font(StockAppearance.font(size:11,weight:.regular))
-                    .foregroundStyle(Color(wm.theme.warn)).fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12).padding(.bottom, 4)
             } else if TerminalOnboarding.showsFooterNote(session.footerNote, demo: session.demo, hasHost: session.host != nil) {
                 Text(session.footerNote).font(StockAppearance.font(size:11,weight:.regular))
                     .foregroundStyle(Color(wm.theme.fgMuted)).padding(.bottom, 4)

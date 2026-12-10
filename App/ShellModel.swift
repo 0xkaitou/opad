@@ -42,6 +42,7 @@ struct TileContext: Equatable {
         didSet {
             remote.reconcile(desk)
             guiStream.reconcile(desk)
+            gameStream.reconcile(desk)
             if desk.active != oldValue.active {
                 urgent.remove(desk.active)
                 contextBarOpen = false
@@ -205,6 +206,7 @@ struct TileContext: Equatable {
     let agentUsage = AgentUsageController()
     let webFilePicker = WebFilePickerController()
     let guiStream = RemoteDisplayBridge()
+    let gameStream = GameStreamCoordinator()
     let tailscale = TailscaleBridgeController()
     /// Settings › Omarchy Sync and Setup › Omarchy Sync in the Omarchy Menu.
     lazy var omarchySync = OmarchySync(wm: self)
@@ -268,6 +270,7 @@ struct TileContext: Equatable {
         // Production only (tests pass their own storage): fold the old per-web-app cookie stores into the shared one.
         if storage == nil { WebStoreMigration.shared.start(webAppURLs: (seed.webApps ?? []).map(\.url)) }
         guiStream.wm = self
+        gameStream.wm = self
         notice = issue
         lock.wm = self
         screensaver.onWake = { [weak self] in self?.lock.screensaverWoke(); self?.requestRefocus() }
@@ -351,6 +354,7 @@ struct TileContext: Equatable {
         case .pencil: return TileContext(title: CaptureAnnotate.isCaptureTile(tile) ? "Annotate" : "Sketch", host:"pencil")
         case .settings: return TileContext(title:"Settings", host:"hosts")
         case .remoteDisplay: return TileContext(title:guiStream.label(for:tile), host:guiStream.hostLabel(for:tile))
+        case .gameStream: return TileContext(title:gameStream.label(for:tile), host:gameStream.hostLabel(for:tile))
         case .notes: return TileContext(title:"Notes", host:"notes")
         case .share: return TileContext(title:"Shared folder", host:"share")
         case .files: return TileContext(title:"Files", host:"files")
@@ -651,6 +655,8 @@ struct TileContext: Equatable {
         case .reconnect:
             if tile.kind == .remoteDisplay {
                 guiStream.session(for: tile).start(using: self, initialSize: area.size)
+            } else if tile.kind == .gameStream {
+                gameStream.reconnect(tileID: tile.id)
             }
         case .headers:
             run("minimal")
@@ -823,6 +829,20 @@ struct TileContext: Equatable {
         return nil
     }
     /// R24k w-L5: launches the configured GUI preset `name` (menu and AppGrid rows), as the Search list does.
+    func openGameStream(preset: GameStreamPreset, directHost: String? = nil, directPort: UInt16? = nil, testPattern: Bool = false) {
+        let hosts = config.hosts ?? []
+        let singleHostID = hosts.count == 1 ? hosts.first?.id : nil
+        let req = GameStreamRequest(
+            name: preset.title,
+            host: singleHostID,
+            preset: preset,
+            directHost: directHost,
+            directPort: directPort,
+            testPattern: testPattern || preset == .testPattern
+        )
+        open(.gameStream, req.encoded(), overflow: true)
+    }
+
     func openGUIApp(named name: String) {
         guard let preset = config.guiApps?.first(where: { $0.name == name }),
               let encoded = RemoteDisplayRequest(preset: preset).encode() else { return }
@@ -1410,6 +1430,12 @@ struct TileContext: Equatable {
         case BarSettings.toggleAction: setBarHidden(!barHidden)
         case "gui-app":
             if panel == "Linux GUI app" { dismiss() } else { preview = nil; panel = "Linux GUI app" }
+        case "game-stream":
+            openGameStream(preset: .custom)
+        case "game-stream-steam":
+            openGameStream(preset: .steam)
+        case "game-stream-heroic":
+            openGameStream(preset: .heroic)
         case "notes":
             flushNotes()
             let held = NotesStore.heldNoteIDs(in: desk, excluding: UUID())
@@ -2356,6 +2382,12 @@ final class ShellWindow: UIWindow {
                             flags: upFlags,
                             isRepeat: false
                         )
+                    } else if let tile = destination.currentTile, tile.kind == .gameStream {
+                        _ = destination.gameStream.deliverKey(
+                            tileID: tile.id,
+                            hidUsage: record.usage.rawValue,
+                            pressed: false
+                        )
                     }
                     consumed = true
                 }
@@ -2407,6 +2439,16 @@ final class ShellWindow: UIWindow {
                     consumed = true
                     continue
                 }
+                if destination.panel == nil, let tile = destination.currentTile, tile.kind == .gameStream,
+                   destination.gameStream.deliverKey(
+                       tileID: tile.id,
+                       hidUsage: UIKeyboardHIDUsage.keyboardGraveAccentAndTilde.rawValue,
+                       pressed: true
+                   ) {
+                    remoteKeys[code] = RemoteKeyRecord(usage: .keyboardGraveAccentAndTilde, characters: "`", stripModifiers: true)
+                    consumed = true
+                    continue
+                }
                 let fresh = intercepted.press(code)
                 if fresh {
                     manager.run("insert-backtick", hardware: true)
@@ -2431,6 +2473,16 @@ final class ShellWindow: UIWindow {
                        characters: "",
                        flags: [],
                        isRepeat: press.phase == .changed
+                   ) {
+                    remoteKeys[code] = RemoteKeyRecord(usage: .keyboardEscape, characters: "", stripModifiers: true)
+                    consumed = true
+                    continue
+                }
+                if destination.panel == nil, let tile = destination.currentTile, tile.kind == .gameStream,
+                   destination.gameStream.deliverKey(
+                       tileID: tile.id,
+                       hidUsage: UIKeyboardHIDUsage.keyboardEscape.rawValue,
+                       pressed: true
                    ) {
                     remoteKeys[code] = RemoteKeyRecord(usage: .keyboardEscape, characters: "", stripModifiers: true)
                     consumed = true
@@ -2490,6 +2542,10 @@ final class ShellWindow: UIWindow {
                       destination.guiStream.deliverKey(tileID: tile.id, type: "keydown", hidUsage: code.rawValue, characters: key.characters, flags: flags, isRepeat: press.phase == .changed) {
                 remoteKeys[code] = RemoteKeyRecord(usage: code, characters: nil, stripModifiers: false)
                 destination.remoteTyped(key.characters, flags: flags, tile: tile.id)
+                consumed = true
+            } else if destination.panel == nil, let tile = destination.currentTile, tile.kind == .gameStream,
+                      destination.gameStream.deliverKey(tileID: tile.id, hidUsage: code.rawValue, pressed: true) {
+                remoteKeys[code] = RemoteKeyRecord(usage: code, characters: nil, stripModifiers: false)
                 consumed = true
             } else if destination !== manager, manager.displays?.relay(key.keyCode, text: key.characters, flags: flags, to: destination) == true {
                 intercepted.press(code)

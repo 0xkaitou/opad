@@ -282,4 +282,27 @@ final class TerminalOnboardingTests: XCTestCase {
         XCTAssertTrue(TerminalOnboarding.arrowVisible(.init()))
         XCTAssertFalse(TerminalOnboarding.arrowVisible(.init(ready: false)))
     }
+
+    func testInlineTerminalErrorFormattingAndDisconnectedCommands() {
+        let err = TerminalInlineMessage.error(hostLabel: "gpu-box", message: "Connection timed out · Reconnect")
+        XCTAssertTrue(err.contains("\u{1b}[31mssh: gpu-box — Connection timed out\u{1b}[0m"))
+        XCTAssertFalse(err.contains("· Reconnect"))
+        XCTAssertTrue(err.contains("Press Enter to reconnect, or type /setup"))
+        XCTAssertTrue(err.hasSuffix(TerminalInlineMessage.prompt))
+
+        let disc = TerminalInlineMessage.disconnected(hostLabel: "gpu-box")
+        XCTAssertTrue(disc.contains("\u{1b}[33mssh: disconnected from gpu-box\u{1b}[0m"))
+        XCTAssertTrue(disc.contains("Press Enter to reconnect, or type /setup"))
+
+        let conn = TerminalInlineMessage.connecting(hostLabel: "dev@100.64.0.42")
+        XCTAssertTrue(conn.contains("ssh: connecting to dev@100.64.0.42"))
+
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected(""), .reconnect)
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("   "), .reconnect)
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("/setup"), .setup)
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("setup"), .setup)
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("clear"), .clear)
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("ssh dev@100.64.0.42"), .ssh("dev@100.64.0.42"))
+        XCTAssertEqual(TerminalInlineMessage.parseDisconnected("ls"), .unknown("ls"))
+    }
 }

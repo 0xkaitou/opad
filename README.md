@@ -22,7 +22,7 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.2.0.ipa from the Releases page with
+   On Linux (no Xcode): tell me to install OPad-v0.2.1.ipa from the Releases page with
    AltStore or SideStore, then open OPad's Terminal, press Enter on "SSH Host & Agent"
    in the Setup TUI, and run the 1-line `scripts/pair.sh` command it shows on this computer.
 ```
@@ -33,7 +33,7 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.2.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
+| **AltStore / SideStore** | Download `OPad-v0.2.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
@@ -66,6 +66,8 @@ See the full [30-Second Pre-Flight Checklist](#30-second-pre-flight-checklist-be
 - **Omarchy 4.6 keys with Option as SUPER:** Option–Return terminal, Option–Shift–B browser, Option–arrows focus, Option–1…9 workspaces, Option–Space Omarchy Menu, Option–A AppGrid, Option–K keybindings.
 - **Two-way Omarchy 4.6 Sync** over your existing SSH sign-in: pull your host's theme, `shell.json`, web apps, notes and games, push yours back, or export everything as one bundle. Nothing is ever written over; see [Two-Way Omarchy 4.6 Sync](#two-way-omarchy-46-sync).
 - **Agents bar (Omarchy 4.6).** When your host reports coding-agent usage in `~/.local/state/omarchy/agents/usage/`, the bar shows the fullest limit (warning at 75%, error at 90%). Tap it for today's tokens and prompts and each agent's limits with reset countdowns. It reads those files over your SSH session and sends nothing anywhere. Place it with `omarchy.agents` in `bar.layout`, or switch it off in Settings or Omarchy Menu › Style › Bar.
+- **OPad Stream (120Hz Direct-UDP HEVC):** stream Steam, Heroic, or a Linux desktop at up to 120 Hz directly into an OPad tile via hardware VideoToolbox decode, 48 kHz stereo PCM audio, and 120 Hz Bluetooth gamepad (`GCController`) + keyboard/mouse input.
+- **Zero-dependency MIT host (`tools/opad-stream-host/opad-stream-host`):** install once into `~/.local/bin/opad-stream-host` on your Linux host and launch **Steam (120Hz)**, **Heroic (120Hz)**, **Remote Desktop (120Hz)**, or **Stream Test Pattern (120Hz)** straight from Omarchy Menu › Apps or AppGrid over your paired SSH host (or direct `host:port` UDP).
 - **Game Vibes:** the four stock Omarchy 4.6 games (Cards, Checkmate, Death Wish, Neon Swarm) ship in the app and play offline in your theme from AppGrid or Omarchy Menu › Apps › Game Vibes. Omarchy Sync carries `~/Games/vibes/` both ways: Pull brings your host's games, Push sends yours back, and a game changed on both sides is kept beside the original as `<name>-ipad` or `<name>-host`, never written over. The stock games and three.js are MIT licensed; see [THIRD_PARTY.md](THIRD_PARTY.md).
 - **Ad and tracker blocking (Shields)** in every web tile, on by default: community filter lists (EasyList, EasyPrivacy and others) are downloaded from their publishers and compiled on the iPad, popups and redirects are blocked, tracking parameters are stripped from links, and **Clear Website Data** wipes cookies and storage after a confirmation.
 - **Agent-hackable:** the window manager is plain Swift in `Core/`, and the generic `tools/opad-ctl` drives the app through its local Control API on port 8491.
@@ -233,7 +235,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.2.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.2.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh

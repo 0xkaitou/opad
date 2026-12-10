@@ -220,7 +220,7 @@ import WebKit
             out["text"] = capped.text; out["truncated"] = capped.truncated
         case .viewer:
             out["path"] = path(wm, tile) ?? NSNull()
-        case .pencil, .remoteDisplay, .settings, .share, .calculator:
+        case .pencil, .remoteDisplay, .gameStream, .settings, .share, .calculator:
             break
         }
         return .ok(out)

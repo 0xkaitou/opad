@@ -69,7 +69,7 @@ enum WaybarContextBarModel {
                 WaybarContextAction(.copy, title: "Copy"),
                 WaybarContextAction(.sendToTerminal, title: "Send to terminal")
             ] + common
-        case .remoteDisplay:
+        case .remoteDisplay, .gameStream:
             return [
                 WaybarContextAction(.reconnect, title: "Reconnect")
             ] + common

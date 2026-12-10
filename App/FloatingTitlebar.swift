@@ -22,12 +22,14 @@ struct FloatingTitlebar: View {
         if let name = AppIconResolver.windowName(tile) { return name }
         if let t = wm.tileContexts[tile.id]?.title, !t.isEmpty { return t }
         if tile.kind == .remoteDisplay, let name = RemoteDisplayRequest.decode(tile.address)?.name, !name.isEmpty { return name }
+        if tile.kind == .gameStream, let name = GameStreamRequest.decode(tile.address)?.name, !name.isEmpty { return name }
         switch tile.kind {
         case .terminal: return "Terminal"
         case .web: return "Browser"
         case .pencil: return "Sketch"
         case .settings: return "Settings / Hosts"
         case .remoteDisplay: return "Remote display"
+        case .gameStream: return "Game Stream"
         case .notes: return "Notes"
         case .share: return "Shared folder"
         case .files: return "Files"

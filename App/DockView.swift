@@ -516,6 +516,7 @@ struct DockView: View {
         case .pencil: return "Sketch"
         case .settings: return "Settings"
         case .remoteDisplay: return "Remote display"
+        case .gameStream: return "Game Stream"
         case .notes: return "Notes"
         case .share: return "Shared folder"
         case .files: return "Files"

@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+"""opad-stream-host — MIT-licensed low-latency NVENC direct-UDP streaming host (OPADSTREAM v1).
+
+Wire protocol: OPADSTREAM v1 (magic "OPS1", big-endian network byte order).
+Zero external Python dependencies; runs directly on any Arch/Omarchy Linux host.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# OPADSTREAM v1 (OPS1) Wire Protocol Constants & Framing
+# ---------------------------------------------------------------------------
+
+OPS1_MAGIC = b"OPS1"
+
+KIND_VIDEO_HEVC = 0x01
+KIND_VIDEO_H264 = 0x02
+KIND_AUDIO_PCM16 = 0x10
+
+KIND_CTRL_HELLO = 0x20
+KIND_CTRL_REQUEST_IDR = 0x21
+KIND_CTRL_PING = 0x22
+KIND_CTRL_PONG = 0x23
+
+KIND_INPUT_KEY = 0x30
+KIND_INPUT_MOUSE_REL = 0x31
+KIND_INPUT_MOUSE_ABS = 0x32
+KIND_INPUT_GAMEPAD = 0x33
+
+VIDEO_FLAG_KEYFRAME = 0x01
+VIDEO_FLAG_CONFIG = 0x02
+
+MAX_VIDEO_CHUNK = 1200
+AUDIO_SAMPLE_RATE = 48000
+AUDIO_CHANNELS = 2
+AUDIO_SAMPLE_FRAMES = 240  # 5ms @ 48kHz
+AUDIO_CHUNK_BYTES = AUDIO_SAMPLE_FRAMES * AUDIO_CHANNELS * 2  # 960 bytes
+
+# Exact byte-for-byte headers:
+# Video (28B): magic(4) kind(1) flags(1) pkt_idx(2) pkt_count(2) reserved(2) session_id(4) frame_id(4) pts_us(8)
+VIDEO_HEADER = struct.Struct("!4sBBHHHIIQ")
+# Audio (24B): magic(4) kind(1) flags(1) sample_frames(2) session_id(4) seq(4) pts_us(8)
+AUDIO_HEADER = struct.Struct("!4sBBHIIQ")
+# Control/Input (16B): magic(4) kind(1) reserved(3) session_id(4) seq(4)
+CTRL_HEADER = struct.Struct("!4sB3sII")
+# Payloads
+PING_BODY = struct.Struct("!Q")
+KEY_BODY = struct.Struct("!HB")
+MOUSE_REL_BODY = struct.Struct("!hhhB")
+MOUSE_ABS_BODY = struct.Struct("!HHB")
+GAMEPAD_BODY = struct.Struct("!HBBhhhh")
+
+assert VIDEO_HEADER.size == 28
+assert AUDIO_HEADER.size == 24
+assert CTRL_HEADER.size == 16
+
+
+def monotonic_us() -> int:
+    return time.monotonic_ns() // 1000
+
+
+def pack_video_packets(
+    au_bytes: bytes,
+    codec_kind: int,
+    flags: int,
+    session_id: int,
+    frame_id: int,
+    pts_us: int,
+    max_chunk: int = MAX_VIDEO_CHUNK,
+) -> List[bytes]:
+    if not au_bytes:
+        return []
+    pkt_count = (len(au_bytes) + max_chunk - 1) // max_chunk
+    if pkt_count > 65535:
+        return []
+    packets: List[bytes] = []
+    offset = 0
+    for pkt_idx in range(pkt_count):
+        end = offset + max_chunk
+        chunk = au_bytes[offset:end]
+        header = VIDEO_HEADER.pack(
+            OPS1_MAGIC,
+            codec_kind,
+            flags,
+            pkt_idx,
+            pkt_count,
+            0,
+            session_id & 0xFFFFFFFF,
+            frame_id & 0xFFFFFFFF,
+            pts_us & 0xFFFFFFFFFFFFFFFF,
+        )
+        packets.append(header + chunk)
+        offset = end
+    return packets
+
+
+def pack_audio_packet(
+    pcm_bytes: bytes,
+    session_id: int,
+    seq: int,
+    pts_us: int,
+    sample_frames: int = AUDIO_SAMPLE_FRAMES,
+) -> bytes:
+    header = AUDIO_HEADER.pack(
+        OPS1_MAGIC,
+        KIND_AUDIO_PCM16,
+        0,
+        sample_frames & 0xFFFF,
+        session_id & 0xFFFFFFFF,
+        seq & 0xFFFFFFFF,
+        pts_us & 0xFFFFFFFFFFFFFFFF,
+    )
+    return header + pcm_bytes
+
+
+def pack_pong_packet(session_id: int, seq: int, client_ts_us: int) -> bytes:
+    return CTRL_HEADER.pack(
+        OPS1_MAGIC,
+        KIND_CTRL_PONG,
+        b"\x00\x00\x00",
+        session_id & 0xFFFFFFFF,
+        seq & 0xFFFFFFFF,
+    ) + PING_BODY.pack(client_ts_us & 0xFFFFFFFFFFFFFFFF)
+
+
+# ---------------------------------------------------------------------------
+# Annex-B NALU Parser & Access-Unit Assembler (HEVC & H.264)
+# ---------------------------------------------------------------------------
+
+
+def _find_start_code(buf: bytearray, start: int) -> Tuple[int, int]:
+    """Return (pos, sc_len) for next 00 00 01 or 00 00 00 01 start code, or (-1, 0)."""
+    idx = buf.find(b"\x00\x00\x01", start)
+    if idx == -1:
+        return -1, 0
+    if idx > 0 and buf[idx - 1] == 0:
+        return idx - 1, 4
+    return idx, 3
+
+
+def classify_nalu(nalu_body: bytes, is_hevc: bool) -> Tuple[bool, bool, bool, bool]:
+    """Return (is_aud, is_config, is_idr, is_vcl) for a NALU without start code."""
+    if not nalu_body:
+        return False, False, False, False
+    if is_hevc:
+        nal_type = (nalu_body[0] >> 1) & 0x3F
+        is_aud = nal_type == 35
+        is_config = nal_type in (32, 33, 34)  # VPS, SPS, PPS
+        is_idr = nal_type in (19, 20, 21)     # IDR_W_RADL, IDR_N_LP, CRA_NUT
+        is_vcl = nal_type <= 31
+        return is_aud, is_config, is_idr, is_vcl
+    else:
+        nal_type = nalu_body[0] & 0x1F
+        is_aud = nal_type == 9
+        is_config = nal_type in (7, 8)        # SPS, PPS
+        is_idr = nal_type == 5                # IDR slice
+        is_vcl = 1 <= nal_type <= 5
+        return is_aud, is_config, is_idr, is_vcl
+
+
+class AnnexBAccessUnitAssembler:
+    """Splits a raw Annex-B elementary bitstream into complete access units.
+
+    Caches VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) and prepends them before every IDR
+    so hardware decoders (VideoToolbox / MediaCodec) can start or recover on any keyframe.
+    """
+
+    def __init__(self, codec: str) -> None:
+        self.is_hevc = codec.lower() in ("hevc", "h265")
+        self._buf = bytearray()
+        self._cur_nalus: List[bytes] = []
+        self._cur_has_vcl = False
+        self._cur_is_idr = False
+        self._cur_has_config = False
+        self._config_cache: dict[int, bytes] = {}
+
+    def _config_bytes(self) -> bytes:
+        if self.is_hevc:
+            order = (32, 33, 34)
+        else:
+            order = (7, 8)
+        out = bytearray()
+        for t in order:
+            nalu = self._config_cache.get(t)
+            if nalu:
+                out += b"\x00\x00\x00\x01" + nalu
+        return bytes(out)
+
+    def _flush_current(self) -> Optional[Tuple[bytes, int]]:
+        if not self._cur_has_vcl or not self._cur_nalus:
+            self._cur_nalus.clear()
+            self._cur_has_vcl = False
+            self._cur_is_idr = False
+            self._cur_has_config = False
+            return None
+
+        out = bytearray()
+        flags = 0
+        if self._cur_is_idr:
+            flags |= VIDEO_FLAG_KEYFRAME
+            cfg = self._config_bytes()
+            if cfg and not self._cur_has_config:
+                out += cfg
+                flags |= VIDEO_FLAG_CONFIG
+        if self._cur_has_config:
+            flags |= VIDEO_FLAG_CONFIG
+
+        for nalu in self._cur_nalus:
+            out += b"\x00\x00\x00\x01" + nalu
+
+        self._cur_nalus.clear()
+        self._cur_has_vcl = False
+        self._cur_is_idr = False
+        self._cur_has_config = False
+        return bytes(out), flags
+
+    def _handle_nalu(self, nalu: bytes, out_frames: List[Tuple[bytes, int]]) -> None:
+        if not nalu:
+            return
+        is_aud, is_config, is_idr, is_vcl = classify_nalu(nalu, self.is_hevc)
+        if is_config:
+            nal_type = ((nalu[0] >> 1) & 0x3F) if self.is_hevc else (nalu[0] & 0x1F)
+            self._config_cache[nal_type] = nalu
+
+        # Boundary: AUD or config arriving after VCL, or new VCL when VCL already collected
+        if self._cur_has_vcl and (is_aud or is_config or is_vcl):
+            emitted = self._flush_current()
+            if emitted is not None:
+                out_frames.append(emitted)
+
+        if is_aud:
+            return
+        self._cur_nalus.append(nalu)
+        if is_config:
+            self._cur_has_config = True
+        if is_idr:
+            self._cur_is_idr = True
+        if is_vcl:
+            self._cur_has_vcl = True
+
+    def feed(self, data: bytes) -> List[Tuple[bytes, int]]:
+        out_frames: List[Tuple[bytes, int]] = []
+        if not data:
+            return out_frames
+        self._buf.extend(data)
+
+        pos, sc_len = _find_start_code(self._buf, 0)
+        if pos == -1:
+            if len(self._buf) > 4 * 1024 * 1024:
+                self._buf.clear()
+            return out_frames
+        if pos > 0:
+            del self._buf[:pos]
+            pos = 0
+
+        while True:
+            body_start = pos + sc_len
+            next_pos, next_sc = _find_start_code(self._buf, body_start)
+            if next_pos == -1:
+                if pos > 0:
+                    del self._buf[:pos]
+                break
+            nalu = bytes(self._buf[body_start:next_pos])
+            self._handle_nalu(nalu, out_frames)
+            pos = next_pos
+            sc_len = next_sc
+
+        return out_frames
+
+    def finish(self) -> List[Tuple[bytes, int]]:
+        out_frames: List[Tuple[bytes, int]] = []
+        pos, sc_len = _find_start_code(self._buf, 0)
+        if pos != -1 and pos + sc_len < len(self._buf):
+            nalu = bytes(self._buf[pos + sc_len :])
+            self._handle_nalu(nalu, out_frames)
+        self._buf.clear()
+        emitted = self._flush_current()
+        if emitted is not None:
+            out_frames.append(emitted)
+        return out_frames
+
+
+# ---------------------------------------------------------------------------
+# Pure User-Space Linux /dev/uinput Virtual Keyboard, Pointer & Xbox Gamepad
+# ---------------------------------------------------------------------------
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+EV_ABS = 0x03
+SYN_REPORT = 0x00
+
+REL_X = 0x00
+REL_Y = 0x01
+REL_WHEEL = 0x08
+
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_Z = 0x02
+ABS_RX = 0x03
+ABS_RY = 0x04
+ABS_RZ = 0x05
+ABS_HAT0X = 0x10
+ABS_HAT0Y = 0x11
+
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_MIDDLE = 0x112
+
+BTN_SOUTH = 0x130   # A
+BTN_EAST = 0x131    # B
+BTN_NORTH = 0x133   # X
+BTN_WEST = 0x134    # Y
+BTN_TL = 0x136      # LB
+BTN_TR = 0x137      # RB
+BTN_SELECT = 0x13A  # Back
+BTN_START = 0x13B   # Start
+BTN_MODE = 0x13C    # Guide
+BTN_THUMBL = 0x13D  # LS
+BTN_THUMBR = 0x13E  # RS
+
+BUS_USB = 0x03
+
+# Linux uinput ioctl numbers (asm-generic/ioctl.h on x86_64 & aarch64)
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503     # _IOW(U, 3, struct uinput_setup [92 bytes])
+UI_ABS_SETUP = 0x401C5504     # _IOW(U, 4, struct uinput_abs_setup [28 bytes])
+UI_SET_EVBIT = 0x40045564     # _IOW(U, 100, int)
+UI_SET_KEYBIT = 0x40045565    # _IOW(U, 101, int)
+UI_SET_RELBIT = 0x40045566    # _IOW(U, 102, int)
+UI_SET_ABSBIT = 0x40045567    # _IOW(U, 103, int)
+
+# struct input_event on 64-bit Linux: tv_sec(8), tv_usec(8), type(2), code(2), value(4) = 24 bytes
+INPUT_EVENT = struct.Struct("=qqHHi")
+# struct uinput_setup: id(4*H=8B) + name(80s) + ff_effects_max(I=4B) = 92 bytes
+UINPUT_SETUP = struct.Struct("=HHHH80sI")
+# struct uinput_abs_setup: code(H) + pad(H) + input_absinfo(6*i=24B) = 28 bytes
+UINPUT_ABS_SETUP = struct.Struct("=HHiiiiii")
+
+GAMEPAD_BUTTON_BITS = (
+    (0, BTN_SOUTH),   # A
+    (1, BTN_EAST),    # B
+    (2, BTN_NORTH),   # X
+    (3, BTN_WEST),    # Y
+    (4, BTN_TL),      # LB
+    (5, BTN_TR),      # RB
+    (6, BTN_SELECT),  # Back
+    (7, BTN_START),   # Start
+    (8, BTN_MODE),    # Guide
+    (9, BTN_THUMBL),  # LS
+    (10, BTN_THUMBR), # RS
+)
+
+
+def encode_input_event(ev_type: int, code: int, value: int, now_us: Optional[int] = None) -> bytes:
+    ts = monotonic_us() if now_us is None else now_us
+    return INPUT_EVENT.pack(ts // 1_000_000, ts % 1_000_000, ev_type & 0xFFFF, code & 0xFFFF, int(value))
+
+
+def encode_gamepad_events(
+    buttons: int, lt: int, rt: int, lx: int, ly: int, rx: int, ry: int
+) -> List[Tuple[int, int, int]]:
+    events: List[Tuple[int, int, int]] = []
+    for bit, code in GAMEPAD_BUTTON_BITS:
+        events.append((EV_KEY, code, 1 if (buttons & (1 << bit)) else 0))
+    dpad_up = 1 if (buttons & (1 << 11)) else 0
+    dpad_down = 1 if (buttons & (1 << 12)) else 0
+    dpad_left = 1 if (buttons & (1 << 13)) else 0
+    dpad_right = 1 if (buttons & (1 << 14)) else 0
+    events.append((EV_ABS, ABS_HAT0X, dpad_right - dpad_left))
+    events.append((EV_ABS, ABS_HAT0Y, dpad_down - dpad_up))
+    events.append((EV_ABS, ABS_Z, lt & 0xFF))
+    events.append((EV_ABS, ABS_RZ, rt & 0xFF))
+    events.append((EV_ABS, ABS_X, lx))
+    events.append((EV_ABS, ABS_Y, ly))
+    events.append((EV_ABS, ABS_RX, rx))
+    events.append((EV_ABS, ABS_RY, ry))
+    events.append((EV_SYN, SYN_REPORT, 0))
+    return events
+
+
+class UInputInjector:
+    """Creates and manages virtual keyboard, mouse (rel+abs), and Xbox 360 gamepad via /dev/uinput."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.available = False
+        self._kbd_fd: Optional[int] = None
+        self._mouse_fd: Optional[int] = None
+        self._pad_fd: Optional[int] = None
+        self._mouse_buttons = 0
+        if not enabled or not sys.platform.startswith("linux"):
+            return
+        try:
+            self._kbd_fd = self._create_keyboard()
+            self._mouse_fd = self._create_mouse()
+            self._pad_fd = self._create_gamepad()
+            self.available = True
+        except OSError as exc:
+            sys.stderr.write(f"[opad-stream-host] /dev/uinput unavailable ({exc}); input disabled\n")
+            self.close()
+
+    def _open_uinput(self) -> int:
+        return os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+
+    def _setup_device(self, fd: int, name: str, vendor: int, product: int, version: int = 1) -> None:
+        setup = UINPUT_SETUP.pack(BUS_USB, vendor, product, version, name.encode("ascii")[:79], 0)
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+
+    def _set_abs(self, fd: int, code: int, minimum: int, maximum: int, fuzz: int = 0, flat: int = 0) -> None:
+        fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+        abs_setup = UINPUT_ABS_SETUP.pack(code, 0, 0, minimum, maximum, fuzz, flat, 0)
+        fcntl.ioctl(fd, UI_ABS_SETUP, abs_setup)
+
+    def _create_keyboard(self) -> int:
+        fd = self._open_uinput()
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            for keycode in range(1, 249):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, keycode)
+            self._setup_device(fd, "OPad Virtual Keyboard", 0x1D6B, 0x0104)
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _create_mouse(self) -> int:
+        fd = self._open_uinput()
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_REL)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+            for btn in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, btn)
+            for rel in (REL_X, REL_Y, REL_WHEEL):
+                fcntl.ioctl(fd, UI_SET_RELBIT, rel)
+            self._set_abs(fd, ABS_X, 0, 65535)
+            self._set_abs(fd, ABS_Y, 0, 65535)
+            self._setup_device(fd, "OPad Virtual Pointer", 0x1D6B, 0x0105)
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _create_gamepad(self) -> int:
+        fd = self._open_uinput()
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+            for _, btn in GAMEPAD_BUTTON_BITS:
+                fcntl.ioctl(fd, UI_SET_KEYBIT, btn)
+            for axis in (ABS_X, ABS_Y, ABS_RX, ABS_RY):
+                self._set_abs(fd, axis, -32768, 32767, fuzz=16, flat=128)
+            for trig in (ABS_Z, ABS_RZ):
+                self._set_abs(fd, trig, 0, 255)
+            for hat in (ABS_HAT0X, ABS_HAT0Y):
+                self._set_abs(fd, hat, -1, 1)
+            self._setup_device(fd, "Microsoft X-Box 360 pad", 0x045E, 0x028E, version=0x0110)
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _emit_batch(self, fd: Optional[int], events: List[Tuple[int, int, int]]) -> None:
+        if fd is None or not events:
+            return
+        now = monotonic_us()
+        payload = b"".join(encode_input_event(t, c, v, now) for t, c, v in events)
+        try:
+            os.write(fd, payload)
+        except OSError:
+            pass
+
+    def inject_key(self, keycode: int, pressed: int) -> None:
+        if keycode <= 0 or keycode > 248:
+            return
+        self._emit_batch(
+            self._kbd_fd,
+            [(EV_KEY, keycode, 1 if pressed else 0), (EV_SYN, SYN_REPORT, 0)],
+        )
+
+    def inject_mouse_rel(self, dx: int, dy: int, wheel: int, buttons: int) -> None:
+        evs: List[Tuple[int, int, int]] = []
+        if dx:
+            evs.append((EV_REL, REL_X, dx))
+        if dy:
+            evs.append((EV_REL, REL_Y, dy))
+        if wheel:
+            evs.append((EV_REL, REL_WHEEL, wheel))
+        if buttons != self._mouse_buttons:
+            for bit, code in ((0, BTN_LEFT), (1, BTN_RIGHT), (2, BTN_MIDDLE)):
+                evs.append((EV_KEY, code, 1 if (buttons & (1 << bit)) else 0))
+            self._mouse_buttons = buttons
+        if evs:
+            evs.append((EV_SYN, SYN_REPORT, 0))
+            self._emit_batch(self._mouse_fd, evs)
+
+    def inject_mouse_abs(self, x_norm: int, y_norm: int, buttons: int) -> None:
+        evs: List[Tuple[int, int, int]] = [
+            (EV_ABS, ABS_X, max(0, min(65535, x_norm))),
+            (EV_ABS, ABS_Y, max(0, min(65535, y_norm))),
+        ]
+        if buttons != self._mouse_buttons:
+            for bit, code in ((0, BTN_LEFT), (1, BTN_RIGHT), (2, BTN_MIDDLE)):
+                evs.append((EV_KEY, code, 1 if (buttons & (1 << bit)) else 0))
+            self._mouse_buttons = buttons
+        evs.append((EV_SYN, SYN_REPORT, 0))
+        self._emit_batch(self._mouse_fd, evs)
+
+    def inject_gamepad(self, buttons: int, lt: int, rt: int, lx: int, ly: int, rx: int, ry: int) -> None:
+        self._emit_batch(self._pad_fd, encode_gamepad_events(buttons, lt, rt, lx, ly, rx, ry))
+
+    def close(self) -> None:
+        for attr in ("_kbd_fd", "_mouse_fd", "_pad_fd"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                try:
+                    fcntl.ioctl(fd, UI_DEV_DESTROY)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+        self.available = False
+
+
+# ---------------------------------------------------------------------------
+# Capture / Encoder Command Builders (NVENC HEVC/H.264 + PipeWire Audio)
+# ---------------------------------------------------------------------------
+
+
+def detect_encoder(requested_codec: str) -> Tuple[str, str, int]:
+    """Return (codec_name, ffmpeg_encoder, ops1_video_kind)."""
+    want_hevc = requested_codec.lower() in ("hevc", "h265")
+    encoders_out = ""
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        encoders_out = res.stdout
+    except Exception:
+        pass
+
+    if want_hevc:
+        if "hevc_nvenc" in encoders_out:
+            return "hevc", "hevc_nvenc", KIND_VIDEO_HEVC
+        if "libx265" in encoders_out:
+            return "hevc", "libx265", KIND_VIDEO_HEVC
+    if "h264_nvenc" in encoders_out:
+        return "h264", "h264_nvenc", KIND_VIDEO_H264
+    return "h264", "libx264", KIND_VIDEO_H264
+
+
+def detect_x11_display() -> Optional[str]:
+    if os.environ.get("DISPLAY"):
+        return os.environ["DISPLAY"]
+    x11_dir = "/tmp/.X11-unix"
+    if os.path.isdir(x11_dir):
+        for entry in sorted(os.listdir(x11_dir)):
+            if entry.startswith("X") and entry[1:].isdigit():
+                return f":{entry[1:]}"
+    return None
+
+
+def build_video_command(
+    app: str,
+    width: int,
+    height: int,
+    fps: int,
+    bitrate_mbps: int,
+    encoder: str,
+    codec: str,
+) -> List[str]:
+    out_fmt = "hevc" if codec == "hevc" else "h264"
+    buf_m = max(2, bitrate_mbps // 4)
+
+    if encoder in ("hevc_nvenc", "h264_nvenc"):
+        enc_args = [
+            "-pix_fmt", "yuv420p",
+            "-c:v", encoder,
+            "-preset", "p1",
+            "-tune", "ull",
+            "-zerolatency", "1",
+            "-rc", "cbr",
+            "-b:v", f"{bitrate_mbps}M",
+            "-maxrate", f"{bitrate_mbps}M",
+            "-bufsize", f"{buf_m}M",
+            "-bf", "0",
+            "-g", str(max(15, fps)),
+            "-aud", "1",
+        ]
+    elif encoder == "libx265":
+        enc_args = [
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx265",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-b:v", f"{bitrate_mbps}M",
+            "-x265-params", f"keyint={max(15, fps)}:bframes=0:aud=1",
+        ]
+    else:
+        enc_args = [
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-b:v", f"{bitrate_mbps}M",
+            "-bf", "0",
+            "-g", str(max(15, fps)),
+            "-aud", "1",
+        ]
+
+    # Check if user explicitly supplied a PipeWire ScreenCast node for live Wayland desktop
+    pw_node = os.environ.get("OPAD_PIPEWIRE_NODE")
+    if app == "desktop" and pw_node and shutil.which("gst-launch-1.0"):
+        gst_enc = "nvh265enc" if codec == "hevc" else "nvh264enc"
+        gst_parse = "h265parse config-interval=-1" if codec == "hevc" else "h264parse config-interval=-1"
+        return [
+            "gst-launch-1.0", "-q",
+            "pipewiresrc", f"path={pw_node}", "do-timestamp=true",
+            "!", "videoconvert",
+            "!", f"video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1",
+            "!", gst_enc, "preset=low-latency-hq", f"bitrate={bitrate_mbps * 1000}",
+            f"gop-size={max(15, fps)}", "aud=true",
+            "!", gst_parse,
+            "!", "fdsink", "fd=1",
+        ]
+
+    if app in ("desktop", "steam", "heroic"):
+        disp = detect_x11_display()
+        if disp:
+            return [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "x11grab", "-framerate", str(fps),
+                "-video_size", f"{width}x{height}",
+                "-i", disp,
+                *enc_args,
+                "-flush_packets", "1",
+                "-f", out_fmt, "pipe:1",
+            ]
+
+    # Default / --app test-pattern: real-time paced 120fps animated testsrc2 + live frame/ms HUD
+    vf = f"testsrc2=size={width}x{height}:rate={fps},realtime"
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        "-f", "lavfi", "-i", vf,
+        *enc_args,
+        "-flush_packets", "1",
+        "-f", out_fmt, "pipe:1",
+    ]
+
+
+def build_audio_command() -> Optional[List[str]]:
+    if shutil.which("parec"):
+        return [
+            "parec",
+            "--format=s16le",
+            f"--rate={AUDIO_SAMPLE_RATE}",
+            f"--channels={AUDIO_CHANNELS}",
+            "--latency-msec=5",
+            "-d", "@DEFAULT_MONITOR@",
+        ]
+    if shutil.which("pw-record"):
+        return [
+            "pw-record",
+            "--format=s16",
+            f"--rate={AUDIO_SAMPLE_RATE}",
+            f"--channels={AUDIO_CHANNELS}",
+            "--latency=5ms",
+            "-",
+        ]
+    return None
+
+
+def build_app_launcher_command(app: str, width: int, height: int, fps: int, headless: bool) -> Optional[List[str]]:
+    gs = shutil.which("gamescope")
+    backend_args = ["--backend", "headless"] if headless else []
+    if app == "steam" and shutil.which("steam"):
+        if gs:
+            return [gs, "-W", str(width), "-H", str(height), "-r", str(fps), "--force-grab-cursor", *backend_args, "--", "steam", "-bigpicture"]
+        return ["steam", "-bigpicture"]
+    if app == "heroic" and shutil.which("heroic"):
+        if gs:
+            return [gs, "-W", str(width), "-H", str(height), "-r", str(fps), "--force-grab-cursor", *backend_args, "--", "heroic"]
+        return ["heroic"]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Main Direct-UDP Streaming Server
+# ---------------------------------------------------------------------------
+
+
+class OPadStreamHost:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fps: int,
+        bitrate_mbps: int,
+        codec: str,
+        port: int,
+        session_id: int,
+        app: str,
+        enable_audio: bool = True,
+        enable_uinput: bool = True,
+        headless_gamescope: bool = False,
+        bind_host: str = "0.0.0.0",
+        idle_timeout: float = 6.0,
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.bitrate_mbps = bitrate_mbps
+        self.codec, self.encoder, self.video_kind = detect_encoder(codec)
+        self.port = port
+        self.session_id = session_id & 0xFFFFFFFF
+        self.app = app
+        self.enable_audio = enable_audio
+        self.headless_gamescope = headless_gamescope
+        self.bind_host = bind_host
+        self.idle_timeout = max(0.0, float(idle_timeout))
+        self._last_client_seen: Optional[float] = None
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 * 1024 * 1024)
+        except OSError:
+            pass
+        self.sock.bind((self.bind_host, self.port))
+        self.sock.setblocking(False)
+        self.bound_port = self.sock.getsockname()[1]
+
+        self.stop_event = threading.Event()
+        self._client_ready = threading.Event()
+        self._client_lock = threading.Lock()
+        self._client_addr: Optional[Tuple[str, int]] = None
+        self._awaiting_live_idr = True
+        self._last_idr_lock = threading.Lock()
+        self._last_idr: Optional[Tuple[bytes, int]] = None
+
+        self._frame_id = 0
+        self._audio_seq = 0
+        self._procs: List[subprocess.Popen] = []
+        self._procs_lock = threading.Lock()
+        self._threads: List[threading.Thread] = []
+        self.uinput = UInputInjector(enabled=enable_uinput)
+        self.audio_active = False
+
+    def _spawn(self, cmd: List[str], stdout=subprocess.PIPE) -> subprocess.Popen:
+        env = os.environ.copy()
+        if "XDG_RUNTIME_DIR" not in env:
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+        proc = subprocess.Popen(
+            cmd,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        with self._procs_lock:
+            self._procs.append(proc)
+        return proc
+
+    def _send_idr_cache(self, addr: Tuple[str, int]) -> None:
+        with self._last_idr_lock:
+            cached = self._last_idr
+        if cached is None:
+            return
+        au, flags = cached
+        self._frame_id += 1
+        pkts = pack_video_packets(
+            au_bytes=au,
+            codec_kind=self.video_kind,
+            flags=flags,
+            session_id=self.session_id,
+            frame_id=self._frame_id,
+            pts_us=monotonic_us(),
+        )
+        for p in pkts:
+            try:
+                self.sock.sendto(p, addr)
+            except OSError:
+                break
+
+    def handle_control_packet(self, data: bytes, addr: Tuple[str, int]) -> Optional[bytes]:
+        if len(data) < CTRL_HEADER.size:
+            return None
+        magic, kind, _reserved, sid, seq = CTRL_HEADER.unpack_from(data, 0)
+        if magic != OPS1_MAGIC or sid != self.session_id:
+            return None
+
+        self._last_client_seen = time.monotonic()
+
+        if kind == KIND_CTRL_HELLO:
+            with self._client_lock:
+                is_new = self._client_addr != addr
+                self._client_addr = addr
+                if is_new:
+                    self._awaiting_live_idr = True
+            self._client_ready.set()
+            if is_new:
+                self._send_idr_cache(addr)
+            return None
+
+        if kind == KIND_CTRL_REQUEST_IDR:
+            with self._client_lock:
+                self._client_addr = addr
+            self._send_idr_cache(addr)
+            return None
+
+        if kind == KIND_CTRL_PING:
+            if len(data) >= CTRL_HEADER.size + PING_BODY.size:
+                (client_ts_us,) = PING_BODY.unpack_from(data, CTRL_HEADER.size)
+                pong = pack_pong_packet(self.session_id, seq, client_ts_us)
+                try:
+                    self.sock.sendto(pong, addr)
+                except OSError:
+                    pass
+                return pong
+            return None
+
+        if kind == KIND_INPUT_KEY and len(data) >= CTRL_HEADER.size + KEY_BODY.size:
+            keycode, pressed = KEY_BODY.unpack_from(data, CTRL_HEADER.size)
+            self.uinput.inject_key(keycode, pressed)
+        elif kind == KIND_INPUT_MOUSE_REL and len(data) >= CTRL_HEADER.size + MOUSE_REL_BODY.size:
+            dx, dy, wheel, buttons = MOUSE_REL_BODY.unpack_from(data, CTRL_HEADER.size)
+            self.uinput.inject_mouse_rel(dx, dy, wheel, buttons)
+        elif kind == KIND_INPUT_MOUSE_ABS and len(data) >= CTRL_HEADER.size + MOUSE_ABS_BODY.size:
+            xn, yn, buttons = MOUSE_ABS_BODY.unpack_from(data, CTRL_HEADER.size)
+            self.uinput.inject_mouse_abs(xn, yn, buttons)
+        elif kind == KIND_INPUT_GAMEPAD and len(data) >= CTRL_HEADER.size + GAMEPAD_BODY.size:
+            buttons, lt, rt, lx, ly, rx, ry = GAMEPAD_BODY.unpack_from(data, CTRL_HEADER.size)
+            self.uinput.inject_gamepad(buttons, lt, rt, lx, ly, rx, ry)
+        return None
+
+    def _control_loop(self) -> None:
+        sel = selectors.DefaultSelector()
+        sel.register(self.sock, selectors.EVENT_READ)
+        try:
+            while not self.stop_event.is_set():
+                events = sel.select(timeout=0.1)
+                for _key, _mask in events:
+                    while True:
+                        try:
+                            data, addr = self.sock.recvfrom(4096)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            return
+                        self.handle_control_packet(data, addr)
+        finally:
+            sel.close()
+
+    def _video_loop(self) -> None:
+        # Wait for the client's first HELLO before spawning the encoder so frame #1 is a live IDR
+        # and VideoToolbox receives a contiguous GOP from frame #1 with zero mid-GOP decode errors.
+        while not self.stop_event.is_set() and not self._client_ready.wait(timeout=0.05):
+            pass
+        if self.stop_event.is_set():
+            return
+        cmd = build_video_command(
+            app=self.app,
+            width=self.width,
+            height=self.height,
+            fps=self.fps,
+            bitrate_mbps=self.bitrate_mbps,
+            encoder=self.encoder,
+            codec=self.codec,
+        )
+        proc = self._spawn(cmd, stdout=subprocess.PIPE)
+        assembler = AnnexBAccessUnitAssembler(self.codec)
+        stdout_fd = proc.stdout.fileno() if proc.stdout else -1
+        while not self.stop_event.is_set() and stdout_fd >= 0:
+            try:
+                chunk = os.read(stdout_fd, 65536)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+            if not chunk:
+                break
+            frames = assembler.feed(chunk)
+            for au, flags in frames:
+                if flags & VIDEO_FLAG_KEYFRAME:
+                    with self._last_idr_lock:
+                        self._last_idr = (au, flags)
+                with self._client_lock:
+                    target = self._client_addr
+                    if target is None:
+                        continue
+                    if self._awaiting_live_idr:
+                        if not (flags & VIDEO_FLAG_KEYFRAME):
+                            continue
+                        self._awaiting_live_idr = False
+                self._frame_id += 1
+                pkts = pack_video_packets(
+                    au_bytes=au,
+                    codec_kind=self.video_kind,
+                    flags=flags,
+                    session_id=self.session_id,
+                    frame_id=self._frame_id,
+                    pts_us=monotonic_us(),
+                )
+                for pkt in pkts:
+                    try:
+                        self.sock.sendto(pkt, target)
+                    except OSError:
+                        break
+
+    def _audio_loop(self) -> None:
+        cmd = build_audio_command()
+        if not cmd:
+            return
+        try:
+            proc = self._spawn(cmd, stdout=subprocess.PIPE)
+        except OSError:
+            return
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        buf = bytearray()
+        while not self.stop_event.is_set():
+            try:
+                chunk = os.read(stdout.fileno(), 4096)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while len(buf) >= AUDIO_CHUNK_BYTES:
+                pcm = bytes(buf[:AUDIO_CHUNK_BYTES])
+                del buf[:AUDIO_CHUNK_BYTES]
+                with self._client_lock:
+                    target = self._client_addr
+                if target is None:
+                    continue
+                self._audio_seq += 1
+                pkt = pack_audio_packet(pcm, self.session_id, self._audio_seq, monotonic_us())
+                try:
+                    self.sock.sendto(pkt, target)
+                except OSError:
+                    break
+
+    def _stdin_eof_watcher(self) -> None:
+        try:
+            fd = sys.stdin.fileno()
+        except Exception:
+            return
+        if os.isatty(fd):
+            return
+        while not self.stop_event.is_set():
+            try:
+                data = os.read(fd, 256)
+                if not data:
+                    self.stop_event.set()
+                    return
+            except OSError:
+                self.stop_event.set()
+                return
+
+    def start(self, watch_stdin: bool = True) -> dict:
+        audio_cmd = build_audio_command() if self.enable_audio else None
+        self.audio_active = audio_cmd is not None
+
+        launcher = build_app_launcher_command(
+            self.app, self.width, self.height, self.fps, self.headless_gamescope
+        )
+        if launcher:
+            self._spawn(launcher, stdout=subprocess.DEVNULL)
+
+        t_ctrl = threading.Thread(target=self._control_loop, name="ops1-ctrl", daemon=True)
+        t_vid = threading.Thread(target=self._video_loop, name="ops1-video", daemon=True)
+        self._threads = [t_ctrl, t_vid]
+        t_ctrl.start()
+        t_vid.start()
+
+        if self.audio_active:
+            t_aud = threading.Thread(target=self._audio_loop, name="ops1-audio", daemon=True)
+            self._threads.append(t_aud)
+            t_aud.start()
+
+        if watch_stdin:
+            t_eof = threading.Thread(target=self._stdin_eof_watcher, name="ops1-eof", daemon=True)
+            self._threads.append(t_eof)
+            t_eof.start()
+
+        return {
+            "ready": True,
+            "port": self.bound_port,
+            "codec": self.codec,
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+            "audio": self.audio_active,
+        }
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        with self._procs_lock:
+            procs = list(self._procs)
+            self._procs.clear()
+        for p in procs:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 1.5
+        for p in procs:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                p.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except OSError:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+        self.uinput.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="opad-stream-host (OPADSTREAM v1 direct-UDP NVENC streamer)")
+    p.add_argument("--width", type=int, default=1920)
+    p.add_argument("--height", type=int, default=1200)
+    p.add_argument("--fps", type=int, default=120)
+    p.add_argument("--bitrate", type=int, default=25, help="Target video bitrate in Mbps")
+    p.add_argument("--codec", choices=("hevc", "h264"), default="hevc")
+    p.add_argument("--port", type=int, default=8495)
+    p.add_argument("--session-id", type=int, required=True)
+    p.add_argument("--app", choices=("desktop", "steam", "heroic", "test-pattern"), default="desktop")
+    p.add_argument("--no-audio", action="store_true")
+    p.add_argument("--no-uinput", action="store_true")
+    p.add_argument("--headless", action="store_true", help="Launch gamescope with --backend headless")
+    p.add_argument("--no-stdin-watch", action="store_true")
+    p.add_argument("--idle-timeout", type=float, default=6.0, help="Stop host if client goes silent (0 disables)")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    host = OPadStreamHost(
+        width=args.width,
+        height=args.height,
+        fps=args.fps,
+        bitrate_mbps=args.bitrate,
+        codec=args.codec,
+        port=args.port,
+        session_id=args.session_id,
+        app=args.app,
+        enable_audio=not args.no_audio,
+        enable_uinput=not args.no_uinput,
+        headless_gamescope=args.headless,
+        idle_timeout=args.idle_timeout,
+    )
+
+    def _handle_sig(_signum, _frame):
+        host.stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGHUP, _handle_sig)
+
+    handshake = host.start(watch_stdin=not args.no_stdin_watch)
+    sys.stdout.write(json.dumps(handshake, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+    try:
+        while not host.stop_event.is_set():
+            if host.idle_timeout > 0 and host._last_client_seen is not None:
+                if (time.monotonic() - host._last_client_seen) > host.idle_timeout:
+                    host.stop_event.set()
+                    break
+            time.sleep(0.1)
+    finally:
+        host.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

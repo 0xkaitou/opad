@@ -23,6 +23,7 @@ enum ShellGeometry {
 enum TileKind: String, Codable, CaseIterable {
     case terminal, web, pencil, settings
     case remoteDisplay = "remote-display"
+    case gameStream = "game-stream"
     case notes
     case share
     case files

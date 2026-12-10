@@ -175,6 +175,7 @@ enum OmarchyMenuAction: Equatable {
     case openPrivateBrowser
     case openCalculator
     case openGUILauncher
+    case openGameStream(GameStreamPreset)
     case openTUI(name: String, command: String, host: String?)
     /// R24k w-L5: a configured `guiApps` preset, by name.
     case openGUIApp(name: String)
@@ -370,7 +371,11 @@ enum OmarchyMenuCatalog {
             OmarchyMenuItem(id: "apps.files", icon: "󰉋", label: "Files", description: "Folders, hosts and Trash", aliases: ["folio", "finder", "files", "folders", "sftp"], action: .openFiles),
             OmarchyMenuItem(id: "apps.gamevibes", icon: "󰊴", label: "Game Vibes", description: "Offline three.js games", aliases: ["games", "vibes", "play", "three.js"], action: .openPanel(GameVibes.panel)),
             OmarchyMenuItem(id: "apps.calculator", icon: "󰃬", label: "Calculator", description: "Arithmetic with a history tape", aliases: ["calc", "math", "qalculate"], action: .openCalculator),
-            OmarchyMenuItem(id: "apps.gui", icon: "󰍹", label: "Linux GUI app…", description: "Stream remote GUI app", aliases: ["gui", "remote", "x11", "wayland"], action: .openGUILauncher)
+            OmarchyMenuItem(id: "apps.gui", icon: "󰍹", label: "Linux GUI app…", description: "Stream remote GUI app", aliases: ["gui", "remote", "x11", "wayland"], action: .openGUILauncher),
+            OmarchyMenuItem(id: "apps.steam", icon: BarGlyph.g(0xF04D3), label: "Steam (120Hz)", description: "Stream Steam over direct UDP", aliases: ["steam", "gaming", "game", "120hz", "stream"], action: .openGameStream(.steam)),
+            OmarchyMenuItem(id: "apps.heroic", icon: BarGlyph.g(0xF04E5), label: "Heroic (120Hz)", description: "Stream Heroic Games over direct UDP", aliases: ["heroic", "epic", "gog", "gaming", "120hz"], action: .openGameStream(.heroic)),
+            OmarchyMenuItem(id: "apps.remotedesktop120", icon: BarGlyph.g(0xF0379), label: "Remote Desktop (120Hz)", description: "Stream Linux desktop over direct UDP", aliases: ["desktop", "remote", "opad-stream", "ops1", "120hz", "udp"], action: .openGameStream(.desktop)),
+            OmarchyMenuItem(id: "apps.streamtest", icon: BarGlyph.g(0xF0EB5), label: "Stream Test Pattern (120Hz)", description: "Benchmark 120Hz UDP stream latency", aliases: ["test", "pattern", "benchmark", "opad-stream", "ops1", "gamestream", "120hz"], action: .openGameStream(.testPattern))
         ]
         // The user's own apps (GUI presets, then configured web and TUI apps) come right after the built-ins, ahead of
         // the stock catalog, so the AppGrid's first rows show them.

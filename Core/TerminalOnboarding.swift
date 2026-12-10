@@ -59,3 +59,48 @@ enum TerminalOnboarding {
         return randomDarkTheme(themes, excluding: current, using: &generator)
     }
 }
+
+/// Inline ANSI terminal output for SSH connection progress, errors, and disconnects (replaces cramped bottom overlay rails).
+enum TerminalInlineMessage {
+    enum DisconnectedCommand: Equatable {
+        case reconnect
+        case setup
+        case ssh(String)
+        case clear
+        case unknown(String)
+    }
+
+    static let prompt = "\u{1b}[36m~ >\u{1b}[0m "
+
+    static func connecting(hostLabel: String) -> String {
+        "\r\n\u{1b}[2mssh: connecting to \(hostLabel)…\u{1b}[0m\r\n"
+    }
+
+    static func waiting(hint: String) -> String {
+        "\u{1b}[33m\(hint)\u{1b}[0m\r\n"
+    }
+
+    static func error(hostLabel: String, message: String) -> String {
+        let clean = message
+            .replacingOccurrences(of: " · Reconnect", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\r\n\u{1b}[31mssh: \(hostLabel) — \(clean)\u{1b}[0m\r\n\u{1b}[2mPress Enter to reconnect, or type /setup\u{1b}[0m\r\n" + prompt
+    }
+
+    static func disconnected(hostLabel: String) -> String {
+        "\r\n\u{1b}[33mssh: disconnected from \(hostLabel)\u{1b}[0m\r\n\u{1b}[2mPress Enter to reconnect, or type /setup\u{1b}[0m\r\n" + prompt
+    }
+
+    static func parseDisconnected(_ raw: String) -> DisconnectedCommand {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .reconnect }
+        let lower = trimmed.lowercased()
+        if lower == "/setup" || lower == "setup" { return .setup }
+        if lower == "clear" { return .clear }
+        if lower.hasPrefix("ssh ") {
+            let target = trimmed.dropFirst(4).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !target.isEmpty { return .ssh(target) }
+        }
+        return .unknown(trimmed)
+    }
+}

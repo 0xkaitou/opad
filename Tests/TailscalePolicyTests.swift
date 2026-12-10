@@ -145,11 +145,15 @@ final class TailscalePolicyTests: XCTestCase {
         XCTAssertEqual(TailscaleBridgePolicy.decide(host: lanHost, config: disabledConfig, compiledIn: false), .direct)
         XCTAssertEqual(TailscaleBridgePolicy.decide(host: magicHost, config: disabledConfig, compiledIn: false), .direct)
 
-        // Explicit viaTailscale: true routes via Tailscale when compiled in, or blocks cleanly when not built.
-        XCTAssertEqual(
-            TailscaleBridgePolicy.decide(host: explicitHost, config: disabledConfig, compiledIn: false),
-            .blockedUnavailable(reason: TailscaleBuildSupport.unavailableMessage)
-        )
+        // When embedded tsnet is NOT compiled in (public builds), ALWAYS route directly via OS sockets so the
+        // system Tailscale VPN app handles 100.x / .ts.net hosts seamlessly — never block with a build error!
+        let ts100Host = Host(name: "gpu-box", hostname: "100.64.0.42", username: "dev", viaTailscale: true)
+        XCTAssertEqual(TailscaleBridgePolicy.decide(host: explicitHost, config: disabledConfig, compiledIn: false), .direct)
+        XCTAssertEqual(TailscaleBridgePolicy.decide(host: ts100Host, config: enabledConfig, compiledIn: false), .direct)
+        XCTAssertEqual(TailscaleBridgePolicy.decide(host: magicHost, config: enabledConfig, compiledIn: false), .direct)
+        XCTAssertFalse(TailscaleBuildSupport.unavailableMessage.contains("build-tsnet-xcframework.sh"))
+
+        // Explicit viaTailscale: true routes via embedded Tailscale only when compiled in.
         XCTAssertEqual(
             TailscaleBridgePolicy.decide(host: explicitHost, config: disabledConfig, compiledIn: true),
             .viaTailscale(targetHost: "10.0.0.8", targetPort: 22)

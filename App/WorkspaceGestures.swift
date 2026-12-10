@@ -292,7 +292,7 @@ import UIKit
         case nil: return (.desktop, nil)
         case .web?: return (.web, tile)
         case .files?: return (.files, tile)
-        case .remoteDisplay?: return (.remoteDisplay, tile)
+        case .remoteDisplay?, .gameStream?: return (.remoteDisplay, tile)
         default: return (.otherTile, tile)
         }
     }

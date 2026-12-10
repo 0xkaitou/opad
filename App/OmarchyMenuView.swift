@@ -564,6 +564,9 @@ struct OmarchyMenuView: View {
         case .openGUILauncher:
             wm.dismiss()
             wm.run("gui-app")
+        case let .openGameStream(preset):
+            wm.dismiss()
+            wm.openGameStream(preset: preset)
         case let .openGUIApp(name):
             wm.dismiss()
             wm.openGUIApp(named: name)

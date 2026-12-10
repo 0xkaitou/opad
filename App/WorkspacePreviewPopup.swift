@@ -90,6 +90,7 @@ enum WorkspacePreviewBuilder {
         case .calculator: return "Calculator"
         case .settings: return "Settings"
         case .remoteDisplay: return "Linux GUI"
+        case .gameStream: return "Game Stream"
         case .share: return "Shared"
         case .viewer: return "Viewer"
         }
@@ -109,6 +110,7 @@ enum WorkspacePreviewBuilder {
         case "calculator": return "󰃬"
         case "settings": return "󰒓"
         case "remote-display": return "󰍹"
+        case "game-stream": return BarGlyph.g(0xF0EB5)
         case "viewer": return "󰋩"
         default: return "󰖯"
         }

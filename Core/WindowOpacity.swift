@@ -24,7 +24,7 @@ enum WindowOpacityMode: String, Codable, CaseIterable, Equatable {
         switch self {
         case .opaque: return false
         case .stock: return kind == .terminal
-        case .glassy: return kind != .remoteDisplay
+        case .glassy: return kind != .remoteDisplay && kind != .gameStream
         }
     }
 

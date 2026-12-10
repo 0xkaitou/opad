@@ -41,6 +41,7 @@ import WebKit
         case .pencil: return "Sketch"
         case .settings: return "Settings"
         case .remoteDisplay: return "Remote display"
+        case .gameStream: return "Game Stream"
         case .notes: return "Notes"
         case .share: return "Share"
         case .files: return "Files"
@@ -109,7 +110,7 @@ import WebKit
             if let dirty = wm.notesBuffers.dirty[tile.id] { return .success(dirty.content) }
             guard let id = tile.address, !id.isEmpty else { return .success("") }
             return .success((try? String(contentsOf: NotesStore.url(for: id, in: wm.documents), encoding: .utf8)) ?? "")
-        case .pencil, .remoteDisplay, .settings, .share, .files, .calculator, .viewer:
+        case .pencil, .remoteDisplay, .gameStream, .settings, .share, .files, .calculator, .viewer:
             return .failure(.noText)
         }
     }

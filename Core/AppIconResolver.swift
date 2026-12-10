@@ -61,7 +61,11 @@ enum AppIconResolver {
         "calculator": 0xF00EC,         // md-calculator
         "private browser": 0xF05F9,    // md-incognito
         "game vibes": 0xF02B4,         // md-google_controller
-        "linux gui app": 0xF31A        // linux-tux
+        "linux gui app": 0xF31A,       // linux-tux
+        "steam (120hz)": 0xF04D3,              // md-steam
+        "heroic (120hz)": 0xF04E5,             // md-sword
+        "remote desktop (120hz)": 0xF0379,     // md-monitor
+        "stream test pattern (120hz)": 0xF0EB5 // md-gamepad_square
     ]
 
     /// Web-app host suffix → app name, so a running web-app window finds its icon from its URL.

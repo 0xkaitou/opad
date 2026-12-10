@@ -410,18 +410,9 @@ private final class ClientCollectorHandler: ChannelInboundHandler, @unchecked Se
 
         XCTAssertEqual(bridge.state, .unavailable)
         XCTAssertEqual(bridge.routingDecision(for: directHost, config: config), .direct)
-        XCTAssertEqual(
-            bridge.routingDecision(for: tailnetHost, config: config),
-            .blockedUnavailable(reason: TailscaleBuildSupport.unavailableMessage)
-        )
-
-        do {
-            _ = try await bridge.openForward(for: tailnetHost, config: config)
-            XCTFail("Expected TailscaleBridgeError.notBuilt")
-        } catch let error as TailscaleBridgeError {
-            XCTAssertEqual(error, .notBuilt)
-            XCTAssertEqual(error.localizedDescription, TailscaleBuildSupport.unavailableMessage)
-        }
+        // Public/non-tsnet builds always fall back to direct OS sockets so the system Tailscale VPN routes 100.x/.ts.net cleanly.
+        XCTAssertEqual(bridge.routingDecision(for: tailnetHost, config: config), .direct)
+        XCTAssertFalse(TailscaleBuildSupport.unavailableMessage.contains("build-tsnet-xcframework.sh"))
     }
 
     func testBackgroundIdleTeardownAndForegroundReconnect() async throws {

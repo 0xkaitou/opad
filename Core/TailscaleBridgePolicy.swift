@@ -8,7 +8,7 @@ enum TailscaleBuildSupport {
     static let isCompiledIn = false
     #endif
 
-    static let unavailableMessage = "Embedded mesh not built into this binary — run scripts/build-tsnet-xcframework.sh"
+    static let unavailableMessage = "Using system Tailscale VPN (embedded mesh not included in this build)"
     static let userspaceNotice = "Userspace-only: only OPad sees the tailnet; other iPad apps are unaffected."
     static let backgroundIdleTimeoutSeconds: TimeInterval = 60
 }
@@ -121,17 +121,17 @@ struct TailscaleStatusSnapshot: Equatable, Sendable {
 /// Pure routing, login-URL interception, status decoding, and idle-timeout policy for embedded Tailscale.
 enum TailscaleBridgePolicy {
     /// Determines whether an SSH host should dial directly or traverse the in-process Tailscale loopback bridge.
+    /// When embedded `tsnet` is not compiled into this binary (e.g. public builds), 100.x and `.ts.net` hosts
+    /// always dial directly over standard iPadOS OS sockets so the system Tailscale VPN app routes them cleanly.
     static func decide(
         host: Host,
         config: TailscaleConfig?,
         compiledIn: Bool = TailscaleBuildSupport.isCompiledIn
     ) -> TailscaleRoutingDecision {
+        guard compiledIn else { return .direct }
         let port = host.port ?? 22
         let requested = shouldRouteViaTailscale(host: host, config: config)
         guard requested else { return .direct }
-        guard compiledIn else {
-            return .blockedUnavailable(reason: TailscaleBuildSupport.unavailableMessage)
-        }
         return .viaTailscale(targetHost: host.hostname, targetPort: port)
     }
 

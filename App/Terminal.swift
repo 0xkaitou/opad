@@ -583,6 +583,7 @@ final class ShellTerminalView: TerminalView {
     }
     private var pendingResize: Task<Void, Never>?
     private var line = ""
+    private var disconnectedLine = ""
     private(set) var demo = true
     /// Demo-shell commands OPad answers (connect, agent, esc, theme, keys): it acts and returns the lines to print.
     var onDemoCommand: ((DemoShell.Command) -> [String])?
@@ -728,6 +729,9 @@ final class ShellTerminalView: TerminalView {
         guard recoveryAttempts < 3 else {
             reconnecting = false
             status = "Disconnected — Return to reconnect"
+            if !setupTUIActive {
+                view.feed(text: TerminalInlineMessage.disconnected(hostLabel: host?.name ?? "host"))
+            }
             return
         }
         let delay = [1, 2, 4][recoveryAttempts]
@@ -924,8 +928,13 @@ final class ShellTerminalView: TerminalView {
         }
         // The local demo banner must not linger above a live remote prompt.
         if demo { view.feed(text: "\u{1b}[2J\u{1b}[H") }
-        stopped = false; demo = false
-        if !reconnecting { status = "Connecting…" }
+        stopped = false; demo = false; disconnectedLine = ""
+        if !reconnecting {
+            status = "Connecting…"
+            if !setupTUIActive {
+                view.feed(text: TerminalInlineMessage.connecting(hostLabel: "\(host.username)@\(host.hostname)"))
+            }
+        }
         let token = UUID()
         generation = token
         worker = Task { [self] in
@@ -973,28 +982,21 @@ final class ShellTerminalView: TerminalView {
                     jumpChain = chain
                     connectHost = chain.localHost
                     connectPort = chain.localPort
-                } else if let route = tailscaleRoute?(host), route != .direct {
-                    switch route {
-                    case .direct:
-                        break
-                    case .blockedUnavailable:
-                        throw TailscaleBridgeError.notBuilt
-                    case .viaTailscale:
-                        guard let openForward = openTailscaleForward else {
-                            throw TailscaleBridgeError.notBuilt
-                        }
-                        footerNote = "Waiting for sign-in"
-                        let forward = try await openForward(host)
-                        activeTailscale = forward
-                        tailscaleForward = forward
-                        footerNote = ""
-                        connectHost = forward.localHost
-                        connectPort = forward.localPort
-                    }
+                } else if let route = tailscaleRoute?(host), case .viaTailscale = route, let openForward = openTailscaleForward {
+                    footerNote = "Waiting for sign-in"
+                    let forward = try await openForward(host)
+                    activeTailscale = forward
+                    tailscaleForward = forward
+                    footerNote = ""
+                    connectHost = forward.localHost
+                    connectPort = forward.localPort
                 } else {
                     try await SSHPreflight.connect(host: host.hostname, port: host.port ?? 22) {
                         guard generation == token, !stopped else { return }
                         status = SSHConnectionFailure.waitingHint
+                        if !setupTUIActive {
+                            view.feed(text: TerminalInlineMessage.waiting(hint: SSHConnectionFailure.waitingHint))
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -1078,6 +1080,10 @@ final class ShellTerminalView: TerminalView {
                 }
                 if generation == token && !asleep && !reconnecting && !recoverLateDisconnect() {
                     status = "Disconnected — Return to reconnect"
+                    disconnectedLine = ""
+                    if !setupTUIActive {
+                        view.feed(text: TerminalInlineMessage.disconnected(hostLabel: host.name))
+                    }
                 }
                 }
             } catch {
@@ -1087,7 +1093,15 @@ final class ShellTerminalView: TerminalView {
                     tryPassword = true
                 }
                 if generation == token && !stopped && !asleep && !reconnecting && fingerprint == nil && !retryAfterWorker && !tryPassword && !recoverLateDisconnect() {
-                    status = connected ? "Disconnected — Return to reconnect" : (SSHConnectionFailure.message(error, host: host.hostname) ?? error.localizedDescription) + " · Reconnect"
+                    let reason = SSHConnectionFailure.message(error, host: host.hostname) ?? error.localizedDescription
+                    status = connected ? "Disconnected — Return to reconnect" : reason + " · Reconnect"
+                    disconnectedLine = ""
+                    if !setupTUIActive {
+                        let inline = connected
+                            ? TerminalInlineMessage.disconnected(hostLabel: host.name)
+                            : TerminalInlineMessage.error(hostLabel: host.name, message: reason)
+                        view.feed(text: inline)
+                    }
                 }
             }
             if let activeJump { await activeJump.close() }
@@ -1456,7 +1470,7 @@ final class ShellTerminalView: TerminalView {
             hostname: resolved.hostname,
             username: resolved.username,
             port: resolved.port == 22 ? nil : resolved.port,
-            viaTailscale: resolved.viaTailscale ? true : nil
+            viaTailscale: (resolved.viaTailscale && TailscaleBuildSupport.isCompiledIn) ? true : nil
         )
         do {
             try server.storeKey(for: pairedHost)
@@ -1592,7 +1606,10 @@ final class ShellTerminalView: TerminalView {
             outbound.yield(.bytes(Array(data)))
             return
         }
-        if !demo { if data.first == 13 { connect() }; return }
+        if !demo {
+            handleDisconnectedInput(data)
+            return
+        }
         hintColor = nil // typed into: the banner is history now, never re-drawn over
         for c in String(decoding: data, as: UTF8.self) {
             guard demo else { return }
@@ -1609,6 +1626,48 @@ final class ShellTerminalView: TerminalView {
             }
         }
     }
+    /// Handles inline terminal input after an SSH error or disconnect: Enter reconnects immediately, `/setup` opens
+    /// the Setup TUI, and `ssh user@host` dials a different host right inside this terminal.
+    private func handleDisconnectedInput(_ data: ArraySlice<UInt8>) {
+        guard worker == nil else {
+            if data.first == 13 && status.localizedCaseInsensitiveContains("reconnect") { connect() }
+            return
+        }
+        for c in String(decoding: data, as: UTF8.self) {
+            switch c {
+            case "\u{0c}":
+                disconnectedLine = ""
+                view.feed(text: "\u{1b}[2J\u{1b}[H" + TerminalInlineMessage.prompt)
+            case "\r", "\n":
+                let entered = disconnectedLine
+                disconnectedLine = ""
+                view.feed(text: "\r\n")
+                switch TerminalInlineMessage.parseDisconnected(entered) {
+                case .reconnect:
+                    connect()
+                case .setup:
+                    onStartSetupTUI?()
+                case .ssh(let target):
+                    demoEnter("ssh " + target)
+                case .clear:
+                    view.feed(text: "\u{1b}[2J\u{1b}[H" + TerminalInlineMessage.prompt)
+                case .unknown:
+                    view.feed(text: "\u{1b}[2mPress Enter to reconnect, or type /setup\u{1b}[0m\r\n" + TerminalInlineMessage.prompt)
+                }
+            case "\u{7f}", "\u{8}":
+                if !disconnectedLine.isEmpty {
+                    disconnectedLine.removeLast()
+                    view.feed(text: "\u{8} \u{8}")
+                }
+            default:
+                if !c.isNewline && c.asciiValue.map({ $0 >= 32 }) != false {
+                    disconnectedLine.append(c)
+                    view.feed(text: String(c))
+                }
+            }
+        }
+    }
+
     /// One entered demo-shell line: an onboarding command goes to OPad, `ssh user@host` connects right here, anything
     /// else the demo shell answers itself.
     private func demoEnter(_ entered: String) {

@@ -120,6 +120,7 @@ enum DockGlyph {
         case .pencil: return 5
         case .settings: return 7
         case .remoteDisplay: return 6
+        case .gameStream: return 10                  // bright green
         case .share: return 1
         case .files: return 14                       // bright cyan: the normal 1-7 are all taken
         case .calculator: return 11                  // bright yellow
@@ -139,6 +140,7 @@ enum DockGlyph {
         case .pencil: return BarGlyph.g(0xF0F49)          // md-draw
         case .settings: return BarGlyph.g(0xF0493)        // md-cog
         case .remoteDisplay: return BarGlyph.g(0xF0379)   // md-monitor
+        case .gameStream: return BarGlyph.g(0xF0EB5)      // md-gamepad_square
         case .notes: return BarGlyph.g(0xF082E)           // md-notebook
         case .share: return BarGlyph.g(0xF024B)           // md-folder
         case .files: return BarGlyph.g(0xF0256)           // md-folder-outline (Folio)
