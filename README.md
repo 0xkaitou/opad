@@ -4,7 +4,7 @@
 
 Unofficial. Not affiliated with Omarchy or 37signals. Not Linux on iPad: a native iPadOS shell that SSHes into your Linux box.
 
-![OPad in the Kanagawa theme: a terminal, Files, Notes and the Calculator tiled under the Omarchy bar](docs/assets/kanagawa-hero.png)
+![OPad in the Kanagawa theme: Terminal, Folio Files, Notes, Waybar and Liquid Glass Dock tiled on iPadOS](docs/assets/kanagawa-hero.png)
 
 ## Quickstart: Let Your AI Agent Set Up OPad
 
