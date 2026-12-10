@@ -1,0 +1,929 @@
+import Foundation
+import SwiftUI
+import UIKit
+import QuickLookThumbnailing
+import ImageIO
+
+/// One pane of the Files tile: where it is, what it lists, what is selected and how it shows it.
+struct FilesPaneState {
+    var nav: FileNavigator
+    var mode: FilesViewMode
+    var items: [FileItem] = []
+    /// Folder listings already read (Miller columns and open tree folders); a folder is read once when it is shown.
+    var listing: [String: [FileItem]] = [:]
+    var tree = FileTree()
+    var selection: String?
+    /// `/` search results under the current folder, nil when not searching.
+    var results: [FileItem]?
+    var loading = false
+    var error: String?
+    /// The place `items` were read from: rows of the folder just left are never shown (or acted on) under a new one.
+    var shown: FilePlace?
+
+    init(_ place: FilePlace, mode: FilesViewMode) { nav = FileNavigator(place); self.mode = mode }
+
+    var location: FileLocation? { nav.current.location }
+    /// The rows the selection moves over, in order.
+    var rows: [FileItem] {
+        if let results { return results }
+        return mode == .list ? tree.rows(items, children: listing).map(\.item) : items
+    }
+    var selected: FileItem? { selection.flatMap { s in rows.first { $0.path == s } } }
+}
+
+/// The right-click / long-press / Alt+Enter actions.
+enum FileAction: String, CaseIterable, Identifiable {
+    case open, openInWindow, openInNotes, openInTerminal, rename, duplicate, pin, share, delete, restore
+    var id: String { rawValue }
+}
+
+/// What Space shows.
+enum FilePreviewContent {
+    case loading, image(UIImage), pdf(URL), media(URL), text(String), archive([ZipListing.Entry]), info(String)
+}
+
+struct FilePreviewState: Identifiable {
+    let item: FileItem
+    var content: FilePreviewContent = .loading
+    var temporary: URL?
+    var id: String { item.path }
+}
+
+struct MountedFolder: Identifiable, Equatable { let name: String; let path: String; var id: String { path } }
+
+/// The sidebar: Places, Pinned, Folders (picked in the Files app, shared with the file server) and Machines.
+struct FilesSidebarEntry: Identifiable, Equatable {
+    enum Target: Equatable { case place(FilePlace), host(String), addFolder }
+    let section: String
+    let title: String
+    let glyph: String
+    let target: Target
+    var id: String { section + "/" + title + "/" + String(describing: target) }
+}
+
+@MainActor final class FilesController: ObservableObject {
+    /// Each Files tile's controller while its view lives, by tile id (read by the control API).
+    static let live = NSMapTable<NSUUID, FilesController>.strongToWeakObjects()
+    /// Where a Files tile opened by the control API starts, taken once when its view appears.
+    static var startPaths: [UUID: String] = [:]
+
+    enum Focus: Equatable { case sidebar, pane(Int) }
+    enum Field: Equatable { case path, search, rename(String) }
+
+    @Published var panes: [FilesPaneState]
+    @Published var active = 0
+    @Published var focus: Focus = .pane(0)
+    @Published var sidebarIndex = 0
+    @Published var field: Field?
+    @Published var fieldText = ""
+    /// Bumped to put the keyboard in the open field.
+    @Published var fieldFocus = 0
+    @Published var menu: FileItem?
+    @Published var menuIndex = 0
+    @Published var preview: FilePreviewState?
+    @Published var shortcuts = false
+    @Published var confirmMessage: String?
+    private var confirmAction: (() -> Void)?
+    @Published var status = ""
+    @Published var clipboard = FilesClipboard()
+    @Published var pins: [FileLocation]
+    @Published var showHidden = false
+    @Published var mounted: [MountedFolder] = []
+    @Published var hosts: [Host] = []
+    /// Bumped when the key catcher should take the keyboard back (a field or overlay closed).
+    @Published var keyToken = 0
+    var gridColumns = 4
+
+    let documents: URL
+    let defaults: UserDefaults
+    let local = LocalFilesBackend()
+    var trash: FileTrash
+    private var remotes: [String: SFTPFilesBackend] = [:]
+    let photos = PhotosFilesBackend()
+    weak var wm: WindowManager?
+    private var searchTask: Task<Void, Never>?
+    private let thumbs = NSCache<NSString, UIImage>()
+
+    init(documents: URL? = nil, defaults: UserDefaults = .standard) {
+        let documents = documents ?? FileServerController.documents
+        self.documents = documents
+        self.defaults = defaults
+        trash = FileTrash(documents: documents)
+        pins = PinnedFolders.load(defaults)
+        panes = [FilesPaneState(.folder(FileLocation(root: documents.path)), mode: .columns)]
+    }
+
+    // MARK: Wiring
+
+    func attach(_ wm: WindowManager) {
+        guard self.wm == nil else { return }
+        self.wm = wm
+        hosts = wm.config.hosts ?? []
+        refreshMounted()
+        reload(0)
+    }
+
+    func detach() {
+        searchTask?.cancel()
+        closePreview()
+        for remote in remotes.values { remote.close() }
+        remotes.removeAll()
+    }
+
+    func refreshMounted() {
+        guard let wm else { return }
+        mounted = wm.fileServer.roots().dropFirst().map { MountedFolder(name: $0.name, path: FilePath.normalized($0.url.path)) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var documentsLocation: FileLocation { FileLocation(root: documents.path) }
+    var sharedPath: String { documents.appendingPathComponent("Shared").path }
+    var notesPath: String { NotesStore.directory(in: documents).path }
+
+    var sidebar: [FilesSidebarEntry] {
+        let docs = documents.path
+        var out: [FilesSidebarEntry] = [
+            .init(section: "Places", title: "Documents", glyph: BarGlyph.g(0xF0770), target: .place(.folder(FileLocation(root: docs)))),
+            .init(section: "Places", title: "Shared", glyph: BarGlyph.g(0xF024B), target: .place(.folder(FileLocation(root: docs, path: sharedPath)))),
+            .init(section: "Places", title: "Notes", glyph: BarGlyph.g(0xF082E), target: .place(.folder(FileLocation(root: docs, path: notesPath)))),
+            .init(section: "Places", title: "Photos", glyph: BarGlyph.g(0xF02E9), target: .place(.folder(PhotosVirtualPath.defaultLocation()))),
+            .init(section: "Places", title: "Recents", glyph: BarGlyph.g(0xF02DA), target: .place(.recents)),
+            .init(section: "Places", title: "Trash", glyph: BarGlyph.g(0xF0A7A), target: .place(.trash)),
+        ]
+        for pin in pins {
+            let host = pin.host.flatMap { id in hosts.first { $0.id == id }?.name }
+            out.append(.init(section: "Pinned", title: host.map { "\(pin.name) · \($0)" } ?? pin.name, glyph: BarGlyph.g(0xF0403),
+                             target: .place(.folder(pin))))
+        }
+        for folder in mounted {
+            out.append(.init(section: "Folders", title: folder.name, glyph: BarGlyph.g(0xF024B),
+                             target: .place(.folder(FileLocation(root: folder.path)))))
+        }
+        out.append(.init(section: "Folders", title: "Add Folder", glyph: BarGlyph.g(0xF0415), target: .addFolder))
+        for host in hosts {
+            out.append(.init(section: "Machines", title: host.name, glyph: BarGlyph.g(0xF048B), target: .host(host.id)))
+        }
+        return out
+    }
+
+    func backend(_ location: FileLocation?) -> FilesBackend {
+        if PhotosVirtualPath.isPhotos(location) { return photos }
+        guard let id = location?.host, let wm, let host = hosts.first(where: { $0.id == id }) else { return local }
+        if let made = remotes[id] { return made }
+        let made = SFTPFilesBackend(host: host, wm: wm)
+        remotes[id] = made
+        return made
+    }
+
+    func hostName(_ location: FileLocation?) -> String? {
+        if PhotosVirtualPath.isPhotos(location) { return PhotosVirtualPath.displayName }
+        return location?.host.flatMap { id in hosts.first { $0.id == id }?.name }
+    }
+
+    /// A path as people read it: "~/…" under Documents, "host:/…" on a machine.
+    func friendlyPath(_ path: String, host: String? = nil) -> String {
+        let name: String?
+        if host == PhotosVirtualPath.hostID {
+            name = PhotosVirtualPath.displayName
+        } else {
+            name = host.flatMap { id in hosts.first { $0.id == id }?.name }
+        }
+        return FilesPathText.friendly(path, documents: documents.path, hostName: name)
+    }
+
+    /// The path bar and split-pane header text for a place.
+    func placeLabel(_ place: FilePlace) -> String {
+        switch place {
+        case .recents: return "Recents"
+        case .trash: return "Trash"
+        case .folder(let loc): return friendlyPath(loc.path, host: loc.host)
+        }
+    }
+
+    static func itemCount(_ n: Int) -> String { FilesPathText.itemCount(n) }
+
+    /// The folders the Columns view shows besides the current one: its ancestors and the selected folder.
+    func columnPaths(_ i: Int) -> Set<String> {
+        guard panes.indices.contains(i), panes[i].mode == .columns, let loc = panes[i].location else { return [] }
+        var paths = Set(FilePath.chain(root: loc.root, to: loc.path))
+        if let s = panes[i].selected, s.isDirectory { paths.insert(s.path) }
+        paths.remove(loc.path)
+        return paths
+    }
+
+    // MARK: Loading
+
+    func reload(_ i: Int, select: String? = nil) {
+        guard panes.indices.contains(i) else { return }
+        let place = panes[i].nav.current
+        panes[i].loading = true
+        panes[i].error = nil
+        if panes[i].shown != place {
+            panes[i].items = place.location.flatMap { panes[i].listing[$0.path] } ?? []
+            panes[i].shown = place
+        }
+        if place.location?.path == sharedPath, place.location?.host == nil {
+            try? FileManager.default.createDirectory(atPath: sharedPath, withIntermediateDirectories: true)
+        }
+        Task {
+            var items: [FileItem] = []
+            var failure: String?
+            switch place {
+            case .folder(let loc):
+                do { items = try await backend(loc).list(loc.path, hidden: showHidden) } catch { failure = Self.message(error) }
+            case .recents:
+                items = FileRecents.load(defaults).compactMap { localItem($0) }
+            case .trash:
+                items = trash.entries().compactMap { localItem(trash.path(of: $0)) }
+            }
+            guard panes.indices.contains(i), panes[i].nav.current == place else { return }
+            panes[i].items = items
+            panes[i].error = failure
+            panes[i].loading = false
+            if let loc = place.location { panes[i].listing[loc.path] = items }
+            // Open tree folders and columns read again with the folder, so nothing shown is stale. A column on screen
+            // keeps its rows while it reads again: its view does not ask a second time for a path it already showed.
+            let shown = columnPaths(i)
+            for path in panes[i].listing.keys where path != place.location?.path {
+                if shown.contains(path) { refreshListing(i, path) } else { panes[i].listing[path] = nil }
+            }
+            for path in shown where panes[i].listing[path] == nil { ensureListing(i, path) }
+            if panes[i].mode == .list { for path in panes[i].tree.expanded { ensureListing(i, path) } }
+            if let select { panes[i].selection = select }
+            if let s = panes[i].selection, !panes[i].rows.contains(where: { $0.path == s }) { panes[i].selection = nil }
+            if panes[i].selection == nil, focus == .pane(i) { panes[i].selection = panes[i].rows.first?.path }
+        }
+    }
+
+    func localItem(_ path: String) -> FileItem? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let dir = (a[.type] as? FileAttributeType) == .typeDirectory
+        return FileItem(path: path, name: FilePath.name(path), isDirectory: dir,
+                        size: dir ? nil : (a[.size] as? NSNumber)?.int64Value, modified: a[.modificationDate] as? Date)
+    }
+
+    /// Reads a folder for a column or an open tree row, once.
+    func ensureListing(_ i: Int, _ path: String) {
+        guard panes.indices.contains(i), panes[i].listing[path] == nil, let loc = panes[i].location else { return }
+        panes[i].listing[path] = []
+        Task {
+            let items = (try? await backend(loc).list(path, hidden: showHidden)) ?? []
+            guard panes.indices.contains(i), panes[i].location?.host == loc.host else { return }
+            panes[i].listing[path] = items
+        }
+    }
+
+    /// Reads a folder again in place (the old rows stay until the new ones arrive).
+    func refreshListing(_ i: Int, _ path: String) {
+        guard panes.indices.contains(i), let loc = panes[i].location else { return }
+        Task {
+            guard let items = try? await backend(loc).list(path, hidden: showHidden) else { return }
+            guard panes.indices.contains(i), panes[i].location?.host == loc.host else { return }
+            panes[i].listing[path] = items
+        }
+    }
+
+    func reloadAll() { for i in panes.indices { reload(i) } }
+
+    static func message(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    // MARK: Navigation
+
+    func go(_ i: Int, _ place: FilePlace, select: String? = nil) {
+        guard panes.indices.contains(i) else { return }
+        if panes[i].location?.host != place.location?.host { panes[i].listing.removeAll(); panes[i].tree = FileTree() }
+        cancelSearch(i)
+        panes[i].nav.go(place)
+        panes[i].selection = select
+        if panes[i].location.map({ !$0.isRemote }) == true || place.location == nil { panes[i].tree = FileTree() }
+        reload(i, select: select)
+    }
+
+    func back(_ i: Int) { cancelSearch(i); if panes[i].nav.goBack() { panes[i].selection = nil; reload(i) } }
+    func forward(_ i: Int) { cancelSearch(i); if panes[i].nav.goForward() { panes[i].selection = nil; reload(i) } }
+    func up(_ i: Int) {
+        let from = panes[i].location?.path
+        cancelSearch(i)
+        if panes[i].nav.goUp() { panes[i].selection = from; reload(i, select: from) }
+    }
+
+    func choose(_ entry: FilesSidebarEntry) {
+        let i = active
+        switch entry.target {
+        case .place(let place):
+            if PhotosVirtualPath.isPhotos(place.location), panes.indices.contains(i) { panes[i].mode = .grid }
+            go(i, place)
+        case .addFolder:
+            FolderPicker.present { [weak self] url in
+                Task { @MainActor in
+                    guard let self, let wm = self.wm else { return }
+                    wm.fileServer.addFolder(url)
+                    self.refreshMounted()
+                    self.go(self.active, .folder(FileLocation(root: url.path)))
+                }
+            }
+        case .host(let id):
+            guard let remote = backend(FileLocation(host: id, root: "/")) as? SFTPFilesBackend else { return }
+            status = "Connecting to \(remote.host.name)…"
+            Task {
+                do {
+                    let home = try await remote.connect()
+                    status = ""
+                    go(i, .folder(FileLocation(host: id, root: "/", path: home)))
+                } catch { status = "\(remote.host.name): \(Self.message(error))" }
+            }
+        }
+        focus = .pane(i)
+    }
+
+    func submitPath() {
+        guard let loc = panes[active].location else { closeField(); return }
+        let target = FilePath.resolve(fieldText, from: loc.path, root: loc.root)
+        closeField()
+        Task {
+            let b = backend(loc)
+            if let item = try? await b.list(FilePath.parent(target), hidden: true).first(where: { $0.path == target }), !item.isDirectory {
+                go(active, .folder(loc.at(FilePath.parent(target))), select: target)
+            } else if await b.exists(target) {
+                go(active, .folder(FileLocation(host: loc.host, root: FilePath.contains(loc.root, target) ? loc.root : "/", path: target)))
+            } else { status = "No folder “\(target)”" }
+        }
+    }
+
+    // MARK: Search
+
+    func startSearch() { field = .search; fieldText = ""; fieldFocus += 1 }
+
+    func searchChanged() {
+        let i = active
+        searchTask?.cancel()
+        let query = fieldText
+        guard let loc = panes[i].location, !query.trimmingCharacters(in: .whitespaces).isEmpty else { panes[i].results = nil; return }
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let found = (try? await backend(loc).search(query, in: loc.path, hidden: showHidden)) ?? []
+            guard !Task.isCancelled, panes.indices.contains(i), panes[i].location == loc else { return }
+            panes[i].results = found
+            panes[i].selection = found.first?.path
+        }
+    }
+
+    func cancelSearch(_ i: Int) {
+        searchTask?.cancel()
+        if panes.indices.contains(i) { panes[i].results = nil }
+        if field == .search { field = nil }
+    }
+
+    func closeField() {
+        field = nil
+        keyToken += 1
+    }
+
+    // MARK: Selection and opening
+
+    func select(_ i: Int, _ path: String?) { guard panes.indices.contains(i) else { return }; active = i; focus = .pane(i); panes[i].selection = path }
+
+    func move(_ delta: Int) {
+        let i = active
+        let rows = panes[i].rows
+        let index = panes[i].selection.flatMap { s in rows.firstIndex { $0.path == s } }
+        if let next = FileSelection.step(index, count: rows.count, by: delta) { panes[i].selection = rows[next].path }
+        if preview != nil, let item = panes[i].selected { showPreview(item) }
+    }
+
+    func moveLeft() {
+        let i = active
+        switch panes[i].mode {
+        case .grid: move(-1)
+        case .columns: if panes[i].results == nil { up(i) }
+        case .list:
+            guard let item = panes[i].selected else { return }
+            if item.isDirectory, panes[i].tree.expanded.contains(item.path) { panes[i].tree.collapse(item.path) }
+            else if panes[i].rows.contains(where: { $0.path == FilePath.parent(item.path) }) { panes[i].selection = FilePath.parent(item.path) }
+        }
+    }
+
+    func moveRight() {
+        let i = active
+        switch panes[i].mode {
+        case .grid: move(1)
+        case .columns:
+            if let item = panes[i].selected, item.isDirectory, let loc = panes[i].location {
+                let first = panes[i].listing[item.path]?.first?.path
+                go(i, .folder(loc.at(item.path)), select: first)
+            }
+        case .list:
+            if let item = panes[i].selected, item.isDirectory { toggleTree(i, item.path, open: true) }
+        }
+    }
+
+    func toggleTree(_ i: Int, _ path: String, open: Bool? = nil) {
+        if open == true, panes[i].tree.expanded.contains(path) { return }
+        panes[i].tree.toggle(path)
+        if panes[i].tree.expanded.contains(path) { ensureListing(i, path) }
+    }
+
+    func open(_ item: FileItem, in i: Int) {
+        active = i
+        if item.isDirectory {
+            let loc = panes[i].location ?? documentsLocation
+            let root = FilePath.contains(loc.root, item.path) ? loc.root : FilePath.parent(item.path)
+            go(i, .folder(FileLocation(host: loc.host, root: root, path: item.path)))
+            return
+        }
+        if panes[i].location?.isRemote != true { FileRecents.record(item.path, defaults) }
+        // A Game Vibes game (Documents/Games/vibes/<slug>/index.html) plays offline in a Browser tile, themed.
+        if panes[i].location?.isRemote != true,
+           let page = GameVibes.playableURL(URL(fileURLWithPath: item.path).absoluteString, documents: documents) {
+            let slug = page.deletingLastPathComponent().lastPathComponent
+            if wm?.openGame(slug) == nil { wm?.open(.web, page.absoluteString) }
+            return
+        }
+        if FilePreviewKind.opensInNotes(item.name) { openInNotes(item, in: i) }
+        else if ViewerMedia.opensInViewer(item.name) { openInWindow(item, in: i) }
+        else { showPreview(item) }
+    }
+
+    /// Images, video, audio and PDFs in their own Viewer window. A file on a host is fetched first.
+    func openInWindow(_ item: FileItem, in i: Int) {
+        guard !item.isDirectory, ViewerMedia.opensInViewer(item.name) else { showPreview(item); return }
+        let loc = panes[i].location
+        if loc?.isRemote != true { wm?.openViewer(path: item.path); return }
+        status = "Fetching “\(item.name)”…"
+        Task {
+            do {
+                let exported = try await backend(loc).exportItem(item.path)
+                wm?.openViewer(path: exported.url.path)
+                status = ""
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    /// Return on .md / .txt: Notes edits files in its own folder, so a note there opens as itself and any other text file
+    /// is copied in as a new note (the original stays where it is).
+    func openInNotes(_ item: FileItem, in i: Int) {
+        let loc = panes[i].location
+        if loc?.isRemote != true, FilePath.parent(item.path) == FilePath.normalized(notesPath),
+           FileNaming.split(item.name).ext.lowercased() == "md" {
+            wm?.open(.notes, FileNaming.split(item.name).stem)
+            return
+        }
+        Task {
+            do {
+                let data = try await backend(loc).read(item.path, limit: 2 * 1024 * 1024)
+                let doc = try NotesStore.createNew(in: documents, stem: FileNaming.split(item.name).stem,
+                                                   initialContent: String(decoding: data, as: UTF8.self))
+                wm?.open(.notes, doc.id)
+                status = "Copied “\(item.name)” into Notes as \(doc.id).md"
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    /// Opens a Terminal on the host, in this folder.
+    func openInTerminal(_ item: FileItem, in i: Int) {
+        guard let loc = panes[i].location, let id = loc.host, let wm else {
+            status = "Terminals run on a host: open a folder under Machines first"
+            return
+        }
+        let folder = item.isDirectory ? item.path : FilePath.parent(item.path)
+        let command = "cd " + RemoteDisplayCommandBuilder.shellQuote(folder) + " && exec \"${SHELL:-/bin/sh}\" -l"
+        let tile = Tile(kind: .terminal, address: id, tuiCommand: command, tuiAppID: "files-terminal", tuiTitle: FilePath.name(folder))
+        wm.place(tile, overflow: true)
+    }
+
+    // MARK: Preview
+
+    func togglePreview() {
+        if preview != nil { closePreview(); return }
+        if let item = panes[active].selected, !item.isDirectory { showPreview(item) }
+    }
+
+    func showPreview(_ item: FileItem) {
+        guard !item.isDirectory else { return }
+        let loc = panes[active].location
+        closePreview(keepKeys: true)
+        preview = FilePreviewState(item: item)
+        Task {
+            let b = backend(loc)
+            var state = FilePreviewState(item: item)
+            do {
+                switch FilePreviewKind.of(item.name) {
+                case .image:
+                    let data = try await b.read(item.path, limit: 40 * 1024 * 1024)
+                    state.content = UIImage(data: data).map { .image($0) } ?? .info("Can’t read this image")
+                case .pdf, .media:
+                    let exported = try await b.exportItem(item.path)
+                    if exported.temporary { state.temporary = exported.url.deletingLastPathComponent() }
+                    state.content = FilePreviewKind.of(item.name) == .pdf ? .pdf(exported.url) : .media(exported.url)
+                case .text:
+                    let data = try await b.read(item.path, limit: 512 * 1024)
+                    state.content = .text(String(decoding: data, as: UTF8.self))
+                case .archive:
+                    let data = try await b.read(item.path, limit: 128 * 1024 * 1024)
+                    state.content = .archive(try ZipListing.entries(data))
+                case .other:
+                    let data = try await b.read(item.path, limit: 64 * 1024)
+                    let printable = !data.isEmpty && !data.contains(0)
+                    state.content = printable ? .text(String(decoding: data, as: UTF8.self))
+                        : .info("\(item.name)\n\(FileSizeText.text(item.size)) · \(FileSizeText.date(item.modified))")
+                }
+            } catch { state.content = .info(Self.message(error)) }
+            guard preview?.item.path == item.path else {
+                if let t = state.temporary { try? FileManager.default.removeItem(at: t) }
+                return
+            }
+            preview = state
+        }
+    }
+
+    func closePreview(keepKeys: Bool = false) {
+        if let t = preview?.temporary { try? FileManager.default.removeItem(at: t) }
+        preview = nil
+        if !keepKeys { keyToken += 1 }
+    }
+
+    // MARK: Thumbnails (Grid only, for cells on screen, local files only)
+
+    func thumbnail(_ path: String, photos isPhotos: Bool = false) async -> UIImage? {
+        let key = (isPhotos ? "photos:" : "") + path
+        if let hit = thumbs.object(forKey: key as NSString) { return hit }
+        if isPhotos {
+            let image = await photos.thumbnail(for: path)
+            if let image { thumbs.setObject(image, forKey: key as NSString) }
+            return image
+        }
+        let url = URL(fileURLWithPath: path)
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 72, height: 72), scale: 2,
+                                                   representationTypes: .thumbnail)
+        var image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).uiImage
+        if image == nil, let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 144,
+                                            kCGImageSourceCreateThumbnailWithTransform: true]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map { UIImage(cgImage: $0) }
+        }
+        if let image { thumbs.setObject(image, forKey: key as NSString) }
+        return image
+    }
+
+    // MARK: Actions
+
+    func actions(for item: FileItem, in i: Int) -> [FileAction] {
+        // A closed split pane's rows can be drawn once more before they go: no pane, no actions.
+        guard panes.indices.contains(i) else { return [] }
+        let place = panes[i].nav.current
+        if place == .trash { return [.restore, .share, .delete] }
+        if PhotosVirtualPath.isPhotos(panes[i].location) {
+            var out: [FileAction] = [!item.isDirectory && ViewerMedia.opensInViewer(item.name) ? .openInWindow : .open]
+            if item.isDirectory { out.append(.pin) }
+            out.append(.share)
+            return out
+        }
+        // Return on an image, video, audio file or PDF opens it in a Viewer window: the menu names it so.
+        var out: [FileAction] = [!item.isDirectory && ViewerMedia.opensInViewer(item.name) ? .openInWindow : .open]
+        if !item.isDirectory, FilePreviewKind.of(item.name) == .text || FilePreviewKind.opensInNotes(item.name) { out.append(.openInNotes) }
+        if panes[i].location?.isRemote == true { out.append(.openInTerminal) }
+        if place != .recents { out += [.rename, .duplicate] }
+        if item.isDirectory, place != .recents { out.append(.pin) }
+        out += [.share, .delete]
+        return out
+    }
+
+    func title(_ action: FileAction, for item: FileItem, in i: Int) -> String {
+        switch action {
+        case .open: return item.isDirectory || FilePreviewKind.opensInNotes(item.name) ? "Open" : "Preview"
+        case .openInWindow: return "Open in Window"
+        case .openInNotes: return "Open in Notes"
+        case .openInTerminal: return "Open in Terminal"
+        case .rename: return "Rename"
+        case .duplicate: return "Duplicate"
+        case .pin: return pins.contains(pinTarget(item, in: i) ?? documentsLocation) ? "Unpin" : "Pin"
+        case .share: return "Share"
+        case .delete:
+            if panes[i].nav.current == .trash || panes[i].location?.isRemote == true { return "Delete for Good" }
+            return "Move to Trash"
+        case .restore: return "Restore"
+        }
+    }
+
+    func perform(_ action: FileAction, on item: FileItem, in i: Int) {
+        guard panes.indices.contains(i) else { return }
+        menu = nil
+        keyToken += 1
+        active = i
+        panes[i].selection = item.path
+        switch action {
+        case .open: open(item, in: i)
+        case .openInWindow: openInWindow(item, in: i)
+        case .openInNotes: openInNotes(item, in: i)
+        case .openInTerminal: openInTerminal(item, in: i)
+        case .rename: startRename(item)
+        case .duplicate: duplicate(item, in: i)
+        case .pin: togglePin(item, in: i)
+        case .share: share(item, in: i)
+        case .delete: delete(item, in: i)
+        case .restore: restore(item, in: i)
+        }
+    }
+
+    func openMenu() {
+        guard let item = panes[active].selected else { return }
+        menu = item
+        menuIndex = 0
+    }
+
+    func startRename(_ item: FileItem) {
+        field = .rename(item.path)
+        fieldText = item.name
+        fieldFocus += 1
+    }
+
+    func submitRename() {
+        guard case .rename(let path) = field else { return }
+        let i = active, name = fieldText, loc = panes[i].location
+        closeField()
+        Task {
+            do {
+                let made = try await backend(loc).rename(path, to: name)
+                reload(i, select: made)
+                if trash.holds(path) == false { status = "Renamed to “\(FilePath.name(made))”" }
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    func newFolder() {
+        let i = active
+        guard let loc = panes[i].location else { status = "Open a folder first"; return }
+        Task {
+            do {
+                let made = try await backend(loc).createFolder(in: loc.path)
+                reload(i, select: made)
+                startRename(FileItem(path: made, name: FilePath.name(made), isDirectory: true))
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    func duplicate(_ item: FileItem, in i: Int) {
+        let loc = panes[i].location
+        Task {
+            do { let made = try await backend(loc).duplicate(item.path); reload(i, select: made); status = "Duplicated as “\(FilePath.name(made))”" }
+            catch { status = Self.message(error) }
+        }
+    }
+
+    func pinTarget(_ item: FileItem?, in i: Int) -> FileLocation? {
+        guard let loc = panes[i].location else { return nil }
+        if let item, item.isDirectory {
+            return FileLocation(host: loc.host, root: FilePath.contains(loc.root, item.path) ? loc.root : "/", path: item.path)
+        }
+        return loc
+    }
+
+    func togglePin(_ item: FileItem?, in i: Int) {
+        guard let target = pinTarget(item, in: i) else { return }
+        let had = pins.contains(target)
+        pins = PinnedFolders.toggle(target, in: pins)
+        PinnedFolders.save(pins, defaults)
+        status = had ? "Unpinned “\(target.name)”" : "Pinned “\(target.name)”"
+    }
+
+    func copy(cut: Bool) {
+        let i = active
+        guard let item = panes[i].selected else { return }
+        guard panes[i].nav.current != .trash || !cut else { status = "Restore it first"; return }
+        clipboard = FilesClipboard(items: [item], source: panes[i].location ?? documentsLocation, cut: cut)
+        status = (cut ? "Cut “" : "Copied “") + item.name + "”"
+    }
+
+    func paste() {
+        let i = active
+        guard let loc = panes[i].location else { status = "Open a folder to paste into"; return }
+        guard !clipboard.items.isEmpty, let source = clipboard.source else { return }
+        let board = clipboard
+        status = board.cut ? "Moving…" : "Copying…"
+        Task {
+            do {
+                let made = try await FilesTransfer.paste(board.items, from: backend(source), to: backend(loc), into: loc.path, move: board.cut)
+                if board.cut { clipboard = FilesClipboard() }
+                status = (board.cut ? "Moved " : "Pasted ") + made.map { "“\(FilePath.name($0))”" }.joined(separator: ", ")
+                for p in panes.indices where p != i { reload(p) }
+                reload(i, select: made.last)
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    func delete(_ item: FileItem, in i: Int) {
+        let place = panes[i].nav.current
+        let loc = panes[i].location
+        if place == .trash {
+            ask("Delete “\(item.name)” for good?") { [weak self] in
+                guard let self else { return }
+                do { try self.trash.delete(item.name); self.status = "Deleted “\(item.name)”" } catch { self.status = Self.message(error) }
+                self.reload(i)
+            }
+        } else if loc?.isRemote == true {
+            ask("Delete “\(item.name)” on \(hostName(loc) ?? "the host") for good?") { [weak self] in
+                guard let self else { return }
+                Task {
+                    do { try await self.backend(loc).removeItem(item.path); self.status = "Deleted “\(item.name)”" }
+                    catch { self.status = Self.message(error) }
+                    self.reload(i)
+                }
+            }
+        } else {
+            do {
+                try trash.trash(item.path)
+                status = "Moved “\(item.name)” to Trash"
+                let rows = panes[i].rows
+                let at = rows.firstIndex { $0.path == item.path } ?? 0
+                let next = rows.indices.contains(at + 1) ? rows[at + 1].path : (at > 0 ? rows[at - 1].path : nil)
+                for p in panes.indices where p != i { reload(p) }
+                reload(i, select: next)
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    func restore(_ item: FileItem, in i: Int) {
+        do {
+            let back = try trash.restore(item.name)
+            status = "Restored to \(back)"
+            reloadAll()
+        } catch { status = Self.message(error) }
+    }
+
+    func emptyTrash() {
+        ask("Empty the Trash? Everything in it is deleted for good.") { [weak self] in
+            try? self?.trash.empty()
+            self?.status = "Trash emptied"
+            self?.reloadAll()
+        }
+    }
+
+    func share(_ item: FileItem, in i: Int) {
+        let loc = panes[i].location
+        Task {
+            do {
+                let exported = try await backend(loc).exportItem(item.path)
+                Self.presentShare(exported.url)
+            } catch { status = Self.message(error) }
+        }
+    }
+
+    static func presentShare(_ url: URL) {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        guard var top = scene?.keyWindow?.rootViewController else { return }
+        while let next = top.presentedViewController { top = next }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = top.view
+        sheet.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+        sheet.popoverPresentationController?.permittedArrowDirections = []
+        top.present(sheet, animated: true)
+    }
+
+    func ask(_ message: String, _ action: @escaping () -> Void) {
+        confirmMessage = message
+        confirmAction = action
+    }
+
+    func answer(_ yes: Bool) {
+        let action = confirmAction
+        confirmMessage = nil
+        confirmAction = nil
+        keyToken += 1
+        if yes { action?() }
+    }
+
+    func setMode(_ mode: FilesViewMode) {
+        panes[active].mode = mode
+        if mode == .list { for path in panes[active].tree.expanded { ensureListing(active, path) } }
+    }
+
+    func toggleSplit() {
+        if panes.count == 2 {
+            panes.removeLast()
+            active = 0
+            focus = .pane(0)
+        } else {
+            var second = FilesPaneState(panes[0].nav.current, mode: panes[0].mode)
+            second.items = panes[0].items; second.shown = panes[0].shown; second.listing = panes[0].listing
+            panes.append(second)
+            active = 1
+            focus = .pane(1)
+            reload(1)
+        }
+    }
+
+    func cycleFocus(_ forward: Bool) {
+        let order: [Focus] = [.sidebar] + panes.indices.map { .pane($0) }
+        let at = order.firstIndex(of: focus) ?? 0
+        focus = order[(at + (forward ? 1 : order.count - 1)) % order.count]
+        if case .pane(let p) = focus {
+            active = p
+            if panes[p].selection == nil { panes[p].selection = panes[p].rows.first?.path }
+        } else {
+            sidebarIndex = sidebar.firstIndex { $0.target == .place(panes[active].nav.current) } ?? 0
+        }
+    }
+
+    // MARK: Keys
+
+    /// One key press inside the tile. Returns false when the tile has no use for it (the shell may).
+    func handle(_ key: FilesKey) -> Bool {
+        if confirmMessage != nil {
+            switch key.key {
+            case .enter: answer(true); return true
+            case .escape: answer(false); return true
+            default: return true
+            }
+        }
+        if let item = menu {
+            let list = actions(for: item, in: active)
+            switch key.key {
+            case .up: menuIndex = max(0, menuIndex - 1)
+            case .down: menuIndex = min(list.count - 1, menuIndex + 1)
+            case .enter: if list.indices.contains(menuIndex) { perform(list[menuIndex], on: item, in: active) }
+            case .escape: menu = nil; keyToken += 1
+            default: break
+            }
+            return true
+        }
+        if shortcuts {
+            if key.key == .escape || key.command == .shortcuts || key.key == .enter { shortcuts = false; keyToken += 1 }
+            return true
+        }
+        guard let command = key.command else { return false }
+        if preview != nil {
+            switch command {
+            case .preview, .escape: closePreview(); return true
+            case .moveUp: move(-1); return true
+            case .moveDown: move(1); return true
+            case .moveLeft: move(-1); return true
+            case .moveRight: move(1); return true
+            default: closePreview()
+            }
+        }
+        if focus == .sidebar {
+            let entries = sidebar
+            switch command {
+            case .moveUp: sidebarIndex = max(0, sidebarIndex - 1); return true
+            case .moveDown: sidebarIndex = min(entries.count - 1, sidebarIndex + 1); return true
+            case .open, .moveRight: if entries.indices.contains(sidebarIndex) { choose(entries[sidebarIndex]) }; return true
+            default: break
+            }
+        }
+        run(command)
+        return true
+    }
+
+    func run(_ command: FilesCommand) {
+        let i = active
+        switch command {
+        case .moveUp: move(panes[i].mode == .grid ? -gridColumns : -1)
+        case .moveDown: move(panes[i].mode == .grid ? gridColumns : 1)
+        case .moveLeft: moveLeft()
+        case .moveRight: moveRight()
+        case .open: if let item = panes[i].selected { open(item, in: i) }
+        case .openMenu: openMenu()
+        case .goUp: up(i)
+        case .back: back(i)
+        case .forward: forward(i)
+        case .pathBar:
+            guard let loc = panes[i].location else { return }
+            field = .path
+            fieldText = loc.path
+            fieldFocus += 1
+        case .search: startSearch()
+        case .escape:
+            if panes[i].results != nil { cancelSearch(i) }
+            else if clipboard.cut { clipboard = FilesClipboard(); status = "" }
+        case .copy: copy(cut: false)
+        case .cut: copy(cut: true)
+        case .paste: paste()
+        case .rename: if let item = panes[i].selected, panes[i].nav.current != .trash, panes[i].nav.current != .recents { startRename(item) }
+        case .trash: if let item = panes[i].selected { delete(item, in: i) }
+        case .newFolder: newFolder()
+        case .pin: togglePin(panes[i].selected, in: i)
+        case .view(let mode): setMode(mode)
+        case .split: toggleSplit()
+        case .preview: togglePreview()
+        case .nextFocus: cycleFocus(true)
+        case .previousFocus: cycleFocus(false)
+        case .shortcuts: shortcuts = true
+        case .toggleHidden:
+            showHidden.toggle()
+            status = showHidden ? "Showing hidden files" : "Hiding hidden files"
+            for p in panes.indices { panes[p].listing.removeAll(); reload(p) }
+        }
+    }
+
+    /// The `?` overlay.
+    static let shortcutList: [(String, String)] = [
+        ("↑ ↓ ← →", "Move"), ("Return", "Open (.md / .txt in Notes)"), ("Space", "Preview"), ("Backspace", "Up a folder"),
+        ("⌥← / ⌥→", "Back / Forward"), ("⌘L / ⌃L", "Edit the path"), ("/", "Search this folder and below"),
+        ("⌘1 2 3 / ⌃1 2 3", "Columns · List · Grid"), ("⌃⌥N", "Split pane"), ("Tab / ⇧Tab", "Sidebar and panes"),
+        ("⌘C ⌘X ⌘V", "Copy · Cut · Paste (never overwrites)"), ("F2", "Rename"), ("Delete / ⌘Backspace", "Move to Trash"),
+        ("⌘⇧N", "New folder"), ("⌘P", "Pin folder"), ("⌥Return", "Actions"), ("⌘⇧.", "Hidden files"), ("?", "This list"),
+    ]
+}

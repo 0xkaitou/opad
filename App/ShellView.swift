@@ -1,0 +1,1022 @@
+import SwiftUI
+import GameController
+import AVFAudio
+
+struct ShellView: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject private var screensaver: ScreensaverController
+    /// Observed directly: `wm.lock` is a nested object, so the lock view must re-render on the controller's own changes.
+    @ObservedObject private var lock: LockController
+    @ObservedObject private var dictation: VoiceDictationController
+    @State private var dragStarts: [UUID:Double] = [:]
+    @State private var compactMode: CompactLayout.Mode = .monocle
+    @State private var optionDrag: OptionDrag?
+    @State private var gapStripDrag = StripScrollGesture()
+    @ObservedObject private var webFilePicker: WebFilePickerController
+    @ObservedObject private var keyboard = KeyboardPresence.shared
+    @AppStorage(StockMotion.preference) private var animations = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    private var motionEnabled: Bool { animations && !reduceMotion }
+    var chromeVisible = true
+    var drawsBackground = true
+    var theme: Theme { wm.theme }
+
+    init(wm: WindowManager, chromeVisible: Bool = true, drawsBackground: Bool = true) {
+        self.wm = wm
+        self.chromeVisible = chromeVisible
+        self.drawsBackground = drawsBackground
+        _screensaver = ObservedObject(wrappedValue: wm.screensaver)
+        _lock = ObservedObject(wrappedValue: wm.lock)
+        _dictation = ObservedObject(wrappedValue: wm.dictation)
+        _webFilePicker = ObservedObject(wrappedValue: wm.webFilePicker)
+    }
+    var body: some View {
+        let _ = wm.fontEpoch // re-render chrome when Style → Font changes
+        GeometryReader { geometry in
+            let isFullscreen = wm.desk.current.isFullscreen && wm.desk.scratchpad?.visible != true
+            let isCompact = !wm.isExternal && CompactLayout.isCompact(width: geometry.size.width, horizontalSizeClassCompact: horizontalSizeClass == .compact)
+            let showQuickKeys = !keyboard.attached && !wm.isExternal && !isFullscreen
+            let bottomInset: CGFloat = isCompact ? max(geometry.safeAreaInsets.bottom, geometry.size.height > geometry.size.width ? 20 : 8) : 0
+            let bounds: CGRect = {
+                if isFullscreen { return CGRect(origin: .zero, size: geometry.size) }
+                if isCompact {
+                    return CGRect(origin: .zero, size: CompactLayout.areaSize(
+                        for: geometry.size, safeTop: 0, safeBottom: bottomInset, quickKeys: showQuickKeys, fullscreen: false
+                    ))
+                }
+                return CGRect(origin: .zero, size: ShellGeometry.areaSize(for: geometry.size, quickKeys: showQuickKeys))
+            }()
+            let tileArea = wm.tileBounds(in: bounds)
+            let tiles = placements(in: bounds, tileArea: tileArea, compact: isCompact, fullscreen: isFullscreen)
+            let slides = WorkspaceSlide.slides(motion: motionEnabled, preference: wm.config.wm?.workspaceTransition, fullscreen: isFullscreen)
+            // Titlebars: kept while fullscreen (hidden there), so leaving it shows them on their bodies.
+            let drawsChrome = wm.desk.scratchpad?.visible != true && !isCompact
+            let owners = Dictionary(wm.desk.spaces.enumerated().flatMap { index, space in (space.root?.tiles ?? []).map { ($0.id, index) } },
+                                    uniquingKeysWith: { first, _ in first })
+            ZStack(alignment:.top) {
+                Color(theme.bg).ignoresSafeArea().opacity(drawsBackground ? 1 : 0)
+                StockWallpaper(theme:theme, documents:wm.documents)
+                    .frame(width:geometry.size.width,height:geometry.size.height)
+                    .clipped().allowsHitTesting(false).accessibilityHidden(true).opacity(drawsBackground ? 1 : 0)
+                VStack(spacing: isFullscreen ? 0 : (isCompact ? CompactLayout.outerGap : ShellGeometry.outerGap)) {
+                    if !isFullscreen && !wm.barHidden && (isCompact || wm.barPosition == .top) {
+                        if isCompact {
+                            CompactWaybar(wm: wm, wifi: wm.wifi, compactMode: $compactMode)
+                                .stockLayer(visible: chromeVisible)
+                        } else {
+                            Waybar(wm:wm, wifi:wm.wifi)
+                                .stockLayer(visible: chromeVisible).zIndex(10)
+                        }
+                    }
+                    ZStack(alignment:.topLeading) {
+                        if wm.windowOpacity.isGlassy && drawsBackground {
+                            GlassBackdrop(theme: theme, documents: wm.documents, shellSize: geometry.size,
+                                          shellOrigin: geometry.frame(in: .global).origin, radius: wm.windowOpacity.blurRadius,
+                                          frames: tiles.filter { $0.visible && !$0.scratch && wm.windowOpacity.applies(to: $0.tile.kind) }.map(\.frame))
+                                .frame(width: bounds.width, height: bounds.height)
+                                .zIndex(-1)
+                        }
+                        // One keyed view per tile across workspaces and scratchpad.
+                        // Reparenting an SSH terminal or Web view would destroy its live session.
+                        // R22f w-NEW-E1: a floating or popped-out window's titlebar lives in the same page-sized container as
+                        // its body: one frame, one slide offset, one animation, one transition, so it can never part from it.
+                        ForEach(tiles) { place in
+                            let chrome = drawsChrome ? windowChrome(for: place, owners: owners, slides: slides) : nil
+                            let anchor = WindowChrome.scaleAnchor(of: place.frame, in: bounds)
+                            ZStack(alignment: .topLeading) {
+                                TileView(wm: wm, tile: place.tile, focused: place.focused,
+                                         contentOpacity: place.scratch ? 1 : wm.windowOpacity.opacity(for: place.tile.kind, focused: place.focused, floating: place.z > 0),
+                                         header: place.visible && wm.showsHeaders && !place.monocle && !isFullscreen && place.z == 0,
+                                         shown: place.visible)
+                                    .transaction { $0.animation = nil }
+                                    .frame(width: place.frame.width, height: place.frame.height)
+                                    // Floating windows (z > 0) carry hyprland's shadow: range 16, rgba(0,0,0,.21).
+                                    .shadow(color: place.z > 0 && place.visible ? Color.black.opacity(0.21) : .clear, radius: place.z > 0 ? 16 : 0)
+                                    // R22d w-NEW-D1: a workspace never bleeds onto its neighbour's page (scratchpad excluded).
+                                    .mask(alignment: .topLeading) {
+                                        let clip = place.scratch ? CGRect(x: -bounds.width, y: -bounds.height, width: bounds.width * 3, height: bounds.height * 3)
+                                            : WorkspaceSlide.pageClip(frame: place.frame, page: bounds)
+                                        Rectangle().frame(width: clip.width, height: clip.height).offset(x: clip.minX, y: clip.minY)
+                                    }
+                                    .position(x: place.frame.midX, y: place.frame.midY)
+                                    .allowsHitTesting(place.interactive)
+                                    .accessibilityHidden(!place.interactive)
+                                if let chrome {
+                                    FloatingTitlebar(wm: wm, tile: place.tile, frame: place.frame, focused: chrome.focused,
+                                                     bounds: tileArea, workspace: chrome.owner, popout: chrome.popout, pinned: chrome.pinned)
+                                        .mask(alignment: .topLeading) { Rectangle().frame(width: bounds.width, height: bounds.height) }
+                                        .opacity(chrome.shown ? 1 : 0)
+                                        .allowsHitTesting(chrome.shown && place.interactive)
+                                        .accessibilityHidden(!(chrome.shown && place.interactive))
+                                }
+                            }
+                            .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
+                            .stockWindow(visible: chromeVisible && (!place.scratch || place.visible), anchor: UnitPoint(x: anchor.x, y: anchor.y))
+                            .animation(motionEnabled && !wm.dividerDragging ? StockMotion.windows : nil, value: place.frame)
+                            .offset(x: slides && !place.scratch ? WorkspaceSlide.offset(space: place.space, active: wm.desk.active, width: bounds.width) + wm.workspaceDrag : 0)
+                            .animation(slides ? StockMotion.workspaceSlide : nil, value: wm.desk.active)
+                            .opacity(place.scratch || place.visible || (slides && !place.hidden) ? 1 : 0)
+                            .transition(StockWindowTransition(anchor: UnitPoint(x: anchor.x, y: anchor.y)))
+                            .zIndex(place.scratch ? 40 : place.z)
+                        }
+                        .animation(motionEnabled ? StockMotion.windowsIn : nil, value: Set(tiles.map(\.id)))
+                        .transaction(value: wm.desk.active) { if !slides { $0.disablesAnimations = true; $0.animation = nil } }
+                        .transaction(value: wm.visibleSpaces) { $0.disablesAnimations = true; $0.animation = nil }
+                        if wm.desk.scratchpad?.visible != true && !isCompact && !isFullscreen {
+                            workspaceControls(bounds: tileArea)
+                                .zIndex(PopoutLayer.dividerZ)
+                        }
+                    }.frame(width:bounds.width,height:bounds.height).clipped()
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { wm.shellFrame = $0 }
+                    // Touch: a 1-finger horizontal drag that starts in a column gap (or the margins) pans the scrolling strip.
+                    .simultaneousGesture(DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            guard wm.desk.current.isScrolling else { return }
+                            if gapStripDrag.axis == .undecided {
+                                let hit = tiles.contains { $0.visible && $0.frame.insetBy(dx: 8, dy: 0).contains(value.startLocation) }
+                                if hit { return }
+                            }
+                            guard let dx = gapStripDrag.step(translation: CGPoint(x: value.translation.width, y: value.translation.height)) else { return }
+                            var space = wm.desk.current
+                            if space.scrollStrip(by: dx, in: tileArea) { wm.desk.spaces[wm.desk.active] = space }
+                        }
+                        .onEnded { _ in
+                            if gapStripDrag.axis == .horizontal { var s = wm.desk.current; s.snapStrip(in: tileArea); wm.desk.spaces[wm.desk.active] = s }
+                            gapStripDrag = StripScrollGesture()
+                        })
+                    .simultaneousGesture(DragGesture(minimumDistance: 4)
+                        .onChanged { optionDragChanged($0, area: tileArea, compact: isCompact) }
+                        .onEnded { _ in optionDragEnded() })
+                    // Style > Bar > Position: Bottom puts the bar under the windows (the compact bar stays on top).
+                    if !isFullscreen && !wm.barHidden && !isCompact && wm.barPosition == .bottom {
+                        Waybar(wm:wm, wifi:wm.wifi)
+                            .stockLayer(visible: chromeVisible).zIndex(10)
+                    }
+                    if showQuickKeys {
+                        if isCompact {
+                            CompactQuickKeys(wm: wm)
+                                .padding(.bottom, bottomInset)
+                                .background(Color(theme.surface))
+                                .stockLayer(visible: chromeVisible)
+                        } else {
+                            QuickKeys(wm:wm).frame(height:ShellGeometry.quickKeysHeight).stockLayer(visible: chromeVisible)
+                        }
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if dictation.state.isActive {
+                        DictationOverlayBar(theme: theme, transcript: dictation.state.partialTranscript, starting: dictation.state.phase == .requestingPermission) {
+                            wm.dictation.stopAndCommit()
+                        }
+                        .frame(maxWidth: min(geometry.size.width - 24, 520))
+                        .padding(.bottom, ShellGeometry.outerGap)
+                        .transition(.opacity)
+                    }
+                }
+                .animation(dictation.state.isActive ? StockMotion.fadeIn : StockMotion.fadeOut, value: dictation.state.isActive)
+                .overlay(alignment: .topTrailing) {
+                    let barOnTop = !isFullscreen && !wm.barHidden && (isCompact || wm.barPosition == .top)
+                    NotificationStackView(controller: wm.notifications, theme: theme,
+                                          topInset: NotificationStackLayout.topInset(barOnTop: barOnTop),
+                                          trailingInset: NotificationStackLayout.trailingInset,
+                                          onSelect: { wm.selectToast($0) }, onCopyCode: { wm.copyToastCode($0) })
+                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { wm.captureOverlayFrames[.toasts] = $0 }
+                        .opacity(wm.hiddenForShot.contains(.toasts) ? 0 : 1)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    CapturePreviewCard(wm: wm, preview: wm.capturePreview, theme: theme)
+                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { wm.captureOverlayFrames[.card] = $0 }
+                        .opacity(wm.hiddenForShot.contains(.card) ? 0 : 1)
+                        .padding(.trailing, ShellGeometry.outerGap + 8)
+                        .padding(.bottom, ShellGeometry.outerGap + 8)
+                }
+                .overlay(alignment: .bottom) {
+                    if let content = wm.osd.content {
+                        OSDView(content: content, theme: theme, bounds: geometry.size)
+                            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { wm.captureOverlayFrames[.osd] = $0 }
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                            .opacity(wm.hiddenForShot.contains(.osd) ? 0 : 1)
+                    }
+                }
+                .animation(wm.osd.content == nil ? StockMotion.fadeOut : StockMotion.fadeIn, value: wm.osd.content)
+                // R24n: while locked, nothing under the lock is in the accessibility tree (VoiceOver, Switch Control).
+                .accessibilityHidden(lock.isLocked)
+                if wm.desk.scratchpad?.visible != true && !isCompact && !isFullscreen {
+                    let topBarInset: CGFloat = (!wm.barHidden && wm.barPosition == .top) ? ShellGeometry.waybarHeight : 0
+                    let bottomBarInset: CGFloat = ((!wm.barHidden && wm.barPosition == .bottom) ? ShellGeometry.waybarHeight : 0)
+                        + (showQuickKeys ? ShellGeometry.quickKeysHeight : 0)
+                    let dockBounds = CGRect(x: 0, y: 0, width: geometry.size.width,
+                                            height: max(0, geometry.size.height - topBarInset - bottomBarInset))
+                    let origin = CGPoint(x: geometry.frame(in: .global).minX,
+                                         y: geometry.frame(in: .global).minY + topBarInset)
+                    DockView(wm: wm, bounds: dockBounds, stageOrigin: origin)
+                        .padding(.top, topBarInset)
+                        .accessibilityHidden(lock.isLocked)
+                }
+                WaybarTooltipOverlay(wm: wm).accessibilityHidden(lock.isLocked)
+                WaybarContextBarOverlay(wm: wm).accessibilityHidden(lock.isLocked)
+                ShellPanelLayer(wm: wm, size: geometry.size).accessibilityHidden(lock.isLocked)
+                if wm.presentation != nil {
+                    PresentationView(wm: wm).accessibilityHidden(lock.isLocked).zIndex(90)
+                }
+                ZStack {
+                    if screensaver.isActive {
+                        ScreensaverView(controller: screensaver, theme: theme)
+                            .transition(StockLayerTransition())
+                    }
+                }
+                .animation(screensaver.isActive ? StockMotion.layersIn : StockMotion.layersOut, value: screensaver.isActive)
+                .allowsHitTesting(screensaver.isActive)
+                .accessibilityHidden(lock.isLocked)
+                .zIndex(100)
+                if let fileSession = webFilePicker.session {
+                    WebFilePickerModal(wm: wm, picker: webFilePicker, session: fileSession)
+                        .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+                        .zIndex(90)
+                }
+                ZStack {
+                    if lock.isLocked {
+                        LockScreenView(wm: wm, lock: lock).transition(StockLayerTransition())
+                            .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+                    }
+                }
+                .animation(lock.isLocked ? StockMotion.layersIn : StockMotion.layersOut, value: lock.isLocked)
+                .zIndex(200)
+            }
+            .onAppear {
+                wm.lock.startMonitoring()
+                wm.area = tileArea
+                wm.isCompactLayout = isCompact
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                wm.screensaver.startMonitoring()
+                #if DEBUG
+                // Proof hook: `-OPadScreensaverStart YES` brings the screensaver up at launch.
+                if UserDefaults.standard.bool(forKey: "OPadScreensaverStart") { wm.screensaver.startNow() }
+                #endif
+            }
+            .onChange(of:tileArea) { wm.area = tileArea }
+            .onChange(of:isCompact) { wm.isCompactLayout = isCompact }
+            .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.guidedAccessStatusDidChangeNotification)) { _ in
+                wm.guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+            }
+            .onReceive(NotificationCenter.default.publisher(for:Notification.Name("opad.workspaceBell"))) {
+                if let tile = $0.object as? UUID { wm.bell(tile) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for:Notification.Name("opad.workspaceReconnect"))) {
+                guard let tile = $0.object as? UUID else { return }
+                if $0.userInfo?["active"] as? Bool == true { wm.reconnecting.insert(tile) } else { wm.reconnecting.remove(tile) }
+            }
+        }
+        .transaction { if !motionEnabled { $0.disablesAnimations = true; $0.animation = nil } }
+        .focusEffectDisabled(true).ignoresSafeArea(.container, edges: wm.desk.current.isFullscreen && wm.desk.scratchpad?.visible != true ? .all : .bottom).ignoresSafeArea(.keyboard).font(StockAppearance.font(size:12,weight:.regular)).foregroundStyle(Color(theme.fg)).buttonStyle(.plain)
+        .background(Color(theme.bg).ignoresSafeArea())
+        .background(WindowBackdrop(color: theme.bg))
+        .preferredColorScheme(theme.isLight ? .light : .dark)
+    }
+    private struct Placement: Identifiable {
+        let tile: Tile
+        let frame: CGRect
+        let visible: Bool
+        let interactive: Bool
+        let focused: Bool
+        let monocle: Bool
+        let scratch: Bool
+        var space: Int = -1
+        var hidden = false
+        var z: Double = 0
+        var id: UUID { tile.id }
+    }
+
+    private func placements(in bounds: CGRect, tileArea: CGRect, compact: Bool, fullscreen: Bool) -> [Placement] {
+        let pad = wm.desk.scratchpad
+        var result: [Placement] = []
+        for index in wm.visibleSpaces {
+            let space = wm.desk.spaces[index]
+            let isActiveSpace = index == wm.desk.active
+            if compact {
+                let effectiveMode: CompactLayout.Mode = (space.monocle || fullscreen) ? .monocle : compactMode
+                for item in CompactLayout.placements(tiles: space.root?.tiles ?? [], focus: space.focus, in: bounds, mode: effectiveMode) {
+                    let selected = item.tile.id == space.focus
+                    let visible = isActiveSpace && item.visible
+                    let interactive = visible && pad?.visible != true
+                    result.append(Placement(tile: item.tile, frame: item.frame,
+                                            visible: visible, interactive: interactive, focused: selected && interactive,
+                                            monocle: effectiveMode == .monocle, scratch: false, space: index, hidden: !item.visible))
+                }
+            } else if space.isFloating && !(space.monocle || space.isFullscreen) {
+                let order = space.floating?.order ?? []
+                var live = Dictionary(uniqueKeysWithValues: space.floatingFrames(in: tileArea).map { ($0.0.id, $0.1) })
+                // Windows tiled one by one with ◫ sit in the BSP behind the floating ones, without a titlebar.
+                let tiledHere = Dictionary(uniqueKeysWithValues: space.floatingTiledFrames(in: tileArea).map { ($0.0.id, $0.1) })
+                live.merge(tiledHere) { _, new in new }
+                for tile in space.root?.tiles ?? [] {
+                    let shown = live[tile.id]
+                    let selected = tile.id == space.focus
+                    let visible = isActiveSpace && shown != nil
+                    let interactive = visible && pad?.visible != true
+                    result.append(Placement(tile: tile, frame: shown ?? tileArea, visible: visible, interactive: interactive,
+                                            focused: selected && interactive, monocle: false, scratch: false, space: index,
+                                            hidden: shown == nil, z: tiledHere[tile.id] != nil ? 0 : Double((order.firstIndex(of: tile.id) ?? 0) + 1)))
+                }
+            } else if space.isScrolling && !space.isFullscreen {
+                let strip = Dictionary(uniqueKeysWithValues: space.scrollingFrames(in: tileArea).map { ($0.0.id, $0.1) })
+                for tile in space.root?.tiles ?? [] {
+                    let frame = strip[tile.id] ?? tileArea
+                    let onScreen = ScrollingLayout.isVisible(frame, in: tileArea)
+                    let selected = tile.id == space.focus
+                    let visible = isActiveSpace && onScreen
+                    let interactive = visible && pad?.visible != true
+                    result.append(Placement(tile: tile, frame: frame, visible: visible, interactive: interactive,
+                                            focused: selected && interactive, monocle: false, scratch: false, space: index,
+                                            hidden: !onScreen))
+                }
+            } else {
+                let tiled = Dictionary(uniqueKeysWithValues: space.tiledFramesIncludingExpanded(in: tileArea).map { ($0.0.id, $0.1) })
+                for tile in space.root?.tiles ?? [] {
+                    // Popped-out tiles are placed by the pop-out layer below.
+                    guard let frame = tiled[tile.id] else {
+                        // R22f w-NEW-E1: a pop-out not drawn here (fullscreen) waits at its own pop-out frame.
+                        let rest = PopoutLayer.restingFrame(of: tile.id, in: space, area: tileArea) ?? tileArea
+                        result.append(Placement(tile: tile, frame: rest, visible: false, interactive: false, focused: false,
+                                                monocle: false, scratch: false, space: index, hidden: true))
+                        continue
+                    }
+                    let selected = tile.id == space.visibleFocus
+                    let expanded = space.monocle || space.isFullscreen
+                    let visible = isActiveSpace && (!expanded || selected)
+                    let interactive = visible && pad?.visible != true
+                    result.append(Placement(tile: tile, frame: expanded && selected ? bounds : frame,
+                                            visible: visible, interactive: interactive, focused: selected && interactive,
+                                            monocle: expanded, scratch: false, space: index, hidden: expanded && !selected))
+                }
+            }
+        }
+        if !compact {
+            for (order, pop) in PopoutLayer.placements(spaces: wm.desk.spaces, active: wm.desk.active, area: tileArea, raised: wm.desk.guestTile?.id).enumerated() {
+                guard let at = result.firstIndex(where: { $0.tile.id == pop.tile.id }) else { continue }
+                let owned = pop.space == wm.desk.active
+                let interactive = pad?.visible != true
+                result[at] = Placement(tile: pop.tile, frame: pop.frame, visible: true, interactive: interactive,
+                                       focused: owned && wm.desk.current.focus == pop.tile.id && interactive,
+                                       monocle: false, scratch: false, space: wm.desk.active, hidden: false, z: Double(20 + order))
+            }
+        }
+        // R22g N-P1 / N-P2d: a guest pop-out with the keys carries the ring; the workspace's own focus does not.
+        if let guest = wm.desk.guestTile?.id {
+            result = result.map { place in
+                Placement(tile: place.tile, frame: place.frame, visible: place.visible, interactive: place.interactive,
+                          focused: place.tile.id == guest && place.interactive, monocle: place.monocle, scratch: place.scratch,
+                          space: place.space, hidden: place.hidden, z: place.z)
+            }
+        }
+        if let pad {
+            result.append(Placement(tile: pad.tile, frame: Scratchpad.frame(in: bounds, monocle: pad.monocle || compact),
+                                    visible: pad.visible, interactive: pad.visible, focused: pad.visible,
+                                    monocle: pad.monocle || compact, scratch: true))
+        }
+        return result
+    }
+
+    /// Option+drag moves a floating or popped-out window from anywhere on it; Option+Shift+drag resizes from the nearest corner.
+    private struct OptionDrag { let id: UUID; let start: CGRect; let action: WindowDragAction; let popout: Bool; let space: Int }
+
+    private var optionHeld: Bool {
+        if wm.rightOptionHeld { return true }
+        guard let keyboard = GCKeyboard.coalesced?.keyboardInput else { return false }
+        return keyboard.button(forKeyCode: .leftAlt)?.isPressed == true || keyboard.button(forKeyCode: .rightAlt)?.isPressed == true
+    }
+    private var shiftHeld: Bool {
+        guard let keyboard = GCKeyboard.coalesced?.keyboardInput else { return false }
+        return keyboard.button(forKeyCode: .leftShift)?.isPressed == true || keyboard.button(forKeyCode: .rightShift)?.isPressed == true
+    }
+
+    private func optionDragChanged(_ value: DragGesture.Value, area: CGRect, compact: Bool) {
+        if optionDrag == nil {
+            guard !compact, optionHeld, wm.desk.scratchpad?.visible != true, !wm.desk.current.isFullscreen else { return }
+            let index = wm.desk.active
+            let space = wm.desk.current
+            var windows: [(id: UUID, frame: CGRect, popout: Bool, space: Int)] = []
+            if space.isFloating { windows += space.floatingFrames(in: area).map { ($0.0.id, $0.1, false, index) } }
+            windows += PopoutLayer.placements(spaces: wm.desk.spaces, active: index, area: area, raised: wm.desk.guestTile?.id).map { ($0.tile.id, $0.frame, true, $0.space) }
+            guard let id = WindowPointerDrag.hit(value.startLocation, windows: windows.map { ($0.id, $0.frame) }),
+                  let window = windows.first(where: { $0.id == id }),
+                  let action = WindowPointerDrag.action(modifier: true, shift: shiftHeld, secondaryButton: false, start: value.startLocation, in: window.frame) else { return }
+            optionDrag = OptionDrag(id: id, start: window.frame, action: action, popout: window.popout, space: window.space)
+            wm.dividerDragging = true
+            if window.popout { wm.desk.spaces[window.space].raisePopout(id) } else { wm.focusTile(id) }
+        }
+        guard let drag = optionDrag else { return }
+        let frame = WindowPointerDrag.frame(drag.action, from: drag.start, translation: value.translation, in: area)
+        if drag.popout { wm.desk.spaces[drag.space].setPopoutFrame(drag.id, frame, in: area) }
+        else { wm.desk.spaces[drag.space].setFloatingFrame(drag.id, frame, in: area) }
+    }
+
+    private func optionDragEnded() {
+        guard optionDrag != nil else { return }
+        optionDrag = nil
+        wm.dividerDragging = false
+    }
+
+    private func resizeDivider(_ id: UUID, ratio: Double, workspace: Int, bounds: CGRect) {
+        guard let root = wm.desk.spaces[workspace].root?.resized(id, ratio: ratio, in: bounds),
+              root.layout(in: bounds, gap: ShellGeometry.innerGap).allSatisfy({ $0.1.width >= 160 && $0.1.height >= 100 }) else { return }
+        wm.desk.spaces[workspace].root = root
+    }
+
+    /// The titlebar a placement carries (floating workspace windows and pop-outs), drawn inside its window's container.
+    private struct ChromeSpec { let owner: Int; let popout: Bool; let pinned: Bool; let focused: Bool; let shown: Bool }
+    private func windowChrome(for place: Placement, owners: [UUID: Int], slides: Bool) -> ChromeSpec? {
+        guard !place.scratch, let owner = owners[place.tile.id] else { return nil }
+        let space = wm.desk.spaces[owner]
+        let popout = space.isPopped(place.tile.id)
+        guard WindowChrome.carriesTitlebar(floatingSpace: space.isFloating, popped: popout) else { return nil }
+        return ChromeSpec(owner: owner, popout: popout, pinned: popout && space.isPinned(place.tile.id),
+                          focused: wm.desk.guestTile.map { $0.id == place.tile.id }
+                              ?? (owner == wm.desk.active && space.focus == place.tile.id),
+                          shown: WindowChrome.showsTitlebar(z: place.z, scratch: place.scratch, visible: place.visible,
+                                                            hidden: place.hidden, slides: slides))
+    }
+
+    @ViewBuilder private func workspaceControls(bounds: CGRect) -> some View {
+        let index = wm.desk.active
+        let space = wm.desk.current
+        if let root = space.root {
+            if !space.monocle && !space.isFloating {
+                let dividers = space.tiledDividers(in:bounds)
+                ForEach(dividers.map(\.0),id:\.self) { id in
+                    if let (_,axis,rect,ratio) = dividers.first(where: { $0.0 == id }) {
+                        let horizontal = axis == .columns
+                        Color.clear.frame(width:horizontal ? 24 : rect.width,height:horizontal ? rect.height : 24).contentShape(Rectangle())
+                            // R24e t-P1-2: the handle is positioned by the live ratio, so its own space moves with the finger and halved
+                            // the drag; measured globally it tracks 1:1 (as the R24 A2 float drag fix).
+                            .gesture(DragGesture(minimumDistance:1,coordinateSpace:DividerDrag.space).onChanged { value in
+                                let start = dragStarts[id] ?? ratio
+                                wm.dividerDragging = true
+                                dragStarts[id] = start
+                                let change = horizontal ? value.translation.width/rect.width : value.translation.height/rect.height
+                                resizeDivider(id, ratio: start + change, workspace: index, bounds: bounds)
+                            }.onEnded { value in
+                                let start = dragStarts.removeValue(forKey: id) ?? ratio
+                                wm.dividerDragging = !dragStarts.isEmpty
+                                let length = horizontal ? rect.width : rect.height
+                                let translation = horizontal ? value.translation.width : value.translation.height
+                                let released = start + translation / length
+                                let snapped = abs(released - 0.5) * length <= 12 ? 0.5 : released
+                                resizeDivider(id, ratio: snapped, workspace: index, bounds: bounds)
+                            })
+                            .onDisappear { dragStarts[id] = nil; wm.dividerDragging = !dragStarts.isEmpty }
+                            .position(x:horizontal ? rect.minX+rect.width*ratio : rect.midX,y:horizontal ? rect.midY : rect.minY+rect.height*ratio)
+                    }
+                }
+            }
+
+        }
+    }
+}
+private struct ShellPanelLayer: View {
+    @ObservedObject var wm: WindowManager
+    let size: CGSize
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if let panel = wm.panel {
+                let isKeybindings = panel == "Keybindings"
+                let widePanel = panel == "Command palette" || panel == "Omarchy Menu" || panel == "Clipboard"
+                let isWalker = panel == "Command palette"
+                let targetWidth: CGFloat = isWalker ? 300 : (isKeybindings ? 760 : (widePanel ? 520 : 420))
+                let topPadding: CGFloat = isWalker ? max(24, (size.height - 400) / 2) : (isKeybindings ? 52 : (widePanel ? 96 : max(32, (size.height - 360) / 2)))
+                if let kind = BarPanelKind(rawValue: panel) {
+                    // The dismiss backdrop stops under the bar so another bar icon switches panels in one tap (A03).
+                    let barBottom = wm.barPosition == .bottom
+                    let backdrop = BarPanelLayout.dismissRect(in: size, barVisible: !wm.barHidden, position: wm.barPosition)
+                    Color.clear.frame(width: backdrop.width, height: backdrop.height).contentShape(Rectangle())
+                        .onTapGesture { wm.dismiss() }.accessibilityHidden(true)
+                        .frame(width: size.width, height: size.height, alignment: barBottom ? .top : .bottom)
+                        .accessibilityIdentifier("bar-panel-backdrop")
+                    let icon = wm.barIconFrames[kind.rawValue] ?? CGRect(x: size.width - 40, y: ShellGeometry.outerGap, width: 27, height: ShellGeometry.waybarHeight)
+                    let x = BarPanelLayout.originX(iconMidX: icon.midX, screenWidth: size.width)
+                    let anchorX = BarPanelLayout.scaleAnchorX(iconMidX: icon.midX, originX: x)
+                    if kind == .agents {
+                        AgentsPanel(wm: wm, usage: wm.agentUsage)
+                            .padding(.leading, x)
+                            .padding(.top, barBottom ? 0 : icon.maxY + 5)
+                            .padding(.bottom, barBottom ? BarPanelLayout.bottomClearance(iconMinY: icon.minY, screenHeight: size.height) : 0)
+                            .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
+                            .id(panel).transition(BarPanelTransition(anchor: UnitPoint(x: anchorX, y: barBottom ? 1 : 0)))
+                    } else if kind == .calendar {
+                        let cx = BarPanelLayout.originX(iconMidX: icon.midX, screenWidth: size.width, width: CalendarPopup.width)
+                        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 60)) { time in
+                            CalendarPopup(theme: wm.theme, now: time.date, keyEvent: wm.keyEvent, cycle: { wm.panel = BarPanelKind.calendar.cycled($0).rawValue }).fixedSize()
+                        }
+                        .padding(.leading, cx)
+                        .padding(.top, barBottom ? 0 : icon.maxY + 5)
+                        .padding(.bottom, barBottom ? BarPanelLayout.bottomClearance(iconMinY: icon.minY, screenHeight: size.height) : 0)
+                        .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
+                        .id(panel).transition(BarPanelTransition(anchor: UnitPoint(x: BarPanelLayout.scaleAnchorX(iconMidX: icon.midX, originX: cx, width: CalendarPopup.width), y: barBottom ? 1 : 0)))
+                    } else {
+                    BarDropdown(wm: wm, wifi: wm.wifi, kind: kind)
+                        .padding(.leading, x)
+                        .padding(.top, barBottom ? 0 : icon.maxY + 5)
+                        .padding(.bottom, barBottom ? BarPanelLayout.bottomClearance(iconMinY: icon.minY, screenHeight: size.height) : 0)
+                        .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
+                        .id(panel).transition(BarPanelTransition(anchor: UnitPoint(x: anchorX, y: barBottom ? 1 : 0)))
+                    }
+                } else if panel == "Omarchy Menu" || PickerPanels.names.contains(panel) || panel == "Clipboard" {
+                    // The menu draws its own scrim, border and centred card (upstream Menu.qml), full screen.
+                    ShellPanel(wm: wm, name: panel)
+                        .frame(width: size.width, height: size.height)
+                        .id(panel)
+                        .transition(StockLayerTransition())
+                } else {
+                if isKeybindings {
+                    // Cheat sheet sits on a 0.5 black scrim like the upstream Omarchy menu; tapping it closes the sheet.
+                    Color.black.opacity(0.5)
+                        .frame(width: size.width, height: size.height)
+                        .contentShape(Rectangle())
+                        .onTapGesture { wm.dismiss() }
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+                let sheetTop = isKeybindings ? min(topPadding, max(8, (size.height - 470) / 2)) : topPadding
+                ShellPanel(wm: wm, name: panel)
+                    .frame(width: min(size.width - 24, targetWidth))
+                    .frame(maxHeight: isKeybindings ? max(160, size.height - sheetTop - 12) : nil, alignment: .top)
+                    .fixedSize(horizontal: false, vertical: isKeybindings)
+                    .background(isWalker ? Color(wm.theme.bg).opacity(0.95) : Color(isKeybindings ? wm.theme.bg : wm.theme.surface))
+                    .overlay { Rectangle().strokeBorder(Color(isWalker || isKeybindings ? wm.theme.fg : wm.theme.borderActive), lineWidth: ShellGeometry.borderWidth) }
+                    .padding(.top, sheetTop)
+                    .id(panel)
+                    .transition(StockLayerTransition())
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
+        .animation(wm.panel == nil ? StockMotion.layersOut : StockMotion.layersIn, value: wm.panel != nil)
+    }
+}
+
+struct Waybar: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject var wifi: Wireless
+    @ObservedObject private var notifications: NotificationCenterController
+    @ObservedObject private var dictation: VoiceDictationController
+    @ObservedObject private var keyboard = KeyboardPresence.shared
+    @ObservedObject private var power = WaybarPower.shared
+    @ObservedObject private var webMic = WebMicTracker.shared
+    @ObservedObject private var sight = ShellSight.shared
+    @State private var trailingWidth: CGFloat = 200
+    @State private var clockWidth: CGFloat = 110
+    @State private var indicatorsWidth: CGFloat = 0
+    @State private var centerEndWidth: CGFloat = 0
+    @State private var leftMeasured: CGFloat = 0
+    @State private var clockAlt = false
+    @AppStorage("bar.clockFormat") private var clockFormatStored = ""
+    var t: Theme { wm.theme }
+    private var extras: Bool { wm.config.barExtras == true }
+    private var wifiTip: String { wifi.ssid.map { "\($0)" + (wifi.address.map { " · \($0)" } ?? "") } ?? wifi.status }
+
+    init(wm: WindowManager, wifi: Wireless) {
+        self.wm = wm
+        self.wifi = wifi
+        _notifications = ObservedObject(wrappedValue: wm.notifications)
+        _dictation = ObservedObject(wrappedValue: wm.dictation)
+    }
+    private var slots: [Int] {
+        BarWorkspaces.slots(occupied: Set(wm.desk.spaces.indices.filter { wm.desk.spaces[$0].root != nil || wm.desk.active == $0 }.filter { wm.visibleSpaces.contains($0) }),
+                            total: wm.desk.spaces.count).filter { wm.visibleSpaces.contains($0) }
+    }
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                let layout = BarZoneLayout.effective(wm.config.bar?.layout)
+                let slotIds = slots
+                // Empty bar space: a double-click cycles the background (none, glassy, opaque), as on Omarchy. It sits
+                // behind every module, so a single tap on a workspace or icon never waits on a double-tap.
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(count: 2) { wm.cycleBarBackground() }
+                    .accessibilityIdentifier("waybar-empty-space")
+                let stockLeft = 8 + 27 + CGFloat(slotIds.count) * CGFloat(BarWorkspaces.cell + BarWorkspaces.spacing) + 2
+                let leftWidth = layout.left == BarZoneLayout.standard.left ? stockLeft : leftMeasured
+                let half = geo.size.width / 2
+                // The centre zone (the clock, with what hangs off it) stays dead centre; it only steps aside when the open
+                // tray drawer needs its room, so nothing ever overlaps it.
+                let clockHalf = max(clockWidth, 60) / 2
+                let hangWidth = indicatorsWidth > 0 ? indicatorsWidth + 8 : 0
+                let endHang = centerEndWidth > 0 ? centerEndWidth + 8 : 0
+                let showClock = half - clockHalf - hangWidth > leftWidth + 8 && half + clockHalf + endHang < geo.size.width - 8 - trailingWidth - 8
+                if showClock { centerGroup(layout) }
+                HStack(spacing:0) {
+                    HStack(spacing:0) { zone(layout, .left, slotIds: slotIds) }
+                        .padding(.leading,8)
+                        .onGeometryChange(for:CGFloat.self) { $0.size.width } action: { leftMeasured = $0 }
+                    Spacer(minLength:0)
+                    HStack(spacing:0) { zone(layout, .right, slotIds: slotIds) }
+                    .padding(.trailing,CGFloat(BarTrailingInset.trailing(position: wm.barPosition, micLive: dictation.micInputLive || webMic.webCapturing)))
+                    .onGeometryChange(for:CGFloat.self) { $0.size.width } action: { trailingWidth = $0 }
+                }
+            }
+        }.hoverEffectDisabled(true).frame(height:ShellGeometry.waybarHeight)
+        .background(alignment: wm.barPosition == .top ? .top : .bottom) { barBackdrop }
+    }
+
+    /// The modules of one zone, in order, then any widget registered into it over the control API.
+    @ViewBuilder private func zone(_ layout: BarZoneLayout, _ zone: BarZone, slotIds: [Int]) -> some View {
+        let modules = layout[zone]
+        // The Agents pill leads the right zone unless `bar.layout` places `omarchy.agents` itself.
+        if zone == .right && !layout.all.contains(.agents) { AgentsPill(wm: wm, usage: wm.agentUsage) }
+        ForEach(Array(modules.enumerated()), id: \.offset) { _, module in self.module(module, slotIds: slotIds) }
+        let placed = layout.placedWidgetNames
+        ForEach(wm.barWidgets.zoned(zone).filter { !placed.contains($0.id.lowercased()) }) { entry in indicatorView(entry) }
+    }
+
+    /// One bar module (`omarchy.*`, `custom/<name>` or a command module).
+    @ViewBuilder private func module(_ module: BarModule, slotIds: [Int]) -> some View {
+        switch module {
+        case .menu:
+            // Launcher: a 12 pt painted mark centred in a 27 pt slot. Right click opens a terminal.
+            Button { wm.run("Omarchy Menu") } label: {
+                StockAppearance.launcher.resizable().scaledToFit().frame(width:12,height:12)
+                    .frame(width:27,height:ShellGeometry.waybarHeight).contentShape(Rectangle())
+            }.buttonStyle(BarPressStyle()).barSecondaryClick { wm.run("terminal") }
+            .accessibilityLabel("Omarchy Menu").accessibilityIdentifier("omarchy-launcher")
+        case .workspaces:
+            HStack(spacing:CGFloat(BarWorkspaces.spacing)) {
+                ForEach(slotIds,id:\.self) { index in workspaceCell(index) }
+            }.padding(.trailing,CGFloat(BarWorkspaces.trailingGap))
+            .gesture(BarScrollWheel { delta in
+                let steps = wheel.add(delta)
+                if steps != 0, let target = BarWorkspaces.scrollTarget(slots: slotIds, active: wm.desk.active, steps: steps) { wm.run("ws\(target+1)") }
+            })
+        case let .indicators(items, alwaysShow):
+            indicators(items: items, alwaysShow: alwaysShow)
+        case .clock:
+            clock
+        case .tray:
+            if extras && wm.trayExpanded { drawer(excluding: BarZoneLayout.effective(wm.config.bar?.layout).placedWidgetNames).transition(.opacity) }
+            if extras { Button { wm.run("tray") } label: {
+                BarIcon(glyph: wm.trayExpanded ? BarGlyph.chevronRight : BarGlyph.chevronLeft, color: t.fg).contentShape(Rectangle())
+            }.buttonStyle(BarPressStyle()).accessibilityLabel("Tray").accessibilityValue(wm.trayExpanded ? "Expanded" : "Collapsed").accessibilityIdentifier("waybar-tray-expander") }
+            if extras { DictationIndicatorView(
+                theme: t,
+                listening: dictation.state.isListening,
+                requestingPermission: dictation.state.phase == .requestingPermission
+            ) {
+                wm.run("voice-dictation")
+            } }
+        case .audio:
+            // Upstream tray order: audio, network, power (A09).
+            RouteControl(tint:t.fg, action: { wm.run(BarPanelKind.audio.rawValue) }, onVolumeOSD: { wm.showOSD(BarVolume.scrollOSD(volume: $0)) }).frame(width:27,height:ShellGeometry.waybarHeight).barPanelAnchor(.audio, wm: wm).accessibilityLabel("Audio")
+        case .network:
+            Button { wm.run(BarPanelKind.network.rawValue) } label: {
+                BarIcon(glyph: wifi.linkState == .offline ? BarGlyph.wifiOff : wifi.linkState == .limited ? BarGlyph.wifiLimited : BarGlyph.wifi,
+                        color: wifi.linkState == .limited ? t.err : t.fg).contentShape(Rectangle())
+            }.buttonStyle(BarPressStyle()).barPanelAnchor(.network, wm: wm).accessibilityLabel("Wi-Fi").accessibilityValue(wifi.ssid ?? "")
+        case .power:
+            if let percent = power.percent {
+                Button { wm.run(BarPanelKind.power.rawValue) } label: {
+                    // Upstream BarIconButton: label LEFT of the glyph, 6 pt gap, no trailing pad (A10).
+                    HStack(spacing:CGFloat(BarBatteryLayout.spacing)) {
+                        ForEach(BarBatteryLayout.items(percent: percent, showPercent: power.showPercent), id: \.self) { item in
+                            switch item {
+                            case let .label(text): Text(text).accessibilityIdentifier("bar-battery-label")
+                            case .icon: BarIcon(glyph: BarGlyph.battery(percent: percent, charging: power.charging, full: power.charging && percent >= 100), color: t.fg)
+                            }
+                        }
+                    }.padding(.trailing,CGFloat(BarBatteryLayout.trailingPad)).foregroundStyle(Color(t.fg)).frame(height:ShellGeometry.waybarHeight).contentShape(Rectangle())
+                }.buttonStyle(BarPressStyle()).barSecondaryClick { power.togglePercent() }.barPanelAnchor(.power, wm: wm).accessibilityLabel("Battery").accessibilityValue("\(percent)%")
+            }
+        case .agents:
+            AgentsPill(wm: wm, usage: wm.agentUsage)
+        case let .spacer(size):
+            Color.clear.frame(width:CGFloat(size),height:ShellGeometry.waybarHeight)
+        case let .custom(name):
+            if let entry = wm.barWidgets.entry(name) {
+                if entry.visible { indicatorView(entry) }
+            } else {
+                WaybarWidgetPills(wm: wm, runner: wm.widgets, only: [name.lowercased()])
+            }
+        case let .command(command):
+            WaybarWidgetPills(wm: wm, runner: wm.widgets, only: [command.id.lowercased()], fallbackTooltip: command.tooltip)
+        }
+    }
+
+    /// Style > Bar > Background. None (stock): a transparent bar over a mist, `theme.bg` fading from the screen edge over
+    /// 1.5 bar heights, no hairline (upstream Bar.qml). Opaque: the theme's background. Glassy: a frosted blur tinted with it.
+    @ViewBuilder private var barBackdrop: some View {
+        let top = wm.barPosition == .top
+        switch wm.barBackground {
+        case .none:
+            LinearGradient(stops: BarMist.stops.map { .init(color: Color(t.bg).opacity($0.alpha), location: $0.location) },
+                           startPoint: top ? .top : .bottom, endPoint: top ? .bottom : .top)
+                .frame(height: ShellGeometry.waybarHeight * BarMist.heightFactor).allowsHitTesting(false)
+        case .opaque:
+            Rectangle().fill(Color(t.bg))
+                .frame(height: ShellGeometry.waybarHeight).allowsHitTesting(false)
+                .accessibilityIdentifier("bar-background-" + wm.barBackground.rawValue)
+        case .glassy:
+            Group {
+                if #available(iOS 26.0, *) {
+                    Color.clear
+                        .frame(height: ShellGeometry.waybarHeight)
+                        .glassEffect(.clear.tint(Color(t.bg).opacity(0.28)), in: Rectangle())
+                } else {
+                    Rectangle().fill(Color(t.bg).opacity(BarSettings.fillOpacity(.glassy) ?? 0.55))
+                        .background(.ultraThinMaterial)
+                        .frame(height: ShellGeometry.waybarHeight)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("bar-background-" + wm.barBackground.rawValue)
+        }
+    }
+
+    @State private var wheel = WheelAccumulator()
+    /// One workspace cell: the active one shows its layout glyph (tap cycles layout), the rest their number. No accent, no underline.
+    @ViewBuilder private func workspaceCell(_ index: Int) -> some View {
+        let active = wm.desk.active == index
+        let occupied = wm.desk.spaces[index].root != nil || wm.urgent.contains(index)
+        Button { wm.run(active ? "layout" : "ws\(index+1)") } label: {
+            Group {
+                if active && BarWorkspaces.activeShowsNumber(slots: slots, active: index) {
+                    // Past a gap the glyph alone can't say which workspace this is: its number, underlined as active.
+                    Text(BarWorkspaces.label(index)).fontWeight(.bold).foregroundStyle(Color(t.fg))
+                        .overlay(alignment: .bottom) { Rectangle().fill(Color(t.fg)).frame(width: 10, height: 1.5).offset(y: 3) }
+                        .accessibilityIdentifier("waybar-active-number")
+                } else if active { BarIcon(glyph: BarWorkspaces.glyph(for: wm.desk.spaces[index].mode), color: t.fg, slot: CGFloat(BarWorkspaces.cell)) }
+                else { Text(BarWorkspaces.label(index)).foregroundStyle(Color(t.fg)) }
+            }.opacity(BarWorkspaces.opacity(occupied: occupied, active: active))
+            .frame(width:CGFloat(BarWorkspaces.cell),height:ShellGeometry.waybarHeight).contentShape(Rectangle())
+        }.buttonStyle(BarInstantPressStyle())
+        .accessibilityLabel("Workspace \(index+1)").accessibilityValue(active ? "Active" : wm.urgent.contains(index) ? "Urgent" : "Inactive")
+    }
+
+    /// The centre zone (stock `omarchy.clock`) with `centerBegin` (stock: the indicators cluster) hanging off its left
+    /// edge and `centerEnd` off its right edge.
+    @ViewBuilder private func centerGroup(_ layout: BarZoneLayout) -> some View {
+        HStack(spacing:0) { zone(layout, .center, slotIds: slots) }
+            .fixedSize().frame(minHeight:ShellGeometry.waybarHeight)
+            .onGeometryChange(for:CGFloat.self) { $0.size.width } action: { clockWidth = $0 }
+            .overlay(alignment:.leading) {
+                HStack(spacing:0) { zone(layout, .centerBegin, slotIds: slots) }.fixedSize().alignmentGuide(.leading) { $0[.trailing] + 8 }
+                    .onGeometryChange(for:CGFloat.self) { $0.size.width } action: { indicatorsWidth = $0 }
+            }
+            .overlay(alignment:.trailing) {
+                HStack(spacing:0) { zone(layout, .centerEnd, slotIds: slots) }.fixedSize().alignmentGuide(.trailing) { $0[.leading] - 8 }
+                    .onGeometryChange(for:CGFloat.self) { $0.size.width } action: { centerEndWidth = $0 }
+            }
+    }
+
+    /// Stock `omarchy.clock` (`dddd HH:mm`, tap cycles to `d MMMM 'W'ww yyyy`). A transient notice takes the clock's
+    /// place for a moment, as toasts do on the stock shell.
+    @ViewBuilder private var clock: some View {
+        let format = clockFormat
+        TimelineView(.periodic(from:Date(timeIntervalSince1970:0),by:ClockFormat.needsSeconds(format) ? 1 : 60)) { time in
+            Text(wm.notice.isEmpty ? ClockFormat.string(format, from:time.date) : wm.notice)
+                .lineLimit(1).foregroundStyle(Color(wm.notice.isEmpty ? t.fg : t.warn))
+                .fixedSize().frame(minHeight:ShellGeometry.waybarHeight).contentShape(Rectangle())
+                .onTapGesture { wm.run(BarPanelKind.calendar.rawValue) }
+                .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { wm.barIconFrames[BarPanelKind.calendar.rawValue] = $0 }
+                .barSecondaryClick { clockFormat = ClockFormat.next(after: clockFormat) }
+                .accessibilityLabel("Clock").accessibilityAddTraits(.isButton).accessibilityIdentifier("waybar-clock")
+        }
+    }
+    /// The label format, cycled by secondary click and kept (upstream stores it in shell.json).
+    private var clockFormat: String {
+        get { clockFormatStored.isEmpty ? ClockFormat.standard : clockFormatStored }
+        nonmutating set { clockFormatStored = newValue }
+    }
+
+    /// Stock `omarchy.indicators`: active-only mode glyphs (dictation, page microphone, host recording, agent looking,
+    /// do-not-disturb, stay awake, reconnecting, hidden scratchpad), then indicators registered over the control API.
+    private func indicators(items: [String]?, alwaysShow: Bool) -> some View {
+        let state = BarIndicators.State(
+            dictationListening: dictation.state.isListening, webMic: webMic.indicator, hostRecording: wm.hostRecording,
+            hostRecordAction: CaptureMode.hostRecordAction, agentLooking: sight.looking,
+            doNotDisturb: notifications.doNotDisturb, stayAwake: power.awake && power.explicitAwake,
+            reconnecting: !wm.reconnecting.isEmpty, scratchpadHidden: wm.desk.scratchpad?.visible == false)
+        let entries = BarIndicators.shown(builtIn: BarIndicators.builtIn(state), registered: wm.barWidgets.entries, items: items, alwaysShow: alwaysShow)
+        return HStack(spacing:0) { ForEach(entries) { indicatorView($0) } }
+    }
+
+    private func color(_ tint: BarTint) -> UIColor {
+        switch tint {
+        case .fg: return t.fg
+        case .muted: return t.fgMuted
+        case .accent: return t.accent
+        case .ok: return t.ok
+        case .warn: return t.warn
+        case .err: return t.err
+        }
+    }
+
+    /// One indicator or registered widget: a dot, or a glyph and/or short text; a button when it has an action.
+    @ViewBuilder private func indicatorView(_ entry: BarIndicator) -> some View {
+        if let dot = entry.dot {
+            Circle().fill(Color(color(entry.tint))).frame(width:CGFloat(dot),height:CGFloat(dot)).accessibilityLabel(entry.tooltip ?? entry.id)
+        } else {
+            let label = HStack(spacing:4) {
+                if let glyph = entry.glyph { BarIcon(glyph: glyph, color: color(entry.tint), slot: 21) }
+                if let text = entry.text { Text(text).lineLimit(1).foregroundStyle(Color(color(entry.tint))) }
+            }.frame(height:ShellGeometry.waybarHeight).contentShape(Rectangle())
+            if let action = entry.action, !action.isEmpty {
+                Button { perform(action) } label: { label }
+                    .accessibilityLabel(entry.tooltip ?? entry.id).accessibilityIdentifier(entry.accessibilityIdentifier)
+            } else {
+                label.accessibilityElement(children: .ignore)
+                    .accessibilityLabel(entry.tooltip ?? entry.id).accessibilityIdentifier(entry.accessibilityIdentifier)
+            }
+        }
+    }
+
+    private func perform(_ action: String) {
+        switch action {
+        case BarIndicators.revealWebMicAction: if let tile = webMic.capturingTile { wm.revealTile(tile) }
+        case BarIndicators.toggleStayAwakeAction: power.toggle()
+        default: wm.run(action)
+        }
+    }
+
+    /// Everything OPad adds beyond stock lives in the chevron drawer, so the bar is stock Omarchy at rest and nothing is removed.
+    @ViewBuilder private func drawer(excluding placed: Set<String>) -> some View {
+        HStack(spacing:6) {
+            Button { if wm.currentTile != nil { wm.toggleContextBar() } else { wm.run("Command palette") } } label: {
+                HStack(spacing:4) {
+                    BarIcon(glyph: BarGlyph.tileActions, color: t.fgMuted)
+                    focusedContext.lineLimit(1).frame(maxWidth:150)
+                }.frame(height:ShellGeometry.waybarHeight).contentShape(Rectangle())
+            }
+            
+            .accessibilityLabel("Tile actions").accessibilityIdentifier("waybar-tile-actions").accessibilityValue(contextDescription)
+            Button { wm.run("toggle-dnd") } label: {
+                BarIcon(glyph: BarGlyph.bellOff, color: notifications.doNotDisturb ? t.fg : t.fgMuted)
+            }
+            .accessibilityLabel("Do Not Disturb").accessibilityValue(notifications.doNotDisturb ? "On" : "Off")
+            Button { power.toggle() } label: {
+                BarIcon(glyph: power.awake ? BarGlyph.awake : BarGlyph.awakeOff, color: power.awake ? t.fg : t.fgMuted)
+            }
+            .accessibilityLabel("Caffeinate").accessibilityValue(power.awake ? "On" : "Off")
+            Button { wm.run("Themes") } label: { HStack(spacing:4) { Circle().fill(Color(t.accent)).frame(width:6,height:6); Text(t.name) } }.accessibilityLabel("Themes")
+            WaybarTailscalePill(wm: wm, bridge: wm.tailscale)
+            WaybarWidgetPills(wm: wm, runner: wm.widgets, excluding: placed)
+        }
+    }
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier:"en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
+    /// Stock `omarchy.clock` formats (`dddd HH:mm`, alt `d MMMM 'W'ww yyyy`).
+    static let shortClock = formatter("HH:mm")
+
+    private var contextDescription: String {
+        if !wm.notice.isEmpty { return wm.notice }
+        guard let tile = wm.currentTile else { return "—" }
+        let value = wm.context(for:tile)
+        return [value.title, value.host, value.tmux.map { "tmux:" + $0 }].compactMap { $0 }.joined(separator:" · ")
+    }
+    @ViewBuilder private var focusedContext: some View {
+        if !wm.notice.isEmpty { Text(wm.notice).foregroundStyle(Color(t.warn)) }
+        else if let tile = wm.currentTile {
+            let value = wm.context(for:tile)
+            HStack(spacing:0) {
+                Text(value.title).foregroundStyle(Color(t.fg)).truncationMode(tile.kind == .web ? .middle : .tail)
+                if let host = value.host {
+                    Text(" · " + host).foregroundStyle(Color(t.fgMuted)).truncationMode(.middle).layoutPriority(1)
+                }
+                if let tmux = value.tmux {
+                    Text(" tmux:" + tmux).foregroundStyle(Color(t.accent)).layoutPriority(1)
+                }
+            }
+        } else { Text("—").foregroundStyle(Color(t.fgMuted)) }
+    }
+}
+
+/// iPadOS exposes charging and full states for external power, without identifying its connector.
+@MainActor final class WaybarPower: NSObject, ObservableObject {
+    static let shared = WaybarPower()
+    @Published private(set) var percent: Int?
+    /// Keep-awake preference: OFF by default (iPadOS Auto-Lock turns the display off), opt-in from the Waybar
+    /// caffeine pill or the power panel, persisted. An older build's stored default-on value is ignored.
+    @Published private(set) var awake = ScreenAwakePolicy.keepAwake(
+        stored: UserDefaults.standard.object(forKey: WaybarPower.awakeKey) as? Bool,
+        explicit: UserDefaults.standard.bool(forKey: WaybarPower.explicitKey))
+    static let awakeKey = "keepAwake"
+    static let explicitKey = "keepAwakeExplicit"
+    /// The bar shows its indicator once the user has switched Stay Awake on themselves.
+    @Published private(set) var explicitAwake = UserDefaults.standard.bool(forKey: WaybarPower.explicitKey)
+    /// Battery percentage next to the glyph: hidden by default, toggled by clicking the battery (upstream power widget).
+    @Published private(set) var showPercent = UserDefaults.standard.bool(forKey: "bar.batteryPercent")
+    func togglePercent() { showPercent.toggle(); UserDefaults.standard.set(showPercent, forKey: "bar.batteryPercent") }
+    private var externalPower: Bool?
+    /// Power panel InfoPairs: battery state, Low Power Mode and the thermal state.
+    @Published private(set) var battery: PowerPanelModel.Battery = .unknown
+    @Published private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published private(set) var thermal = ProcessInfo.processInfo.thermalState
+    /// Scenes currently active. The idle timer is only disabled while OPad is in the foreground, so a Magic Keyboard
+    /// lid-close, the side button or a background transition always lets iPadOS lock and sleep normally.
+    private var activeScenes = Set<ObjectIdentifier>()
+    /// OPad's own screensaver and lock screen: while either covers the display, Auto-Lock may turn it off.
+    private var covers = Set<ScreenAwakePolicy.Cover>()
+
+    override init() {
+        super.init()
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        for name in [UIDevice.batteryStateDidChangeNotification, UIDevice.batteryLevelDidChangeNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(self,selector:#selector(refresh),name:name,object:nil)
+        }
+        // Low Power Mode and thermal changes post on arbitrary queues.
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+            NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        refresh()
+        applyIdleTimer()
+    }
+
+    @objc private func refresh() {
+        update(level:UIDevice.current.batteryLevel, state:UIDevice.current.batteryState)
+        lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        thermal = ProcessInfo.processInfo.thermalState
+    }
+
+    func update(level: Float, state: UIDevice.BatteryState) {
+        percent = level >= 0 && level <= 1 ? Int((level * 100).rounded()) : nil
+        let powered = state == .charging || state == .full
+        externalPower = powered
+        battery = switch state {
+        case .charging: .charging
+        case .full: .full
+        case .unplugged: .unplugged
+        default: .unknown
+        }
+    }
+
+    var charging: Bool { externalPower == true }
+
+    var batterySymbol: String {
+        if externalPower == true { return "battery.100percent.bolt" }
+        let step = Int((Double(percent ?? 0) / 25).rounded()) * 25
+        return "battery.\(step)percent"
+    }
+
+    func toggle() { setAwake(!awake) }
+    private func setAwake(_ enabled: Bool) {
+        awake = enabled
+        explicitAwake = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.awakeKey)
+        UserDefaults.standard.set(enabled, forKey: Self.explicitKey)
+        applyIdleTimer()
+    }
+    /// Called from the scene delegate: `true` on sceneDidBecomeActive, `false` on resign/background/disconnect.
+    func sceneActive(_ scene: AnyObject, _ active: Bool) {
+        if active { activeScenes.insert(ObjectIdentifier(scene)) } else { activeScenes.remove(ObjectIdentifier(scene)) }
+        applyIdleTimer()
+    }
+    /// The screensaver or the lock screen came up (`true`) or went away.
+    func covered(_ cover: ScreenAwakePolicy.Cover, _ on: Bool) {
+        if on { covers.insert(cover) } else { covers.remove(cover) }
+        applyIdleTimer()
+    }
+    private func applyIdleTimer() {
+        let disabled = ScreenAwakePolicy.idleTimerDisabled(keepAwake: awake, foreground: !activeScenes.isEmpty, covers: covers)
+        if UIApplication.shared.isIdleTimerDisabled != disabled { UIApplication.shared.isIdleTimerDisabled = disabled }
+    }
+}
+
+/// The bar's single icon view: one Nerd Font glyph scaled so its painted ink is 12 pt on the long side, centred (ink, not line box)
+/// in a `slot`-wide, full-bar-height box so the space above and below is identical for every icon.
+struct BarIcon: View {
+    let glyph: String
+    let color: UIColor
+    var slot: CGFloat = 27
+    var body: some View {
+        // NerdIcon centres the glyph's own ink in the slot: no line box, so nothing is clipped.
+        NerdIcon(glyph, size: BarGlyph.fontSize(for: glyph)).foregroundStyle(Color(color))
+            .frame(width: slot, height: ShellGeometry.waybarHeight)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Paints the host window with the theme background so the Dynamic Island / top safe area is never system black.
+struct WindowBackdrop: UIViewRepresentable {
+    let color: UIColor
+    final class Probe: UIView {
+        var color: UIColor = .clear { didSet { apply() } }
+        override func didMoveToWindow() { super.didMoveToWindow(); apply() }
+        func apply() { window?.backgroundColor = color }
+    }
+    func makeUIView(context: Context) -> Probe { let v = Probe(); v.isUserInteractionEnabled = false; v.color = color; return v }
+    func updateUIView(_ v: Probe, context: Context) { v.color = color }
+}
+
+/// R24e t-P1-2: tiled dividers measure their drag in a space that does not move with the handle, so the split
+/// follows the finger 1:1.
+enum DividerDrag {
+    static let space: CoordinateSpace = .global
+}

@@ -1,0 +1,16 @@
+.DS_Store
+.build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+local/
+*.p12
+*.pem
+*.mobileprovision
+*.ipa
+.env
+*.xcconfig
+!Config.xcconfig
+Vendor/libtailscale.xcframework/
+Vendor/*.xcframework/
+scripts/private-patterns.local

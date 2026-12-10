@@ -1,0 +1,9 @@
+{
+  "hosts": [],
+  "webApps": [],
+  "guiApps": [],
+  "theme": "builtin:tokyo-night",
+  "wm": {"leader": "option"},
+  "pointer": {"followFocus": false},
+  "workspaces": [["terminal", "web", "pencil"]]
+}

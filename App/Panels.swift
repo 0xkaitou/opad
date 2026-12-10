@@ -1,0 +1,618 @@
+import SwiftUI
+import GameController
+import UniformTypeIdentifiers
+
+private struct Choice: Identifiable {
+    var title: String
+    var hint = ""
+    var key: String? = nil
+    var run: () -> Void
+    var id: String { key ?? title }
+    var icon: String { PaletteIcon.symbol(title: title, key: key) }
+}
+struct ShellPanel: View {
+    /// The palette's verb rows: (title, hint, action). Hints are written with ⌥ and must match `BindingKey.all` (R22 A5:
+    /// monocle is ⌥⌃F and true fullscreen ⌥F, per Omarchy tiling.lua; the Omarchy Menu is ⌥Space, ⌥⇧Space is the AppGrid).
+    static let verbs: [(title: String, hint: String, action: String)] = {
+        var verbs: [(title: String, hint: String, action: String)] = [
+        ("New terminal","⌥ ↵","terminal"),("Open browser","⌥ B","web"),("New sketch","⌥ P","pencil"),
+        ("New notes","⌥ O","notes"),("Files","⌥ ⇧ F","files"),("Private browser","⌥ ⌃ ⇧ B","browser-private"),("Calculator","⌥ ⇧ Q","calculator"),("Apps › Linux GUI app…","⌥ G","gui-app"),("Omarchy Menu","⌥ Space","Omarchy Menu"),
+        ("Switch theme","⌥ T","Themes"),(Wireless.panelTitle,"⌥ N","Wi-Fi"),("Settings / Hosts","⌥ ,","Settings / Hosts"),
+        ("Toggle monocle","⌥ ⌃ F","monocle"),("True fullscreen","⌥ F","fullscreen"),("Toggle split","⌥ \\","togglesplit"),
+        ("Cycle layout: tiling / floating / scrolling","⌥ ⇧ T","layout"),("Float / tuck window","⌥ ⌃ T","popout-toggle"),("Pin pop-out window","⌥ ⌃ O","popout-pin"),("Lock Screen","⌥ ⌃ Q","lock"),("Minimize window","⌥ ⌃ M","minimize"),("Restore minimized window","⌥ ⌃ ⇧ M","unminimize"),
+        ("Close tile","⌥ W","close"),("Toggle headers","⌥ U","minimal"),
+        ("Toggle scratchpad","⌥ S","scratchpad"),("Move to or from scratchpad","⌥ ⇧ S","move-scratchpad"),
+        ("Keybindings","⌥ ⇧ /","Keybindings"),("Run setup again","","Setup"),
+        ("Capture","⌥ ⇧ C","capture-annotate"),("Capture to Pencil (annotate)","⌥ ⇧ A","capture-pencil"),("Capture modes","","capture-modes"),("Capture workspace","","capture-workspace"),
+        ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⌃ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
+        ("Clipboard history","⌥ ⇧ V","Clipboard"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
+        ("Replay notifications","⌥ ⇧ N","replay-notifications"),("Voice dictation","⌥ ⇧ X","voice-dictation"),
+        ("Share a folder over the file server…","","file-server-add-folder"),
+        ("Connect to tailnet…","","tailnet-connect")
+        ]
+        return verbs
+    }()
+    @ObservedObject var wm: WindowManager
+    let name: String
+    @State private var query = ""
+    @State private var selected = 0
+    var t: Theme { wm.theme }
+    private var choices: [Choice] {
+        if name == "Send to terminal" { return wm.remote.targets.map { id, title in Choice(title:title,key:id.uuidString) { wm.remote.deliver(to:id) } } }
+        if name == "Connect" { return (wm.config.hosts ?? []).map { h in Choice(title:h.name) { wm.open(.terminal,h.id) } } }
+        let verbs = Self.verbs
+        var list = verbs.map { title, hint, action in
+            let resolvedHint = action == "voice-dictation"
+                ? wm.dictationHotkey.shortcutLabel(leader: wm.leader)
+                : hint.replacingOccurrences(of: "⌥", with: wm.leader.glyph)
+            return Choice(title: title, hint: resolvedHint) { wm.dismiss(); wm.run(action) }
+        }
+        if wm.currentTile?.kind == .terminal || wm.currentTile?.kind == .pencil {
+            list.append(Choice(title:"Send image to terminal") {
+                wm.dismiss()
+                if wm.currentTile?.kind == .pencil { NotificationCenter.default.post(name:Notification.Name("opad.sendSketch"),object:wm.currentTile?.id) }
+                else if let image = AppPasteboard.board.image { wm.remote.send(image) }
+                else { wm.notice = "Clipboard has no image" }
+            })
+        }
+        if wm.currentTile?.kind == .pencil {
+            list.append(Choice(title:"Export canvas") {
+                wm.dismiss(); NotificationCenter.default.post(name:.omarchyExportCanvas,object:nil)
+            })
+        }
+        let bindings = BindingKey.all.filter { $0.action.hasPrefix("send") || $0.action.hasPrefix("swap-") || $0.action.hasPrefix("resize-") || ["left","right","up","down"].contains($0.action) }
+        list += bindings.map { key in
+            let mods = (key.flags.contains(.control) ? "⌃ " : "") + (key.flags.contains(.shift) ? "⇧ " : "")
+            return Choice(title:key.action, hint:wm.leader.glyph + " " + mods + key.input) { wm.dismiss(); wm.run(key.action) }
+        }
+        list += NotesStore.list(in: wm.documents).map { note in
+            Choice(title:"Note · " + note.title, key:"note:" + note.id) { if !wm.focusNote(note.id) { wm.open(.notes, note.id) } }
+        }
+        list += Theme.all.map { theme in Choice(title:"Theme · "+theme.name,key:theme.id) { wm.choose(theme.id) } }
+        list += (wm.config.hosts ?? []).map { host in Choice(title:"SSH · "+host.name) { wm.open(.terminal,host.id) } }
+        list += wm.availableTUIApps.map { app in Choice(title:app.name, hint:app.command, key:"tui:" + app.name) { wm.openTUI(command:app.command, title:app.name, hostAlias:app.host) } }
+        list += wm.availableWebApps.map { app in Choice(title:app.name, hint:"web", key:"web:" + app.name) { wm.openWebApp(app) } }
+        list += (wm.config.guiApps ?? []).map { app in
+            Choice(title:"GUI · " + app.name, hint:app.backend?.rawValue ?? "") {
+                if let encoded = RemoteDisplayRequest(preset: app).encode() {
+                    wm.open(.remoteDisplay, encoded, overflow: true)
+                }
+            }
+        }
+        for i in 1...9 { list.append(Choice(title:"Workspace \(i)",hint:wm.leader.glyph + " \(i)") { wm.run("ws\(i)") }) }
+        for (i, space) in wm.desk.spaces.enumerated() {
+            for (tile, _) in space.root?.layout(in:.unit) ?? [] {
+                list.append(Choice(title:"Focus · \(tile.kind.rawValue) \(tile.id.uuidString.prefix(4))",hint:"\(i+1)") { wm.desk.scratchpad?.visible = false; wm.desk.active = i; wm.focusTile(tile.id); wm.dismiss() })
+            }
+        }
+        return list.filter { item in
+            var remaining = ArraySlice(item.title.lowercased())
+            for c in query.lowercased() { guard let i = remaining.firstIndex(of:c) else { return false }; remaining = remaining.suffix(from:remaining.index(after:i)) }
+            return true
+        }
+    }
+    var body: some View {
+        if name == "Omarchy Menu" {
+            OmarchyMenuView(wm: wm)
+        } else if name == "AppGrid" {
+            AppGridView(wm: wm)
+        } else if name == GameVibes.panel {
+            AppGridView(wm: wm, games: true)
+        } else if name == "Themes" {
+            ImagePickerView(wm: wm, source: .themes)
+        } else if name == "Backgrounds" {
+            ImagePickerView(wm: wm, source: .backgrounds)
+        } else if name == "Emojis" {
+            EmojiPickerView(wm: wm)
+        } else if name == "Keybindings" {
+            KeybindingsMenuView(wm: wm)
+        } else if name == "Clipboard" {
+            ClipboardModalView(wm: wm, store: wm.clipboard)
+        } else {
+        VStack(spacing:0) {
+            do {
+            HStack {
+                Text(name).fontWeight(.semibold)
+                Spacer(); Button("Esc") { wm.run("escape") }.foregroundStyle(Color(t.fgMuted))
+            }.padding(.horizontal,12).frame(height:40)
+            }
+            if name == "Command palette" { EmptyView() }
+            else if name == "Linux GUI app" { GuiAppLauncherPanel(wm:wm) }
+            else if name == "Keybindings" {
+                KeybindingsSheet(wm: wm)
+            } else {
+                if name == "Themes" { ThemeImportButton { wm.choose($0.id) }.padding(.vertical,6) }
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(spacing:0) {
+                            ForEach(Array(choices.enumerated()),id:\.element.id) { i, choice in
+                                Button { choice.run() } label: {
+                                    HStack {
+                                        Text(choice.title); Spacer()
+                                        if name == "Themes" {
+                                            let theme = Theme.current(choice.key ?? choice.title)
+                                            HStack(spacing:2) { ForEach([theme.bg,theme.surface,theme.accent,theme.ok,theme.err],id:\.self) { c in Rectangle().fill(Color(c)).frame(width:12,height:12) } }
+                                        }
+                                        Text(choice.hint).foregroundStyle(Color(t.fgMuted))
+                                    }.padding(.horizontal,12).frame(height:32).background(Color(i == selected ? t.bg : t.surface))
+                                    .overlay(alignment:.leading) { if i == selected { Rectangle().fill(Color(t.accent)).frame(width:2) } }
+                                }.foregroundStyle(Color(i == selected ? t.accent : t.fg)).id(choice.id)
+                            }
+                        }
+                    }.frame(height:CGFloat(min(11,choices.count)*32)).onChange(of:selected) { if choices.indices.contains(selected) { scroll.scrollTo(choices[selected].id) } }
+                }
+            }
+        }.onAppear { if name == "Themes" { selected = Theme.all.firstIndex { $0.id == wm.theme.id } ?? 0 } }
+        .onChange(of:wm.keyEvent?.0) {
+            switch wm.keyEvent?.1 { case "modal-return": execute(); case "modal-down": step(1); case "modal-up": step(-1); default: break }
+        }
+        }
+    }
+    private func step(_ d: Int) {
+        selected = max(0,min(choices.count-1,selected+d))
+        if name == "Themes", choices.indices.contains(selected) { wm.preview = choices[selected].key ?? choices[selected].title }
+    }
+    private func execute() { if ["Connect","Send to terminal"].contains(name), choices.indices.contains(selected) { choices[selected].run() } }
+}
+
+struct SettingsForm: View {
+    @ObservedObject var wm: WindowManager
+    @StateObject private var bonjour = BonjourSSHDiscovery()
+    @State private var name = ""
+    @State private var server = ""
+    @State private var user = ""
+    @State private var portText = ""
+    @State private var proxyJump = ""
+    @State private var autoTmux = false
+    @State private var hostPredictiveEcho = false
+    @State private var viaTailscale = false
+    @State private var password = ""
+    @State private var generatedKey: SetupCredential?
+    @State private var importingSSHConfig = false
+    @State private var sync = false
+    @State private var follow = false
+    @State private var waybarImport = false
+    @State private var colorsPath = Host.stockColorsPath
+    @State private var backgroundPath = Host.stockBackgroundPath
+    @AppStorage(StockMotion.preference) private var animations = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("terminal.cleanupUploads") private var cleanupUploads = false
+    @AppStorage("terminal.predictiveEcho") private var globalPredictiveEcho = false
+    @AppStorage(TerminalBellPolicy.preferenceKey) private var bellNotifications = false
+    @AppStorage(ContentBlockerRules.preferenceKey) private var adBlock = true
+    @AppStorage(URLInputParser.enginePreferenceKey) private var searchEngine = URLInputParser.Engine.google.rawValue
+    @AppStorage("terminal.metal") private var gpuTerminal = true
+    @AppStorage("keyboard.optionArrows") private var passArrows = false
+    @AppStorage(GraveEscapePolicy.preferenceKey) private var graveAsEscape = false
+    @AppStorage(DictationHotkey.preferenceKey) private var dictationHotkeyRaw = DictationHotkey.optionShiftX.rawValue
+    @AppStorage(DictationStandbyPolicy.instantPreferenceKey) private var instantDictation = DictationStandbyPolicy.instantDefault
+    @AppStorage("terminal.fontSize") private var fontSize = 13
+    @AppStorage("terminal.allowClipboardWrite") private var clipboard = true
+    @AppStorage(ScreensaverState.preferenceKey) private var screensaverIdleSeconds = ScreensaverState.defaultIdleSeconds
+    @AppStorage(ClipboardHistory.persistPreferenceKey) private var persistClipboard = false
+    @State private var site = ""
+    @State private var message = ""
+    @State private var newPIN = ""
+    @State private var confirmPIN = ""
+    @State private var pinMessage = ""
+    private var t: Theme { wm.theme }
+    private func lockBinding<V>(_ path: WritableKeyPath<LockConfig, V?>, default fallback: V) -> Binding<V> {
+        Binding(get: { wm.config.lock?[keyPath: path] ?? fallback },
+                set: { value in
+                    var lock = wm.config.lock ?? LockConfig()
+                    lock[keyPath: path] = value
+                    wm.config.lock = lock
+                    try? wm.saveConfig()
+                })
+    }
+    var body: some View {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 24) {
+            SettingsGroup("Setup", theme: t) {
+                let saved = UserDefaults.standard.stringArray(forKey: "onboarding.statuses") ?? []
+                ForEach(SetupFlow.names.indices, id: \.self) { index in
+                    HStack {
+                        Text(SetupFlow.names[index]); Spacer()
+                        Text(saved.indices.contains(index) ? saved[index] : "—").foregroundStyle(Color(wm.theme.fgMuted))
+                    }
+                }
+                Button("Run setup again") { wm.run("Setup") }
+            }
+            SettingsGroup("Appearance", theme: t) {
+                HStack(spacing: 8) {
+                    Text(t.name).lineLimit(1)
+                    Spacer(minLength: 0)
+                    ThemeSwatchChips(colors: [t.bg, t.surface, t.fg, t.accent, t.ok, t.warn, t.err], outline: t.fgMuted, size: 14)
+                }
+                .accessibilityIdentifier("settings-theme-swatches")
+                ThemeImportButton { wm.choose($0.id) }
+                ForEach(Theme.all.filter { $0.id.hasPrefix("host:") }) { theme in
+                    Button("Remove " + theme.name) {
+                        do { try wm.remote.removeTheme(theme) } catch { message = error.localizedDescription }
+                    }
+                }
+                Toggle("Animations", isOn: Binding(get: { animations && !reduceMotion }, set: { animations = $0 })).disabled(reduceMotion)
+                if reduceMotion { Text("Reduce Motion is on in iPad Settings.").foregroundStyle(Color(wm.theme.fgMuted)) }
+                Toggle("Show tile headers",isOn:Binding(get:{ wm.showsHeaders },set:{ _ in wm.run("minimal") }))
+                Toggle("Host stats",isOn:Binding(get:{ wm.widgets.telemetryEnabled },set:{ wm.widgets.setTelemetryEnabled($0) }))
+                Toggle("Agents pill",isOn:Binding(get:{ wm.agentUsage.enabled },set:{ wm.agentUsage.setEnabled($0) }))
+                    .accessibilityIdentifier("settings-agents-pill")
+                Button("Cycle wallpaper") { wm.run("cycle-wallpaper") }
+                Text("Idle screensaver")
+                SharpChoice(title: "Idle screensaver", theme: t,
+                            options: ScreensaverState.idleChoices,
+                            selection: Binding(
+                    get: { screensaverIdleSeconds },
+                    set: { value in
+                        screensaverIdleSeconds = value
+                        wm.screensaver.reloadPreference()
+                    }
+                ))
+                Button("Start screensaver") { wm.run("start-screensaver") }
+                Toggle("Do Not Disturb", isOn: Binding(
+                    get: { wm.notifications.doNotDisturb },
+                    set: { _ in wm.run("toggle-dnd") }
+                ))
+            }
+            SettingsGroup("Keyboard and terminal", theme: t) {
+                Text("Super key")
+                SharpChoice(title: "Super key", theme: t,
+                            options: [("Option", WMLeader.option), ("Right Option", WMLeader.rightOption), ("Command + Option", WMLeader.cmdOption)],
+                            selection: Binding(get:{ wm.leader }, set:{ leader in
+                    var prefs = wm.config.wm ?? WMPreferences()
+                    prefs.leader = leader
+                    wm.config.wm = prefs
+                    do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                })).accessibilityIdentifier("wm-leader")
+                Toggle(isOn: Binding(
+                    get: { wm.graveAsEscape },
+                    set: { enabled in
+                        graveAsEscape = enabled
+                        wm.graveAsEscape = enabled
+                        do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                    }
+                )) { Text(verbatim: "Backtick (`) as Escape (Option+` for literal `)") }
+                .accessibilityIdentifier("keyboard-grave-as-escape")
+                Text("Voice dictation hotkey")
+                SharpChoice(title: "Voice dictation hotkey", theme: t,
+                            options: DictationHotkey.allCases.map { ($0.title, $0) },
+                            selection: Binding(
+                    get: { wm.dictationHotkey },
+                    set: { hotkey in
+                        dictationHotkeyRaw = hotkey.rawValue
+                        wm.dictationHotkey = hotkey
+                        do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                    }
+                ))
+                .accessibilityIdentifier("dictation-hotkey")
+                Text("For the Globe key: iPad Settings → General → Keyboard → Hardware Keyboard → Modifier Keys → Globe Key → Control.")
+                    .foregroundStyle(Color(wm.theme.fgMuted))
+                Toggle("Instant dictation (keeps mic open)", isOn: Binding(
+                    get: { instantDictation },
+                    set: { enabled in
+                        instantDictation = enabled
+                        wm.dictation.instantStandby = enabled
+                    }))
+                .accessibilityIdentifier("dictation-instant")
+                Text("On (default): no cold start when a dictation server is set, so first words are never clipped (iPadOS shows the orange dot). Off: the microphone opens only while you dictate and closes 18 s after.")
+                    .foregroundStyle(Color(wm.theme.fgMuted))
+                Toggle("Focus follows pointer",isOn:Binding(get:{ wm.config.pointer?.followFocus ?? false },set:{ enabled in
+                    wm.config.pointer = PointerPreferences(followFocus:enabled)
+                    do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                }))
+                Toggle("Pass Option + arrows to terminal",isOn:$passArrows)
+                Toggle("Allow remote clipboard write",isOn:$clipboard)
+                Toggle("Persist clipboard history", isOn: Binding(
+                    get: { persistClipboard },
+                    set: { enabled in
+                        persistClipboard = enabled
+                        wm.clipboard.setPersistence(enabled)
+                    }
+                ))
+                Toggle("GPU terminal renderer",isOn:$gpuTerminal)
+                Toggle("Predictive echo (high-latency SSH)",isOn:$globalPredictiveEcho)
+                Toggle("Bell notifications from background workspaces",isOn:$bellNotifications)
+                Toggle("Clean up OPad image uploads older than 7 days on connect", isOn:$cleanupUploads)
+                Text("Voice dictation (Option+Shift+X always active) uses on-device speech recognition only and requests Microphone and Speech access on first use.")
+                Text("Map Caps Lock to Escape in Settings → General → Keyboard → Hardware Keyboard → Modifier Keys.")
+                HStack(spacing: 8) {
+                    Text("Terminal text: \(Int(fontSize)) pt")
+                    Spacer(minLength: 0)
+                    Button { fontSize = max(9, fontSize - 1) } label: { NerdIcon(BarGlyph.minus) }
+                        .disabled(fontSize <= 9).accessibilityLabel("Smaller terminal text")
+                    Button { fontSize = min(24, fontSize + 1) } label: { NerdIcon(BarGlyph.plus) }
+                        .disabled(fontSize >= 24).accessibilityLabel("Larger terminal text")
+                }
+            }
+            SettingsGroup("SSH hosts", theme: t) {
+                if !bonjour.hosts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("NEARBY LAN HOSTS")
+                            .font(StockAppearance.font(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(wm.theme.accent))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(bonjour.hosts) { discovered in
+                                    Button {
+                                        name = discovered.alias
+                                        server = discovered.hostname
+                                        portText = discovered.port == 22 ? "" : String(discovered.port)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(discovered.alias).fontWeight(.medium)
+                                            Text(discovered.hostname).foregroundStyle(Color(wm.theme.fgMuted))
+                                        }
+                                        .font(StockAppearance.font(size: 11))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color(wm.theme.bg))
+                                        .overlay {
+                                            Rectangle().strokeBorder(Color(server == discovered.hostname ? wm.theme.accent : wm.theme.borderInactive), lineWidth: 1)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("settings-bonjour-host-\(discovered.alias)")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                Button("Import ~/.ssh/config…") { importingSSHConfig = true }
+                    .fileImporter(isPresented: $importingSSHConfig, allowedContentTypes: [.plainText, .data], allowsMultipleSelection: false) { result in
+                        importSSHConfig(result)
+                    }
+                ForEach(wm.config.hosts ?? []) { h in
+                    Button {
+                        name = h.name; server = h.hostname; user = h.username
+                        portText = h.port.map(String.init) ?? ""
+                        proxyJump = h.proxyJump ?? ""
+                        autoTmux = h.autoTmux == true
+                        hostPredictiveEcho = h.predictiveEcho == true
+                        viaTailscale = h.usesTailscale
+                        waybarImport = h.waybarImport
+                        sync = h.syncTheme == true; follow = h.followTheme == true
+                        colorsPath = h.colorsPath ?? Host.stockColorsPath; backgroundPath = h.backgroundPath ?? Host.stockBackgroundPath
+                    } label: {
+                        HStack {
+                            Text(h.name)
+                            if h.usesTailscale {
+                                Text("ts")
+                                    .font(StockAppearance.font(size: 10))
+                                    .foregroundStyle(Color(wm.theme.ok))
+                            }
+                            if h.imported == true {
+                                Text("imported")
+                                    .font(StockAppearance.font(size: 10))
+                                    .foregroundStyle(Color(wm.theme.accent))
+                            }
+                            if let jump = h.proxyJump, !jump.isEmpty {
+                                Text("via " + jump)
+                                    .font(StockAppearance.font(size: 10))
+                                    .foregroundStyle(Color(wm.theme.fgMuted))
+                            }
+                        }
+                    }
+                }
+                TextField("Alias",text:$name).hardwareKeyboardQuiet(); TextField("Hostname",text:$server).hardwareKeyboardQuiet(); TextField("Username",text:$user).hardwareKeyboardQuiet()
+                TextField("Port (22)",text:$portText).keyboardType(.numberPad).hardwareKeyboardQuiet()
+                TextField("ProxyJump (optional, e.g. bastion)",text:$proxyJump).hardwareKeyboardQuiet()
+                SecureField("Password",text:$password).hardwareKeyboardQuiet()
+                Button("Generate Ed25519 key") {
+                    generatedKey = .generated()
+                    message = "Ed25519 key ready — copy install command and save host"
+                }
+                if let publicKey = generatedKey?.publicKey {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(publicKey)
+                            .font(StockAppearance.font(size: 11))
+                            .fixedSize()
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("settings-generated-public-key")
+                    }
+                    HStack(spacing: 12) {
+                        Button("Copy public key") {
+                            AppPasteboard.board.string = publicKey
+                            message = "Public key copied"
+                        }
+                        Button("Copy install command") {
+                            AppPasteboard.board.string = SSHKeyInstallCommand.format(publicKey: publicKey)
+                            message = "Install command copied"
+                        }
+                        .accessibilityIdentifier("settings-copy-install-command")
+                    }
+                }
+                Toggle("Import Waybar custom/* widgets", isOn:$waybarImport)
+                Toggle("Auto-attach tmux on connect", isOn:$autoTmux)
+                Toggle("Predictive echo for this host", isOn:$hostPredictiveEcho)
+                Toggle("Use embedded Tailscale", isOn:$viaTailscale)
+                Toggle("Sync theme from host", isOn:$sync)
+                if sync {
+                    Toggle("Follow theme while focused", isOn:$follow)
+                    TextField("Theme colors.toml path", text:$colorsPath).hardwareKeyboardQuiet()
+                    TextField("Wallpaper path", text:$backgroundPath).hardwareKeyboardQuiet()
+                }
+                Button("Save host") {
+                    let parsedPort = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { (1...65535).contains($0) && $0 != 22 ? $0 : nil }
+                    var host = wm.config.hosts?.first { $0.hostname == server && $0.username == user && $0.port == parsedPort } ?? Host(name:name,hostname:server,username:user,port:parsedPort)
+                    host.name = name; host.port = parsedPort
+                    let cleanedJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
+                    host.proxyJump = cleanedJump.isEmpty ? nil : cleanedJump
+                    host.autoTmux = autoTmux ? true : nil
+                    host.predictiveEcho = hostPredictiveEcho ? true : nil
+                    host.usesTailscale = viaTailscale
+                    host.waybarImport = waybarImport
+                    host.syncTheme = sync; host.followTheme = follow
+                    host.colorsPath = colorsPath; host.backgroundPath = backgroundPath
+                    do {
+                        if let generatedKey { try generatedKey.store(for: host) }
+                        if !password.isEmpty { try Vault.save(Data(password.utf8),"password/"+host.id) }
+                        var hosts = wm.config.hosts ?? []; hosts.removeAll { $0.id == host.id }; hosts.append(host)
+                        wm.config.hosts = hosts; try wm.saveConfig(); password = ""; generatedKey = nil; message = "Host saved"
+                    } catch { message = error.localizedDescription }
+                }.disabled(name.isEmpty || server.isEmpty || user.isEmpty)
+            }
+            TailscaleSettingsSection(wm: wm, bridge: wm.tailscale)
+            OmarchySyncSettingsSection(wm: wm, sync: wm.omarchySync)
+            SettingsGroup("Browser", theme: t) {
+                Toggle("Shields (ads, trackers, popups)", isOn: Binding(
+                    get: { adBlock },
+                    set: { enabled in adBlock = enabled; ContentBlockerStore.shared.setEnabled(enabled) }
+                ))
+                Text("Blocks ads, trackers, cookie notices and popups with community filter lists, strips tracking parameters from links and removes YouTube ads. Turn Shields off for one site from the shield in the address bar. Local, tailnet and sign-in pages are never filtered.")
+                    .foregroundStyle(Color(t.fgMuted))
+                FilterListSettings(theme: t)
+                WebMediaSettings(theme: t)
+                WebsiteDataSettings(theme: t)
+                SharpChoice(title: "Search engine", theme: t,
+                            options: URLInputParser.Engine.allCases.map { ($0.label, $0.rawValue) },
+                            selection: $searchEngine)
+                Text("⌘L address · ⌘R reload · ⌘[ ⌘] back/forward · ⌘= ⌘- ⌘0 zoom · ⌘⇧C copy URL · two-finger swipe back/forward")
+                    .foregroundStyle(Color(t.fgMuted))
+            }
+            SettingsGroup("Pinned web apps", theme: t) {
+                TextField("https://example.org",text:$site).hardwareKeyboardQuiet()
+                Button("Pin web app") {
+                    guard let url = URL(string:site), ["https","http"].contains(url.scheme), let host = url.host else { message = "Enter an HTTP or HTTPS URL"; return }
+                    wm.config.webApps = (wm.config.webApps ?? []) + [WebPreset(name:host,url:site)]
+                    do { try wm.saveConfig(); message = "Web app pinned"; site = "" } catch { message = error.localizedDescription }
+                }
+            }
+            SettingsGroup("Lock", theme: t) {
+                Text(LockPINPolicy.status(wm.config.lock)).foregroundStyle(Color(t.fgMuted)).accessibilityIdentifier("settings-lock-status")
+                Text("Lock after idle")
+                SharpChoice(title: "Lock after idle", theme: t,
+                            options: [("Never", 0), ("1 min", 1), ("5 min", 5), ("15 min", 15), ("30 min", 30)],
+                            selection: lockBinding(\.afterMinutes, default: 0))
+                Toggle("Unlock with Face ID / Touch ID", isOn: lockBinding(\.biometric, default: true))
+                    .disabled(!LockController.biometricAvailable)
+                Toggle("Lock when the screensaver wakes", isOn: lockBinding(\.lockOnScreensaverWake, default: false))
+                SecureField(wm.config.lock?.pinConfigured == true ? "New PIN (4-12 digits)" : "PIN (4-12 digits)", text: $newPIN)
+                    .keyboardType(.asciiCapable).textContentType(.oneTimeCode).accessibilityIdentifier("settings-lock-pin").hardwareKeyboardQuiet()
+                SecureField("Repeat PIN", text: $confirmPIN)
+                    .keyboardType(.asciiCapable).textContentType(.oneTimeCode).accessibilityIdentifier("settings-lock-pin-confirm").hardwareKeyboardQuiet()
+                HStack(spacing: 8) {
+                    Button(wm.config.lock?.pinConfigured == true ? "Change PIN" : "Set PIN") {
+                        if let problem = LockPINPolicy.problem(pin: newPIN, confirm: confirmPIN) { pinMessage = problem; return }
+                        wm.lock.setPIN(newPIN)
+                        newPIN = ""; confirmPIN = ""
+                        pinMessage = "PIN saved"
+                    }.accessibilityIdentifier("settings-lock-set")
+                    if wm.config.lock?.pinConfigured == true {
+                        Button("Clear PIN") { wm.lock.setPIN(""); newPIN = ""; confirmPIN = ""; pinMessage = "PIN cleared" }
+                            .accessibilityIdentifier("settings-lock-clear")
+                    }
+                    Button("Lock now") { wm.dismiss(); wm.run("lock") }
+                }
+                if !pinMessage.isEmpty { Text(pinMessage).foregroundStyle(Color(t.fgMuted)) }
+            }
+            SettingsGroup("About", theme: t) { Text("OPad · MIT"); Text("Terminal by SwiftTerm. SSH by Citadel. Stock palettes from Omarchy.") }
+            if !message.isEmpty { Text(message).foregroundStyle(Color(t.accent)) }
+          }
+          .padding(16)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(t.bg))
+        .accessibilityIdentifier("settings-form")
+        .toggleStyle(SharpToggleStyle(theme: t))
+        .buttonStyle(SharpButtonStyle(theme: t))
+        .textFieldStyle(SharpFieldStyle(theme: t))
+        .font(StockAppearance.font(size: 13))
+        .foregroundStyle(Color(t.fg))
+        .tint(Color(t.accent))
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .onAppear {
+            bonjour.start()
+            if wm.pendingSSHConfigImport {
+                wm.pendingSSHConfigImport = false
+                importingSSHConfig = true
+            }
+        }
+        .onDisappear {
+            bonjour.stop()
+        }
+        .onChange(of: wm.pendingSSHConfigImport) { _, pending in
+            if pending {
+                wm.pendingSSHConfigImport = false
+                importingSSHConfig = true
+            }
+        }
+    }
+
+    private func importSSHConfig(_ result: Result<[URL], Error>) {
+        do {
+            guard let url = try result.get().first else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let data = try Data(contentsOf: url)
+            guard data.count <= 512 * 1024, let text = String(data: data, encoding: .utf8) else {
+                message = "Choose a UTF-8 SSH config file up to 512 KiB"
+                return
+            }
+            let parsed = SSHConfigParser.parse(text)
+            var hosts = wm.config.hosts ?? []
+            var added = 0
+            for candidate in parsed.hosts {
+                if let index = hosts.firstIndex(where: { $0.id == candidate.id }) {
+                    hosts[index].proxyJump = candidate.proxyJump ?? hosts[index].proxyJump
+                    hosts[index].imported = true
+                } else {
+                    hosts.append(candidate)
+                    added += 1
+                }
+            }
+            wm.config.hosts = hosts
+            try wm.saveConfig()
+            var notes = ["Imported \(added) host\(added == 1 ? "" : "s") (\(parsed.hosts.count) matched)"]
+            if !parsed.skippedProxyCommand.isEmpty {
+                notes.append("skipped ProxyCommand: " + parsed.skippedProxyCommand.joined(separator: ", "))
+            }
+            message = notes.joined(separator: " · ")
+        } catch let failure as NSError {
+            if failure.domain != NSCocoaErrorDomain || failure.code != NSUserCancelledError {
+                message = failure.localizedDescription
+            }
+        }
+    }
+}
+
+private struct PaletteInput: UIViewRepresentable {
+    @Binding var text: String
+    var theme: Theme
+    var hardware: Bool
+    var submit: () -> Void
+    final class Field: UITextField {
+        var hardware = false
+        private let hardwareInput = UIView(frame:.zero)
+        override var inputView: UIView? { get { hardware || GCKeyboard.coalesced != nil ? hardwareInput : super.inputView } set { super.inputView = newValue } }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { DispatchQueue.main.async { [weak self] in guard let self,self.window != nil else { return }; self.becomeFirstResponder() } }
+        }
+    }
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: PaletteInput
+        init(_ parent: PaletteInput) { self.parent = parent }
+        @objc func edited(_ field: UITextField) { parent.text = field.text ?? "" }
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool { parent.submit(); return false }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> Field {
+        let field = Field()
+        field.hardware = hardware
+        field.writingToolsBehavior = .none
+        field.inputAssistantItem.leadingBarButtonGroups = []; field.inputAssistantItem.trailingBarButtonGroups = []
+        field.smartQuotesType = .no; field.smartDashesType = .no; field.smartInsertDeleteType = .no
+        field.font = UIFont(name:"JetBrainsMonoNF-Regular",size:18)
+        field.accessibilityIdentifier = "palette-input"
+        field.autocapitalizationType = .none; field.autocorrectionType = .no; field.spellCheckingType = .no
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator,action:#selector(Coordinator.edited(_:)),for:.editingChanged)
+        return field
+    }
+    func updateUIView(_ field: Field, context: Context) {
+        context.coordinator.parent = self
+        field.textColor = theme.fg; field.tintColor = theme.accent
+        if field.text != text { field.text = text }
+    }
+}

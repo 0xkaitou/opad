@@ -1,0 +1,21 @@
+[
+  { "name": "ChatGPT", "url": "https://chatgpt.com" },
+  { "name": "DeepSeek", "url": "https://chat.deepseek.com/" },
+  { "name": "Discord", "url": "https://discord.com/channels/@me" },
+  { "name": "Google Contacts", "url": "https://contacts.google.com/" },
+  { "name": "Google Maps", "url": "https://maps.google.com" },
+  { "name": "Google Messages", "url": "https://messages.google.com/web/conversations" },
+  { "name": "Google Photos", "url": "https://photos.google.com/" },
+  { "name": "HEY", "url": "https://app.hey.com" },
+  { "name": "Netflix", "url": "https://www.netflix.com/" },
+  { "name": "Spotify", "url": "https://open.spotify.com/" },
+  { "name": "WhatsApp", "url": "https://web.whatsapp.com/" },
+  { "name": "X", "url": "https://x.com/" },
+  { "name": "YouTube", "url": "https://youtube.com/" },
+  { "name": "Zoom", "url": "https://zoom.us/signin" },
+  { "name": "Basecamp", "url": "https://launchpad.37signals.com" },
+  { "name": "Qwen", "url": "https://www.qianwen.com/" },
+  { "name": "Amap", "url": "https://www.amap.com/" },
+  { "name": "Bilibili", "url": "https://www.bilibili.com/" },
+  { "name": "Weibo", "url": "https://weibo.com/" }
+]

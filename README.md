@@ -1,0 +1,364 @@
+# OPad
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Unofficial. Not affiliated with Omarchy or 37signals. Not Linux on iPad: a native iPadOS shell that SSHes into your Linux box.
+
+![OPad in the Kanagawa theme: a terminal, Files, Notes and the Calculator tiled under the Omarchy bar](docs/assets/kanagawa-hero.png)
+
+## Quickstart: Let Your AI Agent Set Up OPad
+
+Plug your iPad into your Mac with USB-C, open Claude Code, Codex or OpenCode on the Mac (or on your Linux PC), and paste:
+
+```text
+Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer over SSH.
+1. Enable SSH here: on macOS turn on System Settings > General > Sharing > Remote Login;
+   on Linux install and start openssh-server (sudo systemctl enable --now sshd). Ask me before
+   changing firewall or SSH security settings.
+2. Pick the address my iPad should use: this machine's .local name or LAN IP for home Wi-Fi,
+   or its Tailscale 100.x IP (tailscale ip -4) if I want to reach it away from home with the
+   Tailscale app on my iPad. Tell me which one you chose and my username.
+3. On a Mac with Xcode: clone the repo, follow skills/opad-setup/SKILL.md to create
+   Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
+   scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
+   so OPad installs already paired with this computer.
+   On Linux (no Xcode): tell me to install OPad-v0.1.0.ipa from the Releases page with
+   AltStore or SideStore, then type `ssh <user>@<address>` in OPad's Terminal.
+```
+
+When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-paired iPad connects straight to that host; then run your agent there and choose **Omarchy Menu › Setup › Send OPad Setup to Agent** so it can tune your themes, web apps and keybindings.
+
+## Install
+
+| Way | What to do |
+|---|---|
+| **AltStore / SideStore** | Download `OPad-v0.1.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
+| **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
+| **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
+
+**Requirements:** iPadOS 18 or later, made for A12-or-newer and all M-series iPads. A Magic Keyboard is recommended. Sideloaded apps need Developer Mode (Settings → Privacy & Security).
+
+Older iPad (A5–A11)? Try [Omarchy A](https://orchardlinux.org/omarchy-a/), real Linux on bare metal.
+
+## What you get
+
+- **All 24 stock Omarchy themes**, each `colors.toml` copied unchanged from upstream. Option–T previews them live across the whole desktop, and any other theme's `colors.toml` dropped into Files joins the list.
+- **The Omarchy 4.6 window model:** dwindle tiling, floating windows with titlebars, the scrolling layout and the dock with minimize and restore. The logic follows a written contract with test vectors: [docs/SHARED-WM-CONTRACT.md](docs/SHARED-WM-CONTRACT.md).
+- **A five-zone bar** laid out by `bar.layout` in `shell.json`, with apps registering their own indicators through `BarWidgetRegistry`, plus JSON `custom/*` widgets run over SSH.
+- **Omarchy 4.6 notification boxes:** a Web Notification shim for web tiles, terminal OSC 9, 777 and 99, a Copy button for 2FA codes, quiet rules and lifetimes, and a local `/v1/notify` endpoint.
+- **Files** at Folio parity: columns, list and grid, SFTP to your hosts, and Space to preview.
+- **A Private Browser** that keeps nothing, next to a native WebKit browser that keeps your sign-ins, and a **Calculator**.
+- **Media and PDF Viewer** with Apple Pencil PDF signing, video trim to MP4, and a slide presenter for Notes (`---` between slides).
+- **Dictation**, on-device or through your own speech server, typed into the focused terminal.
+- **A GPU terminal** built on SwiftTerm: SSH imports `~/.ssh/config`, honors `ProxyJump`, auto-attaches tmux and echoes ahead on slow links.
+- **Omarchy keys with Option as SUPER:** Option–Return terminal, Option–B browser, Option–H/J/K/L focus, Option–1…9 workspaces, Option–Space Omarchy Menu, Option–Shift–Space AppGrid.
+- **Two-way Omarchy 4.6 Sync** over your existing SSH sign-in: pull your host's theme, `shell.json`, web apps, notes and games, push yours back, or export everything as one bundle. Nothing is ever written over; see [Two-Way Omarchy 4.6 Sync](#two-way-omarchy-46-sync).
+- **Agents bar (Omarchy 4.6).** When your host reports coding-agent usage in `~/.local/state/omarchy/agents/usage/`, the bar shows the fullest limit (warning at 75%, error at 90%). Tap it for today's tokens and prompts and each agent's limits with reset countdowns. It reads those files over your SSH session and sends nothing anywhere. Place it with `omarchy.agents` in `bar.layout`, or switch it off in Settings or Omarchy Menu › Style › Bar.
+- **Game Vibes:** the four stock Omarchy 4.6 games (Cards, Checkmate, Death Wish, Neon Swarm) ship in the app and play offline in your theme from AppGrid or Omarchy Menu › Apps › Game Vibes. Omarchy Sync carries `~/Games/vibes/` both ways: Pull brings your host's games, Push sends yours back, and a game changed on both sides is kept beside the original as `<name>-ipad` or `<name>-host`, never written over. The stock games and three.js are MIT licensed; see [THIRD_PARTY.md](THIRD_PARTY.md).
+- **Ad and tracker blocking (Shields)** in every web tile, on by default: community filter lists (EasyList, EasyPrivacy and others) are downloaded from their publishers and compiled on the iPad, popups and redirects are blocked, tracking parameters are stripped from links, and **Clear Website Data** wipes cookies and storage after a confirmation.
+- **Agent-hackable:** the window manager is plain Swift in `Core/`, and the generic `tools/opad-ctl` drives the app through its local Control API on port 8491.
+
+## Two-Way Omarchy 4.6 Sync
+
+Open **Settings › Omarchy Sync** or **Omarchy Menu › Setup › Omarchy Sync** while a host is connected. Each button runs one SFTP session over the SSH sign-in you already have. Nothing runs in the background.
+
+| Button | What it does |
+|---|---|
+| **Pull from Host** | Reads the host's current theme and its `~/.config/omarchy/themes`, `~/.config/omarchy/shell.json`, `~/.local/share/applications/*.desktop` web apps, `~/Notes` and `~/Games/vibes`. |
+| **Push to Host** | Writes OPad's bar, dock, lock and screensaver keys into `shell.json` (other keys are left as they are, written atomically), the theme to `~/.config/omarchy/themes/<name>/`, missing web apps as `.desktop` launchers (through `omarchy-webapp-install` when the host has it), notes to `~/Notes`, sketches to `~/Notes/Sketches` and games to `~/Games/vibes`. |
+| **Apply Theme on Host** | Pushes the theme, then runs `omarchy-theme-set` so the host switches too. |
+| **Export Bundle** | Shares the same files as one folder, for a host you can't reach right now. |
+
+OPad remembers what each item looked like at the last sync. If the other side changed it since then, Sync keeps both: a pushed copy lands beside the host's as `<name>-ipad`, and a pulled copy lands beside OPad's as `<name>-host`. Omarchy 4.6 paths come first (`~/.local/state/omarchy/current/`), with the 3.x paths (`~/.config/omarchy/current/`) as the fallback.
+
+## Voice dictation: bring your own Whisper or Parakeet server
+
+With no setup, dictation (Option–Shift–X) uses Apple's on-device `SFSpeechRecognizer`. That is only the fallback for when `dictation.endpointURL` is unset. Point OPad at your own speech server for faster, better transcripts in about a minute.
+
+**1. Start a server** on your Linux box, Mac or GPU machine. Either of these works out of the box:
+
+| Server type | Endpoint OPad posts to | Example |
+|---|---|---|
+| whisper.cpp `whisper-server`, or a Parakeet server with the same API | `POST /inference` | `whisper-server -m models/ggml-base.en.bin --host 0.0.0.0 --port 8178` |
+| OpenAI-compatible transcription API: speaches (formerly faster-whisper-server), LocalAI and similar | `POST /v1/audio/transcriptions` | `http://HOST:8000/v1/audio/transcriptions` |
+
+OPad sends a 16 kHz mono WAV as multipart `file=dictation.wav` with `response_format=json` and `language`, plus `model` when set. On the OpenAI path, `model` defaults to `parakeet`, so set it to a model your server has. It reads `{"text": ...}`, `segments[].text` or a plain-text reply. A bare `http://HOST:PORT` gets `/inference` appended; for the OpenAI shape give the full `/v1/audio/transcriptions` URL. OPad sends no API key, so use a server that doesn't require one, and keep it on your LAN or Tailscale rather than the open internet.
+
+**2. Add a `dictation` block** to `omarchy-pad.json` (Files › On My iPad › OPad), then relaunch OPad or run `tools/opad-ctl reload-config`:
+
+```json
+"dictation": {
+  "endpointURL": "http://192.168.1.20:8178",
+  "model": "base.en",
+  "language": "en",
+  "fallbackEndpoints": ["http://my-gpu-box.tail1234.ts.net:8178"]
+}
+```
+
+`model` is optional on `/inference`. `language` defaults to `en`. `fallbackEndpoints` are tried in order when a server can't be reached or answers 5xx. If every server is down, OPad says so instead of switching to Apple. Plain `http://` works for IP addresses, `.local` and bare hostnames, `127.0.0.1` and `*.ts.net`. Any other hostname needs `https://`.
+
+**3. Pick your shortcut and mic behavior** in Settings: the dictation hotkey can be Option–Shift–X, a Control tap, a Right Option tap or Caps Lock. **Instant dictation (keeps mic open)** is on by default when a dictation server is configured, keeping the mic warm for up to 180 seconds after the last activity so the first words are never clipped. Turn it off if you prefer no orange mic dot between utterances (the mic then opens only while you dictate and closes 18 seconds after).
+
+## Known iPadOS limitations
+
+- **No Wi-Fi scanning.** Apple doesn't let apps list nearby networks; use Control Center to join a new one.
+- **Three-finger trackpad gestures** belong to iPadOS.
+- **Cmd system shortcuts** belong to iPadOS, so OPad uses Option as SUPER.
+- **No background work:** iPadOS suspends an app about 30 seconds after it leaves the screen, and web tiles get no background Web Push. Use tmux on the host; OPad reconnects and reattaches when you return.
+- **No local Linux and no JIT.** The real work runs on your Linux box over SSH.
+
+<details>
+<summary>Everything else</summary>
+
+- **Omarchy Menu** (Option–Space, or the bar logo) mirrors upstream's grouped menu: Apps, Learn, Appearance, Trigger, Setup, Install, Remove, Update, System.
+- **Portable status bar widgets.** Define `custom/*` widgets as JSON (`exec` over your SSH host, `return-type: json`, interval, `on-click`) and optionally import a Waybar config. A built-in live CPU / RAM / GPU host stats pill turns warning and error colors at 80% and 95% and opens `btop` when tapped.
+- **19 stock Web Apps** from Omarchy's catalog (ChatGPT, YouTube, WhatsApp, Spotify, Discord, Maps and more). None open by default.
+- **Auto-closing TUI tiles.** Launch a terminal program such as `btop` straight into a tile. The tile closes when the program exits.
+- **Wallpaper cycling** (Option–Ctrl–Space) and an **idle ASCII screensaver**.
+- **Clipboard History** (Option–Shift–V) keeps the last 50 entries.
+- **Mako-style notifications** with a Do Not Disturb toggle and replay (Option–Shift–D / Option–Shift–N).
+- **Voice dictation** (Option–Shift–X) types into the focused terminal. Speech recognition runs on the iPad by default; set `dictation.endpointURL` to send clips to your own Whisper- or Parakeet-compatible server instead ([setup](#voice-dictation-bring-your-own-whisper-or-parakeet-server)). If the on-device model is missing, OPad tells you how to install it.
+- **Hyprland window control:** resize (Option–Ctrl–H/J/K/L), split toggle (Option–\), true fullscreen (Option–F) and monocle (Option–Ctrl–F).
+- **Offline Markdown Notes** (Option–O).
+- **Compact iPhone Mode** for narrow windows and small screens.
+- **UX polish:** multi-wallpaper packs per stock theme, touch-friendly Waybar context bar for tile actions, Cmd+= / Cmd+− / Cmd+0 terminal zoom, searchable Keybindings sheet (Option–Shift–/), and **Bonjour LAN SSH discovery** (`_ssh._tcp`).
+
+</details>
+
+The shell uses SwiftUI and UIKit. SwiftTerm 1.99.4 renders terminal cells, Citadel 0.9.2 provides SSH, WebKit hosts web content and PencilKit handles drawing. Rendering targets ProMotion on compatible hardware; frame rate and Pencil latency have to be measured on a physical iPad (Simulator screenshots show layout only).
+
+A fresh launch opens an empty desktop in a random dark stock theme, with an arrow on the Dock's Terminal (click it or press Option–Return). There is no setup wizard: the terminal greets you with three numbered steps (connect a host, launch your AI agent over SSH, turn on Guided Access) and commands to try (`connect`, `ssh user@host`, `theme`, `esc`, `tour`, `keys`). A host seeded with `setup-mac.sh --seed-host` gets the same desktop, and its Terminal connects straight to that host. You can also add an SSH host with Option–comma or **Setup › Run setup again** in the Omarchy Menu.
+
+## Set up with an AI agent
+
+Point any coding agent that can run shell commands (Claude Code, Codex, Gemini CLI, opencode, Cursor, Antigravity) at the file that matches the job:
+
+- [skills/opad-setup/SKILL.md](skills/opad-setup/SKILL.md): "Set up OPad on my iPad." It detects the iPad, builds and installs OPad, seeds SSH over USB-C and checks the iPad screen itself. You only do the physical steps: tapping Allow on the Local Network dialog, Apple Pencil touch, Option+Space and the Guided Access triple-click.
+- [AGENTS.md](AGENTS.md): build, test or extend OPad. A repo map, the verify commands, and recipes for a bar widget, a menu or AppGrid app, a Game Vibes game, a theme or a keybinding.
+- [docs/FAQ.md](docs/FAQ.md): questions about Apple IDs, Wi-Fi and Bluetooth in Guided Access, Sync, Game Vibes, the Agents bar and browser limits.
+
+## Run in the Simulator
+
+Install full Xcode with an iOS Simulator runtime that includes an iPad Pro, then install XcodeGen. From the repository root run
+
+```sh
+brew install xcodegen
+xcodegen generate
+xcrun simctl list devices available
+xcodebuild -project OPad.xcodeproj -scheme OPad \
+  -destination 'platform=iOS Simulator,id=SIMULATOR_UUID' \
+  -onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation test
+```
+
+Replace `SIMULATOR_UUID` with the identifier of the iPad you selected. The command uses the committed SwiftPM lockfile and runs the pinned SwiftTerm build-info plug-in. For interactive plug-in approval, open the project in Xcode, review the plug-in and run the scheme from there.
+
+To run the complete suite, including Option chords against the focused native tiles, install the AXe simulator CLI and run the host driver. It holds the actual HID modifier while pressing each key, runs `xcodebuild test`, and captures simulator framebuffers. The hardware-keyboard UI tests require this driver.
+
+```sh
+brew install cameroncooke/axe/axe
+scripts/test-simulator.py "$SIMULATOR_UUID" --screenshots local/screenshots --result local/verification.xcresult
+```
+
+For a separate end-to-end SSH check, run `scripts/ssh-probe/run.sh`. It creates a disposable simulator and loopback SSH server to exercise host-key trust, authentication, PTY input and reconnect.
+
+## 30-Second Pre-Flight Checklist (Before Locking into Guided Access)
+
+Do these once in iPadOS Settings before you triple-click into Guided Access ([setup](#wi-fi-profiles-and-kiosk-mode)):
+
+- [ ] **Wi-Fi.** Join your main Wi-Fi networks first. Turn on iCloud Keychain and Auto-Join Personal Hotspot (if you use an iPhone or Mac) so new networks sync without leaving Guided Access.
+  - Paid Apple Developer builds with `OPAD_MANAGED_WIFI=YES` can also switch saved networks in-app (`NEHotspotConfigurationManager`).
+  - Hotel and airport captive portals still need an iPhone hotspot or a quick Guided Access exit.
+- [ ] **Bluetooth and peripherals.** Pair your Bluetooth keyboard, mouse and headphones once under **Settings → Bluetooth**. Once paired they reconnect on their own, including multi-device channel switches such as Logitech 1/2/3.
+  - AirPods and Beats (W1/H1/H2) sync automatically through iCloud.
+  - Magic Keyboard, wired USB-C and 2.4 GHz USB-C dongles (Logi Bolt / Unifying) work anytime inside Guided Access with zero pairing.
+- [ ] **Audio and rare re-pairing.** Switching between already-paired audio outputs works inside Guided Access through Apple's native `AVRoutePickerView` in the bar.
+  - Pairing a brand-new third-party Bluetooth accessory later is a one-time 10-second trip: triple-click out of Guided Access → **Settings → Bluetooth** → back.
+
+## Use the workspace
+
+| Action | Shortcut |
+|---|---|
+| Omarchy Menu | Option–Space |
+| AppGrid | Option–Shift–Space |
+| Open terminal, web, sketch | Option–Return, Option–B, Option–P |
+| Private Browser | Option–Ctrl–Shift–B |
+| Files, Notes, Calculator | Option–Shift–F, Option–O, Option–Shift–Q |
+| Open Linux GUI app | Option–G |
+| Capture and annotate | Option–Shift–C |
+| Clipboard history | Option–Shift–V |
+| Notifications: Do Not Disturb, history | Option–Shift–D, Option–Shift–N |
+| Voice dictation | Option–Shift–X |
+| Cycle wallpaper | Option–Ctrl–Space |
+| Toggle the bar | Option–Shift–Ctrl–Space |
+| Resize focused tile | Option–Ctrl–H/J/K/L |
+| Toggle split direction | Option–\ |
+| True fullscreen, monocle | Option–F, Option–Ctrl–F |
+| Float or tuck the focused tile | Option–Ctrl–T |
+| Dock, lock | Option–Ctrl–D, Option–Ctrl–Q |
+| Focus left, down, up, right | Option–H/J/K/L or Option–arrows |
+| Swap tiles | Option–Shift–H/J/K/L |
+| Switch workspace or move focused tile there | Option–1…9 or Option–Shift–1…9 |
+| Close tile | Option–W |
+| Keybindings sheet | Option–Shift–/ |
+| Terminal zoom (in, out, reset) | Cmd+=, Cmd+−, Cmd+0 |
+| Themes, Wi-Fi, Settings / Hosts | Option–T, Option–N, Option–comma |
+
+Option–S shows or hides the floating scratchpad. An empty scratchpad opens a terminal. Option–Shift–S moves the focused tile into the scratchpad or returns it to the desktop. Its contents survive workspace changes and app restarts.
+
+In Settings / Hosts, choose either Option key, Right Option only, or Command–Option as the window manager modifier. Right Option leaves Left Option available to terminal applications. Enable focus follows mouse to focus a tile on pointer entry. Scrolling over a native tile also works with pointer focus disabled. On a Magic Keyboard, turning off iPad Settings → General → Keyboard → Shortcuts and Predictive Text (and Accessibility → Hover Text → Hover Typing, if enabled) also eliminates iPadOS's OS-level floating bar system-wide.
+
+Tiles start headerless with square corners, 2 pt borders, 10 pt between tiles and 10 pt around the layout. Press Option+U to show or hide headers. OPad remembers the choice. Empty workspaces show the theme wallpaper. Panels fade in place, new tiles open from their centers, and workspace switches are instant. Turn off animations in Settings / Hosts or enable Reduce Motion in iPad settings. Drag a divider to resize adjacent tiles. The Waybar provides workspace selection, themes, Wi-Fi and the system audio route picker. The default Wi-Fi panel shows link status and the interface address. Use Settings → Wi-Fi on the iPad to choose a network or see its name.
+
+To keep OPad awake, tap the battery in the Waybar and switch on **Stay awake** in the Power panel. It holds only while OPad is in the foreground; the screensaver and lock screen still let the display sleep. The Wi-Fi pill shows the current SSID when iPadOS provides it. The battery percentage appears when the device reports a level.
+
+Stock theme colors come from Omarchy. To install another theme, place its `colors.toml` at `On My iPad/OPad/Themes/<name>/colors.toml` in Files, reopen the app and select the theme with Option–T. See [the design spec](DESIGN.md) for the palette format and complete chord map.
+
+## Install details
+
+### Install with a free Apple ID (SideStore / AltStore)
+
+A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
+
+1. Download `OPad-v0.1.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
+
+```sh
+./scripts/setup-mac.sh --ipa-only
+```
+
+3. Open it in **SideStore** or **AltStore** and choose **Install**. Sign in with your Apple ID when asked. Keep the store app's auto-refresh enabled so OPad renews before the 7 days end.
+
+Alternatively, run the project straight from **free Xcode** with a Personal Team. Select your team, choose a unique bundle identifier, and press Run with the iPad connected. Re-run from Xcode when the signature expires.
+
+## Install from macOS over USB-C
+
+1. Connect and unlock the iPad. Trust the Mac, enable Developer Mode in Settings → Privacy & Security and complete the restart if prompted.
+2. Sign into Xcode with the Apple developer account that provisions this iPad. Select your team in Xcode. The default app requests no Wi-Fi signing capabilities and can use Personal Team provisioning. The bundle identifier must be available to that team.
+3. In the repository root, create the ignored file `Local.xcconfig`. Replace the values below with your own. Personal provisioning data belongs outside version control.
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = your.reverse.dns.opad
+CODE_SIGN_STYLE = Automatic
+```
+
+4. Run `xcrun devicectl list devices`. Substitute your device identifier in the install command.
+
+```sh
+./scripts/setup-mac.sh --device "$DEVICE_ID"
+```
+
+The script generates the project, builds a signed Release device app, checks its code signature, packages `local/OPad.ipa`, then installs with `devicectl`. For a Linux-attached iPad already registered in the profile, build without installing on the Mac:
+
+```sh
+./scripts/setup-mac.sh --ipa-only
+```
+
+### Troubleshooting: LAN SSH does not connect
+
+Test the SSH host during onboarding, before starting Guided Access. Tap **Allow** if iPadOS requests Local Network access. If OPad reports that access is blocked, end Guided Access, enable OPad under **Settings → Privacy & Security → Local Network**, and retry. A connection refusal means the SSH server or port needs attention.
+
+Voice dictation needs the same treatment. Before Guided Access, press Option–Shift–X once and allow Speech Recognition and Microphone, or enable them under **Settings → Privacy & Security → Speech Recognition → OPad** and **Microphone → OPad**. Guided Access hides these dialogs, so a permission left unanswered stays denied. Dictation also needs **Settings → General → Keyboard → Enable Dictation**.
+
+### Optional in-app Wi-Fi joining and network names
+
+For a provisioning profile that supports **Hotspot Configuration** and **Access WiFi Information**, enable both capabilities on the App ID and add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` when using the setup script. For a manual `xcodebuild`, pass `OPAD_MANAGED_WIFI=YES`. This includes the two Wi-Fi entitlements and enables joining by name, listing networks configured by OPad, and querying the current SSID subject to iPadOS privacy permissions. Omit the setting for the default status-only panel. SSH, web tiles and USB Wi-Fi profile installation work independently of this setting.
+
+### Seed hosts, web apps and layout
+
+Copy [the example config](examples/omarchy-pad.json) into the ignored `local/` folder. Hosts accept `name`, `hostname`, `username`, optional `port`, an optional OpenSSH public `hostKey` for server identity pinning, and an optional `attachCommand` (for example `tmux new-session -A -s work`). A pinned web app has `name` and an HTTPS `url`. Each `workspaces` entry is an ordered list containing `terminal`, `web`, `pencil`, `settings`, `files`, `notes`, `calculator` or `viewer`. The layout seeds a fresh workspace store. An existing workspace resumes its saved layout. The app reads the configuration at launch.
+
+```sh
+./scripts/setup-mac.sh --device "$DEVICE_ID" --seed local/omarchy-pad.json
+```
+
+To pair one host without writing JSON, pass it instead of `--seed`: the installer writes a minimal `omarchy-pad.json` with that host. Use a `.local` name or LAN address on home Wi-Fi, or a Tailscale `100.x` address to reach it from anywhere with the iPadOS Tailscale app.
+
+```sh
+./scripts/setup-mac.sh --device "$DEVICE_ID" --seed-host me@studio.local --seed-name Studio
+```
+
+For key authentication add `--ssh-key /path/to/dedicated_ed25519`. This accepts an unencrypted OpenSSH Ed25519 private key assigned to the **first host in the config**. The installer writes it to `Documents/ssh-key.import` over the paired USB connection. Launch the app immediately to import it into the device-only Keychain and remove the staging file. For password authentication, enter the password in Settings / Hosts. Keep credentials out of the JSON file. Quit and reopen the app after reseeding a running installation.
+
+A deployment can also provide a host inventory in the managed app configuration key `opad.hosts` or an array in `Documents/hosts.json`. Each entry uses `alias`, `host`, `user`, optional `port` and an optional `keyRef` to an existing app Keychain key. Managed entries take precedence over file entries with the same user, host and port. During setup, OPad checks a host with a usable credential in the background. It shows the SSH step when it needs a trust decision or the connection fails.
+
+### Wi-Fi profiles and kiosk mode
+
+For profile operations install Apple Configurator and choose **Install Automation Tools** from its application menu. Use the hexadecimal ECID shown by `cfgutil list` as the device identifier. Supply a Wi-Fi profile you prepared with Configurator.
+
+```sh
+./scripts/setup-mac.sh --device "$ECID" --wifi local/wifi.mobileconfig
+```
+
+On an **already supervised** iPad, `--kiosk` installs a Single App Mode profile for the installed bundle. Keep the supervising Mac available. The matching `--unlock` command removes this project's profile independently of building or signing.
+
+```sh
+./scripts/setup-mac.sh --device "$ECID" --kiosk
+./scripts/setup-mac.sh --device "$ECID" --unlock
+```
+
+For a personal iPad, use Settings → Accessibility → Guided Access. Set its passcode, open OPad and triple-click the top button to enter. Triple-click and authenticate to exit. [Apple Configurator Single App Mode](https://support.apple.com/guide/apple-configurator-mac/cadbf9c172/mac)
+
+## Install from Arch Linux or Omarchy over USB-C
+
+Use the signed device IPA from the Mac build. Its provisioning profile must include this iPad. Install the USB tools and command-line client on the Linux machine.
+
+```sh
+sudo pacman -S --needed usbmuxd python uv
+uv tool install 'pymobiledevice3==11.67.1'
+uv tool update-shell
+```
+
+Connect and unlock the iPad, approve **Trust This Computer**, make the uv tools directory available in your shell, and run `pymobiledevice3 usbmux list`. Set `DEVICE_UDID` to that iPad's identifier and copy the signed IPA to the Linux computer. Run
+
+```sh
+./scripts/setup-linux.sh --device "$DEVICE_UDID" --ipa ./OPad.ipa
+```
+
+Optional arguments are `--seed /path/to/omarchy-pad.json` and `--wifi /path/to/wifi.mobileconfig`. The script reads the bundle identifier from the IPA, installs it, writes the seed through the app's Files-sharing Documents service and requests iPadOS profile installation. Approve the profile on the iPad if prompted. Open OPad to load the config. A signature or provisioning error during installation requires a fresh device build on the Mac. [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
+
+### SSH web links, images and theme sync
+
+Click an HTTP or HTTPS link in a terminal to open a Web tile. A loopback link in a connected SSH terminal opens a forward to the server’s loopback interface over the same authenticated connection. The iPad listener binds only to 127.0.0.1. OPad prefers the original port and otherwise uses a free local port. Web apps that require a fixed origin may need the original port to be free. Closing the last associated Web tile or disconnecting SSH closes the forward. A restored tile offers Retry after the source host reconnects.
+
+Use Cmd+V with an image-only clipboard in a connected terminal, or use **Send to terminal** in a Pencil tile. OPad uploads a PNG over SFTP to a timestamped file under `/tmp`, creates it exclusively with mode 0600, and types the path and a space. Press Return yourself to submit a command. Uploaded files remain on the host. An optional Settings toggle removes uploads recorded by this iPad for the same SSH account after seven days.
+
+Enable **Sync theme from host** in Settings for each host you want to read. The default paths are `~/.local/state/omarchy/current/theme/colors.toml` and `~/.local/state/omarchy/current/background` (Omarchy 4.6). If those are missing, OPad falls back to the Omarchy 3.x paths under `~/.config/omarchy/current/`. Both are editable; a custom path is used on its own. The app reads them on connect and checks for changes every 30 seconds while the host terminal has focus. Enable **Follow theme while focused** to use that host’s palette and wallpaper temporarily. To remove a cached host theme and turn off syncing, use its Remove button in Settings → Appearance.
+
+### Run Linux GUI apps
+
+Press Option–G or choose **Apps › Linux GUI app…** in the Omarchy Menu to launch a Linux GUI application on your SSH host inside a chromeless **Remote Display** tile. Save recurring presets under `guiApps` in `omarchy-pad.json` (`{ "name", "command", "backend"?, "host"? }`).
+
+On first launch, OPad offers **Review script** and **Install helper** to copy [scripts/host-gui-stream.sh](scripts/host-gui-stream.sh) over SFTP to `~/.local/bin/opad-gui-stream` (mode `0755`). The helper requires no root, no systemd units, and no firewall changes. It auto-detects `selkies-gstreamer`, `kasmvncserver`, `xpra`, or `x11vnc`/`Xvnc` + `websockify` + `noVNC`, starts a per-user virtual display, and reaps idle sessions after 10 minutes or when the app exits.
+
+Every stream binds strictly to `127.0.0.1` on the host and reaches the iPad only through an SSH local port forward bound to `127.0.0.1` on the iPad. OPad refuses non-loopback listeners and closes both the forward and the remote session when the tile closes. Magic Keyboard keys forward as HID codes (including `Escape` and `Cmd`/`Ctrl` chords) while OPad Super (⌥) chords remain intercepted by the window manager; clipboard sync stays off unless enabled per session.
+
+### Mirror desktop notifications (Chrome, X, Slack, Discord)
+
+iPadOS `WKWebView` does not support Service Worker Web Push (`PushManager`), so Web Push-only sites like X.com cannot push directly to a web tile. To mirror notifications from your Omarchy Linux host (Google Chrome, Chromium, Brave, Firefox, Zen, Discord, Slack, or `notify-send`) to OPad over LAN or Tailscale, install [tools/opad-notify-bridge](tools/opad-notify-bridge) on your Linux host:
+
+```sh
+sudo pacman -S python-dbus python-gobject
+install -Dm755 tools/opad-notify-bridge ~/.local/bin/opad-notify-bridge
+mkdir -p ~/.config/systemd/user
+~/.local/bin/opad-notify-bridge --host <ipad-tailscale-ip> --print-service > ~/.config/systemd/user/opad-notify-bridge.service
+systemctl --user daemon-reload && systemctl --user enable --now opad-notify-bridge.service
+```
+
+Enable `"control": { "enabled": true, "allowMeshDrive": true }` (or set a bearer `"token"` and put `OPAD_TOKEN=...` in `~/.config/opad-notify-bridge.env`) in `omarchy-pad.json`. Because it monitors D-Bus `org.freedesktop.Notifications.Notify` directly, it works identically with Omarchy's default Google Chrome or any other Linux browser, and works off the same Wi-Fi over Tailscale while OPad is awake. *(Brave users: enable `brave://settings/privacy` → "Use Google services for push messaging" so sites like X can register Web Push.)*
+
+### Inspect a Web tile
+
+Press Option+I in a Web tile to open its console. Filter by level or text, select a row to copy it, or use Copy with no selection to copy all visible rows. Escape closes the drawer. Each tile retains up to 1,000 entries across navigations, including JavaScript errors and request status and timing. Closing the tile clears its console.
+
+### Use an external display
+
+Connect a USB-C monitor to put workspaces 1–5 on the monitor and 6–9 on the iPad. The workspace shortcuts focus the corresponding display. Option+M switches the keyboard target. Option+Shift+M moves the focused tile to the other display’s current workspace. Pencil stays on the iPad. Each display has its own scratchpad. Unplugging makes all nine workspaces available on iPad and returns the monitor’s tiles to the tablet. Reconnecting restores the monitor layout using the surviving tiles.
+
+## Optional: embedded Tailscale
+
+Builds can embed userspace Tailscale so SSH tiles reach hosts on your private network without a separate VPN app. It is off by default and needs a locally built framework; see [docs/EMBEDDED-TAILSCALE.md](docs/EMBEDDED-TAILSCALE.md).
+
+## License
+
+OPad source is available under the [MIT License](LICENSE). Dependency and theme credits are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

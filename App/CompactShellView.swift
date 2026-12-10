@@ -1,0 +1,269 @@
+import SwiftUI
+
+/// Notch / Dynamic Island–aware compact 28pt Waybar for iPhone & narrow screens.
+/// Displays the Omarchy launcher mark, compact workspaces (1–5 + active), tile counter,
+/// split toggle, Wi-Fi icon, and 24-hour clock using stock Omarchy theme tokens.
+struct CompactWaybar: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject var wifi: Wireless
+    @Binding var compactMode: CompactLayout.Mode
+
+    private var t: Theme { wm.theme }
+
+    private var occupiedSpaces: Set<Int> {
+        Set(wm.desk.spaces.enumerated().compactMap { $0.element.root != nil ? $0.offset : nil })
+    }
+
+    private var shownSpaces: [Int] {
+        CompactLayout.visibleWorkspaces(active: wm.desk.active, occupied: occupiedSpaces)
+    }
+
+    private var currentTiles: [Tile] {
+        wm.desk.current.root?.tiles ?? []
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button { wm.run("Command palette") } label: {
+                StockAppearance.launcher
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 15, height: 15)
+                    .frame(width: 28, height: ShellGeometry.waybarHeight)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Open commands")
+
+            HStack(spacing: 2) {
+                ForEach(shownSpaces, id: \.self) { index in
+                    let active = wm.desk.active == index
+                    let urgent = wm.urgent.contains(index)
+                    let occupied = wm.desk.spaces[index].root != nil
+                    Button { wm.run("ws\(index + 1)") } label: {
+                        VStack(spacing: 1) {
+                            Text("\(index + 1)")
+                                .font(StockAppearance.font(size: 11, weight: active ? .semibold : .regular))
+                            if active {
+                                Rectangle().frame(width: 9, height: 2)
+                            } else if urgent {
+                                Circle().fill(Color(t.bg)).frame(width: 4, height: 4)
+                            } else if occupied {
+                                Circle().frame(width: 3, height: 3)
+                            }
+                        }
+                        .foregroundStyle(Color(urgent ? t.bg : active ? t.accent : occupied ? t.fg : t.fgMuted))
+                        .frame(width: 24, height: ShellGeometry.waybarHeight)
+                        .background(Color(urgent ? t.accent : t.surface))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(BarInstantPressStyle())
+                    .accessibilityLabel("Workspace \(index + 1)")
+                    .accessibilityValue(active ? "Active" : urgent ? "Urgent" : "Inactive")
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if !wm.notice.isEmpty {
+                Text(wm.notice)
+                    .foregroundStyle(Color(t.warn))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if let tile = wm.currentTile {
+                Button { wm.run("cycle-next") } label: {
+                    HStack(spacing: 4) {
+                        Text(wm.context(for: tile).title)
+                            .foregroundStyle(Color(t.fg))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let counter = CompactLayout.tileCounter(tiles: currentTiles, focus: wm.desk.current.focus) {
+                            Text(counter)
+                                .foregroundStyle(Color(t.accent))
+                        }
+                    }
+                }
+                .accessibilityLabel("Cycle tile")
+            }
+
+            if currentTiles.count >= 2 {
+                Button {
+                    compactMode = compactMode == .monocle ? .splitVertical : .monocle
+                } label: {
+                    Image(systemName: compactMode == .monocle ? "rectangle.split.1x2" : "rectangle")
+                        .foregroundStyle(Color(compactMode == .splitVertical ? t.accent : t.fgMuted))
+                        .frame(width: 24, height: ShellGeometry.waybarHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(compactMode == .monocle ? "Split vertically" : "Monocle layout")
+            }
+
+            HStack(spacing: 6) {
+                Button { wm.run("Wi-Fi") } label: {
+                    Image(systemName: wifi.symbol)
+                        .foregroundStyle(Color(wifi.linkState == .online ? t.ok : wifi.linkState == .limited ? t.warn : t.err))
+                }
+                .accessibilityLabel("Wi-Fi")
+
+                TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 60)) { time in
+                    Text(Waybar.shortClock.string(from: time.date))
+                        .foregroundStyle(Color(t.fg))
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: ShellGeometry.waybarHeight)
+        .background(Color(t.surface))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color(t.borderInactive)).frame(height: 1)
+        }
+        .font(StockAppearance.font(size: 11, weight: .regular))
+        .buttonStyle(.plain)
+    }
+}
+
+/// Thumb-ergonomic quick-key strip for Compact iPhone Mode anchored above the home indicator
+/// or software keyboard whenever no hardware keyboard is connected.
+struct CompactQuickKeys: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject private var keyboard = KeyboardPresence.shared
+    @State private var control = false
+    @State private var option = false
+    private let inputs = Notification.Name("opad.quickTerminalInput")
+
+    private var t: Theme { wm.theme }
+
+    private struct KeySpec: Identifiable {
+        let id: String
+        let label: String
+        let bytes: (Bool, Bool) -> Data
+        let direction: Direction?
+        let isEscape: Bool
+    }
+
+    private var keys: [KeySpec] {
+        [
+            KeySpec(id: "esc", label: "ESC", bytes: { _, opt in Data(opt ? [0x1b, 0x1b] : [0x1b]) }, direction: nil, isEscape: true),
+            KeySpec(id: "tab", label: "TAB", bytes: { _, opt in Data(opt ? [0x1b, 0x09] : [0x09]) }, direction: nil, isEscape: false),
+            KeySpec(id: "left", label: "←", bytes: { c, o in Self.arrowBytes("D", control: c, option: o) }, direction: .left, isEscape: false),
+            KeySpec(id: "down", label: "↓", bytes: { c, o in Self.arrowBytes("B", control: c, option: o) }, direction: .down, isEscape: false),
+            KeySpec(id: "up", label: "↑", bytes: { c, o in Self.arrowBytes("A", control: c, option: o) }, direction: .up, isEscape: false),
+            KeySpec(id: "right", label: "→", bytes: { c, o in Self.arrowBytes("C", control: c, option: o) }, direction: .right, isEscape: false),
+            KeySpec(id: "pipe", label: "|", bytes: { _, _ in Data("|".utf8) }, direction: nil, isEscape: false),
+            KeySpec(id: "tilde", label: "~", bytes: { _, _ in Data("~".utf8) }, direction: nil, isEscape: false),
+            KeySpec(id: "slash", label: "/", bytes: { _, _ in Data("/".utf8) }, direction: nil, isEscape: false)
+        ]
+    }
+
+    var body: some View {
+        if !keyboard.attached {
+            HStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        keyButton(keys[0])
+                        keyButton(keys[1])
+                        modifierButton("CTRL", active: control) { control.toggle() }
+                        modifierButton("OPT", active: option) { option.toggle() }
+                        ForEach(keys.dropFirst(2)) { spec in
+                            keyButton(spec)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                Menu {
+                    Section("Workspace") {
+                        Button("Command palette") { runAction("Command palette") }
+                        Button("Omarchy Menu") { runAction("Omarchy Menu") }
+                        Button("New terminal") { runAction("terminal") }
+                        Button("New notes") { runAction("notes") }
+                        Button("New browser") { runAction("web") }
+                        Button("New sketch") { runAction("pencil") }
+                        Button("Linux GUI app") { runAction("gui-app") }
+                        Button("True fullscreen") { runAction("fullscreen") }
+                        Button("Close tile") { runAction("close") }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 36, height: CompactLayout.quickKeysHeight)
+                        .foregroundStyle(Color(t.accent))
+                        .background(Color(t.surface))
+                }
+                .accessibilityLabel("Quick commands")
+            }
+            .frame(height: CompactLayout.quickKeysHeight)
+            .background(Color(t.surface))
+            .overlay(alignment: .top) {
+                Rectangle().fill(Color(t.borderInactive)).frame(height: ShellGeometry.borderWidth)
+            }
+            .font(StockAppearance.font(size: 11, weight: .medium))
+            .foregroundStyle(Color(t.fg))
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("compact-quick-keys")
+            .onChange(of: wm.currentTile?.id) { resetModifiers() }
+            .onChange(of: wm.panel) { resetModifiers() }
+        }
+    }
+
+    private func keyButton(_ spec: KeySpec) -> some View {
+        Button { trigger(spec) } label: {
+            Text(spec.label)
+                .frame(minWidth: 34, minHeight: 32)
+                .padding(.horizontal, 4)
+                .background(Color(t.bg))
+                .overlay {
+                    Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1)
+                }
+        }
+        .accessibilityLabel(spec.direction?.rawValue.capitalized ?? spec.label)
+    }
+
+    private func modifierButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .frame(minWidth: 38, minHeight: 32)
+                .padding(.horizontal, 4)
+                .foregroundStyle(Color(active ? t.bg : t.fg))
+                .background(Color(active ? t.accent : t.bg))
+                .overlay {
+                    Rectangle().strokeBorder(Color(active ? t.accent : t.borderInactive), lineWidth: 1)
+                }
+        }
+        .accessibilityValue(active ? "On for next key" : "Off")
+    }
+
+    private func resetModifiers() { control = false; option = false }
+
+    private func runAction(_ action: String) {
+        resetModifiers()
+        wm.run(action)
+    }
+
+    private func trigger(_ spec: KeySpec) {
+        defer { resetModifiers() }
+        if wm.panel != nil {
+            if spec.isEscape { wm.run("escape") }
+            else if spec.direction == .up { wm.run("modal-up") }
+            else if spec.direction == .down || spec.id == "tab" { wm.run("modal-down") }
+            return
+        }
+        if let dir = spec.direction, option && !control {
+            wm.run(dir.rawValue)
+            return
+        }
+        if let tile = wm.currentTile, tile.kind == .terminal {
+            let payload = spec.bytes(control, option)
+            NotificationCenter.default.post(name: inputs, object: tile.id, userInfo: ["data": payload])
+        } else if spec.isEscape {
+            if wm.desk.current.isFullscreen { wm.run("fullscreen") }
+            else if wm.currentTile?.kind == .web { wm.run("web-escape") }
+        } else if let dir = spec.direction {
+            wm.run(dir == .left || dir == .up ? "cycle-prev" : "cycle-next")
+        }
+    }
+
+    private static func arrowBytes(_ final: String, control: Bool, option: Bool) -> Data {
+        let modifier = 1 + (control ? 4 : 0) + (option ? 2 : 0)
+        let prefix = modifier == 1 ? "\u{1b}[" : "\u{1b}[1;\(modifier)"
+        return Data((prefix + final).utf8)
+    }
+}

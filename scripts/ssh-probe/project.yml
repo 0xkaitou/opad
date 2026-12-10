@@ -1,0 +1,45 @@
+name: SSHProbe
+options:
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  SWIFT_VERSION: "5.0"
+  GENERATE_INFOPLIST_FILE: YES
+  TARGETED_DEVICE_FAMILY: "2"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.4
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel
+    exactVersion: 0.9.2
+targets:
+  SSHProbe:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - {path: Themes, type: folder, buildPhase: resources}
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.sshprobe
+      INFOPLIST_FILE: ProbeInfo.plist
+    dependencies:
+      - package: SwiftTerm
+      - package: Citadel
+  SSHProbeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - path: Fixtures
+        buildPhase: resources
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.sshprobe.tests
+    dependencies:
+      - target: SSHProbe
+schemes:
+  SSHProbe:
+    build:
+      targets: { SSHProbe: all }
+    test:
+      targets: [SSHProbeTests]

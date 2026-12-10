@@ -1,0 +1,11 @@
+name: public-clean
+on: [push, pull_request]
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No personal-build code in the public tree
+        run: scripts/verify-public-clean.sh .
+      - name: Nerd Font icons drawn safely
+        run: python3 scripts/check-nerd-icons.py

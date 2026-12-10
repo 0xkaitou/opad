@@ -1,0 +1,93 @@
+name: OPad
+options:
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  OPAD_MANAGED_WIFI: "NO"
+  OPAD_WIFI_ENTITLEMENTS_YES: App/OPad.entitlements
+  OPAD_WIFI_ENTITLEMENTS_NO: ""
+  OPAD_WIFI_SWIFT_FLAG_YES: "-DOPAD_MANAGED_WIFI"
+  OPAD_TSNET: "NO"
+  "OPAD_TSNET_SLICE[sdk=iphoneos*]": "ios-arm64"
+  "OPAD_TSNET_SLICE[sdk=iphonesimulator*]": "ios-arm64-simulator"
+  OPAD_TSNET_SWIFT_FLAG_YES: "-DOPAD_TSNET -I$(PROJECT_DIR)/Vendor/libtailscale.xcframework/$(OPAD_TSNET_SLICE)/Headers"
+  OPAD_TSNET_LDFLAGS_YES: "-L$(PROJECT_DIR)/Vendor/libtailscale.xcframework/$(OPAD_TSNET_SLICE) -ltailscale -lresolv"
+  OTHER_SWIFT_FLAGS: "$(inherited) $(OPAD_WIFI_SWIFT_FLAG_$(OPAD_MANAGED_WIFI)) $(OPAD_TSNET_SWIFT_FLAG_$(OPAD_TSNET))"
+  OTHER_LDFLAGS: "$(inherited) $(OPAD_TSNET_LDFLAGS_$(OPAD_TSNET))"
+  SWIFT_VERSION: "5.0"
+  TARGETED_DEVICE_FAMILY: "1,2"
+  GENERATE_INFOPLIST_FILE: YES
+  MARKETING_VERSION: "0.1.0"
+  CURRENT_PROJECT_VERSION: "1"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.4
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel
+    exactVersion: 0.9.2
+targets:
+  OPad:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Core
+      - {path: Resources/Themes, type: folder, buildPhase: resources}
+      - {path: Resources/Catalog, type: folder, buildPhase: resources}
+      - Resources/Stock.xcassets
+      - {path: Resources/AppIcons, buildPhase: resources}
+      - {path: Resources/Wallpapers, type: folder, buildPhase: resources}
+      - {path: Resources/Fonts, type: folder, buildPhase: resources}
+      - {path: Resources/Licenses, type: folder, buildPhase: resources}
+      - {path: Resources/Games, type: folder, buildPhase: resources}
+      - {path: scripts/host-gui-stream.sh, buildPhase: resources}
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      INFOPLIST_KEY_CFBundleDisplayName: OPad
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      INFOPLIST_FILE: App/Info.plist
+      CODE_SIGN_ENTITLEMENTS: "$(OPAD_WIFI_ENTITLEMENTS_$(OPAD_MANAGED_WIFI))"
+    dependencies:
+      - package: SwiftTerm
+      - package: Citadel
+  CoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - App/KeyboardBindings.swift
+      - Core
+      - {path: Resources/Themes, type: folder, buildPhase: resources}
+      - {path: Resources/Catalog, type: folder, buildPhase: resources}
+      - {path: Resources/Wallpapers, type: folder, buildPhase: resources}
+      - {path: Resources/Games, type: folder, buildPhase: resources}
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.coretests
+  ShellIntegrationTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [AppTests]
+    dependencies:
+      - target: OPad
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.integrationtests
+      TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OPad.app/OPad"
+      BUNDLE_LOADER: "$(TEST_HOST)"
+  ShellUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: OPad
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.omarchypad.uitests
+schemes:
+  OPad:
+    build:
+      targets:
+        OPad: all
+    test:
+      targets: [CoreTests, ShellIntegrationTests, ShellUITests]

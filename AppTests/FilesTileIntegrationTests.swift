@@ -1,0 +1,180 @@
+import XCTest
+import SwiftUI
+import UIKit
+@testable import OPad
+
+/// The Files tile through the real app types: the shell opens it, the controller switches views, splits, previews and
+/// creates / renames / deletes / restores local files in a scratch Documents folder.
+@MainActor final class FilesTileIntegrationTests: XCTestCase {
+    private var dir: URL!
+    private var docs: URL!
+    private var defaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("files-app-" + UUID().uuidString, isDirectory: true)
+        docs = dir.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        defaults = UserDefaults(suiteName: "files-app-" + UUID().uuidString)
+    }
+
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
+
+    private func until(_ what: String, timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > end { XCTFail("timed out waiting for \(what)"); return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func write(_ name: String, _ text: String = "x") throws -> URL {
+        let url = docs.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
+        return url
+    }
+
+    private func loaded() async throws -> FilesController {
+        let files = FilesController(documents: docs, defaults: defaults)
+        files.reload(0)
+        try await until("the first listing") { !files.panes[0].loading && files.panes[0].error == nil && !files.panes[0].items.isEmpty }
+        return files
+    }
+
+    func testShellOpensFilesFromItsChordMenuGridAndDock() throws {
+        let wm = WindowManager(storage: dir)
+        XCTAssertEqual(BindingKey.all.first { $0.action == "files" }?.flags, [.alternate, .shift])
+        XCTAssertEqual(BindingKey.all.filter { $0.code == .keyboardF && $0.flags == [.alternate, .shift] }.count, 1, "⌥⇧F is free for Files")
+        wm.run("files")
+        XCTAssertEqual(wm.currentTile?.kind, .files)
+        AppGridRunner.run(.openFiles, wm: wm)
+        XCTAssertEqual(wm.desk.current.root?.tiles.filter { $0.kind == .files }.count, 2)
+        XCTAssertTrue(DockModel.defaultPinned.contains("files"))
+        XCTAssertEqual(TileKind(rawValue: "files"), .files)
+        XCTAssertEqual(KeybindingsCatalog.entries(leader: .option).first { $0.action == "files" }?.title, "Files")
+        XCTAssertEqual(KeybindingsCatalog.category(for: "files"), .launchersApps)
+        XCTAssertTrue(ShellPanel.verbs.contains { $0.action == "files" && $0.hint == "⌥ ⇧ F" })
+        let ctx = OmarchyMenuContext(webApps: [], tuiApps: [], themes: [], activeThemeID: "builtin:tokyo-night", showsHeaders: true,
+                                     animationsEnabled: true, barHidden: false, telemetryEnabled: false, waybarImportEnabled: false,
+                                     scratchpadVisible: false, monocleActive: false, followFocus: false, fontFamily: .menlo,
+                                     fontSizeDelta: 1, leader: .option, activeHostName: nil, customWidgets: [], extensions: nil)
+        let apps = OmarchyMenuCatalog.buildRoot(context: ctx).children?.first { $0.id == "root.apps" }
+        let item = apps?.children?.first { $0.id == "apps.files" }
+        XCTAssertEqual(item?.label, "Files")
+        guard case .openFiles? = item?.action else { return XCTFail("Files runs the files action") }
+    }
+
+    func testTileRendersInTheTheme() throws {
+        let wm = WindowManager(storage: dir)
+        let id = try XCTUnwrap(wm.open(.files))
+        let tile = try XCTUnwrap(wm.desk.current.root?.tiles.first { $0.id == id })
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let host = UIHostingController(rootView: FilesTile(wm: wm, tile: tile, focused: true).frame(width: 1000, height: 700))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        XCTAssertNotNil(host.view)
+        window.isHidden = true
+    }
+
+    func testViewSwitchingAndSplitPane() async throws {
+        _ = try write("a.txt")
+        let files = try await loaded()
+        XCTAssertEqual(files.panes[0].mode, .columns, "opens in Columns, as Folio")
+        XCTAssertTrue(files.handle(FilesKey(key: .char("2"), modifiers: .command)))
+        XCTAssertEqual(files.panes[0].mode, .list)
+        XCTAssertTrue(files.handle(FilesKey(key: .char("3"), modifiers: .control)))
+        XCTAssertEqual(files.panes[0].mode, .grid)
+        XCTAssertTrue(files.handle(FilesKey(key: .char("n"), modifiers: [.control, .option])))
+        XCTAssertEqual(files.panes.count, 2)
+        XCTAssertEqual(files.active, 1)
+        XCTAssertTrue(files.handle(FilesKey(key: .tab)))
+        XCTAssertEqual(files.focus, .sidebar)
+        XCTAssertTrue(files.handle(FilesKey(key: .char("n"), modifiers: [.control, .option])))
+        XCTAssertEqual(files.panes.count, 1)
+    }
+
+    func testPreviewTextAndZip() async throws {
+        _ = try write("readme.md", "# Hello files")
+        let files = try await loaded()
+        let item = try XCTUnwrap(files.panes[0].items.first { $0.name == "readme.md" })
+        files.select(0, item.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .space)))
+        try await until("the text preview") { if case .text = files.preview?.content { return true }; return false }
+        guard case .text(let text)? = files.preview?.content else { return XCTFail() }
+        XCTAssertEqual(text, "# Hello files")
+        XCTAssertTrue(files.handle(FilesKey(key: .space)))
+        XCTAssertNil(files.preview, "Space again closes it")
+    }
+
+    func testCreateRenameDeleteRestoreLocally() async throws {
+        let file = try write("draft.txt", "words")
+        let files = try await loaded()
+        // Cmd+Shift+N: a folder named "New Folder", straight into rename.
+        XCTAssertTrue(files.handle(FilesKey(key: .char("N"), modifiers: [.command, .shift])))
+        try await until("the new folder") { FileManager.default.fileExists(atPath: docs.appendingPathComponent("New Folder").path) }
+        try await until("rename to open") { if case .rename = files.field { return true }; return false }
+        files.fieldText = "Projects"
+        files.submitRename()
+        try await until("the rename") { FileManager.default.fileExists(atPath: docs.appendingPathComponent("Projects").path) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: docs.appendingPathComponent("New Folder").path))
+        // F2 onto a taken name never overwrites.
+        try await until("the listing") { files.panes[0].items.contains { $0.name == "Projects" } }
+        let draft = try XCTUnwrap(files.panes[0].items.first { $0.name == "draft.txt" })
+        files.select(0, draft.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .f2)))
+        files.fieldText = "Projects"
+        files.submitRename()
+        try await until("the refusal") { files.status.contains("already exists") }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "words")
+        // Delete moves to the Trash; Restore puts it back.
+        files.select(0, draft.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .delete)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(files.trash.entries().map(\.name), ["draft.txt"])
+        files.go(0, .trash)
+        try await until("the Trash listing") { files.panes[0].items.contains { $0.name == "draft.txt" } }
+        let trashed = try XCTUnwrap(files.panes[0].items.first)
+        XCTAssertEqual(files.actions(for: trashed, in: 0).contains(.restore), true)
+        files.perform(.restore, on: trashed, in: 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), files.status + " / " + trashed.path)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "words")
+    }
+
+    func testCopyPasteNeverOverwrites() async throws {
+        _ = try write("a.txt", "one")
+        let files = try await loaded()
+        let a = try XCTUnwrap(files.panes[0].items.first { $0.name == "a.txt" })
+        files.select(0, a.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .char("c"), modifiers: .command)))
+        XCTAssertTrue(files.handle(FilesKey(key: .char("v"), modifiers: .command)))
+        try await until("the copy") { FileManager.default.fileExists(atPath: docs.appendingPathComponent("a (2).txt").path) }
+        XCTAssertEqual(try String(contentsOf: docs.appendingPathComponent("a.txt"), encoding: .utf8), "one")
+        XCTAssertEqual(files.clipboard.items.map(\.name), ["a.txt"], "files go by path in the tile's own clipboard")
+        XCTAssertFalse(files.clipboard.cut)
+    }
+
+    func testPinsAndShortcutsSheet() async throws {
+        _ = try write("Work/plan.md")
+        let files = try await loaded()
+        let work = try XCTUnwrap(files.panes[0].items.first { $0.name == "Work" })
+        files.select(0, work.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .char("p"), modifiers: .command)))
+        XCTAssertEqual(PinnedFolders.load(defaults).map(\.name), ["Work"])
+        XCTAssertTrue(files.sidebar.contains { $0.section == "Pinned" && $0.title == "Work" })
+        XCTAssertTrue(files.handle(FilesKey(key: .char("?"), modifiers: .shift)))
+        XCTAssertTrue(files.shortcuts)
+        XCTAssertTrue(files.handle(FilesKey(key: .escape)))
+        XCTAssertFalse(files.shortcuts)
+        // Option+Enter opens the action menu with Folio's entries.
+        files.select(0, work.path)
+        XCTAssertTrue(files.handle(FilesKey(key: .enter, modifiers: .option)))
+        XCTAssertEqual(files.menu?.name, "Work")
+        let titles = files.actions(for: work, in: 0).map { files.title($0, for: work, in: 0) }
+        XCTAssertTrue(titles.contains("Rename"))
+        XCTAssertTrue(titles.contains("Duplicate"))
+        XCTAssertTrue(titles.contains { $0.hasPrefix("Unpin") || $0.hasPrefix("Pin") })
+    }
+}

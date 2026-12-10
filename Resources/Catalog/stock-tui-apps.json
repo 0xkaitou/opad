@@ -1,0 +1,10 @@
+[
+  { "name": "Activity Monitor", "command": "btop" },
+  { "name": "Neovim", "command": "nvim" },
+  { "name": "Lazygit", "command": "lazygit" },
+  { "name": "Lazydocker", "command": "lazydocker" },
+  { "name": "Yazi", "command": "yazi" },
+  { "name": "Fastfetch", "command": "fastfetch $(c=$(stty size 2>/dev/null | cut -d' ' -f2); c=${c:-80}; if [ \"$c\" -ge 116 ]; then :; elif [ \"$c\" -ge 72 ]; then echo --logo arch_small --logo-type builtin --logo-padding-top 2 --logo-padding-left 2 --logo-padding-right 2; else echo --logo none; fi) && printf '\\nPress Enter to close…' && read -r _" },
+  { "name": "htop", "command": "htop" },
+  { "name": "k9s", "command": "k9s" }
+]

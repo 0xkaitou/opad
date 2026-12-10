@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""opad-ctl: drive OPad's local HTTP control API from a shell. Python 3 standard library only.
+
+The target is http://127.0.0.1:8491 unless OPAD_URL or --host says otherwise (--host takes a host, host:port
+or a full URL). A bearer token comes from --token or OPAD_TOKEN; without one the device must allow keyless
+access for this peer (control.allowMeshReadOnly for state and screenshots, control.allowMeshDrive for the rest).
+
+  opad-ctl state                          the shell as JSON (workspaces, windows, hosts, apps, bar, dock)
+  opad-ctl screenshot [-o FILE] [--workspace N] [--format png|jpeg] [--max-width N]
+  opad-ctl content [ID]                   a tile's text, terminal lines, files or note (default: focused tile)
+  opad-ctl workspace N
+  opad-ctl open KIND [--url U] [--private] [--name NAME] [--host-name HOST] [--path P] [--workspace N]
+  opad-ctl focus ID
+  opad-ctl close [ID]
+  opad-ctl float [ID] [--on|--off]        no flag toggles
+  opad-ctl web ACTION [--id ID] [--url U] [--selector S] [--text T] [--value V]
+                                          ACTION: navigate back forward reload click fill read
+  opad-ctl reload-config
+  opad-ctl toast TEXT [--duration SECONDS]
+  opad-ctl bar-widget OP ID [--glyph G] [--text T] [--tint TINT] [--hidden|--visible] [--tooltip T]
+                            [--action A] [--zone ZONE]
+                                          OP: register update remove. ZONE: left centerBegin center centerEnd right
+                                          (none: the indicator cluster). TINT: fg muted accent ok warn err
+  opad-ctl notify SUMMARY [BODY] [--app A] [--urgency low|normal|critical] [--sticky] [--transient]
+                                 [--timeout MS] [--replaces ID] [--group KEY] [--glyph G]
+                                          like notify-send: apps are held under Do Not Disturb and fullscreen;
+                                          --app omarchy-action, or notify-send at critical, gets through
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_URL = "http://127.0.0.1:8491"
+
+
+def base_url(host):
+    raw = (host or os.environ.get("OPAD_URL") or DEFAULT_URL).strip()
+    if "://" not in raw:
+        raw = "http://" + raw
+    split = urllib.parse.urlsplit(raw)
+    netloc = split.netloc
+    if split.port is None:
+        netloc += ":8491"
+    return urllib.parse.urlunsplit((split.scheme, netloc, split.path.rstrip("/"), "", ""))
+
+
+def target(args):
+    """The base URL, or a clean exit 2 for one urllib cannot use (a space, a bad port) instead of a traceback."""
+    raw = args.host or os.environ.get("OPAD_URL") or DEFAULT_URL
+    try:
+        url = base_url(args.host)
+        split = urllib.parse.urlsplit(url)
+        if split.scheme not in ("http", "https") or not split.hostname or any(c.isspace() or ord(c) < 32 for c in url):
+            raise ValueError(raw)
+        return url
+    except ValueError:
+        sys.stderr.write("opad-ctl: bad target %r: use a host, host:port or http(s)://host:port\n" % raw)
+        sys.exit(2)
+
+
+def request(args, method, path, body=None, query=None, raw=False):
+    base = target(args)
+    url = base + path
+    if query:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+    data = None
+    headers = {"Accept": "application/json"}
+    token = args.token or os.environ.get("OPAD_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if body is not None:
+        data = json.dumps({k: v for k, v in body.items() if v is not None}).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            payload = resp.read()
+            return resp.status, payload if raw else decode(payload)
+    except urllib.error.HTTPError as err:
+        return err.code, decode(err.read())
+    except (urllib.error.URLError, OSError) as err:
+        sys.stderr.write("opad-ctl: cannot reach %s: %s\n" % (base, getattr(err, "reason", err)))
+        sys.exit(2)
+
+
+def decode(payload):
+    try:
+        return json.loads(payload.decode() or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return {"raw": payload[:200].decode(errors="replace")}
+
+
+def show(status, body):
+    print(json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False))
+    return 0 if 200 <= status < 300 else 1
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="opad-ctl", description="Drive OPad's control API.",
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[-1])
+    p.add_argument("--host", help="host, host:port or URL (default $OPAD_URL or %s)" % DEFAULT_URL)
+    p.add_argument("--token", help="bearer token (default $OPAD_TOKEN)")
+    p.add_argument("--timeout", type=float, default=20)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("state")
+    s = sub.add_parser("screenshot")
+    s.add_argument("-o", "--output", default="opad-screen.png")
+    s.add_argument("--workspace", type=int)
+    s.add_argument("--format", choices=["png", "jpeg"])
+    s.add_argument("--max-width", type=int)
+    s = sub.add_parser("content"); s.add_argument("id", nargs="?")
+    s = sub.add_parser("workspace"); s.add_argument("n", type=int)
+    s = sub.add_parser("open")
+    s.add_argument("kind", choices=["browser", "webapp", "terminal", "files", "notes", "calc", "calculator", "viewer"])
+    s.add_argument("--url"); s.add_argument("--private", action="store_true"); s.add_argument("--name")
+    s.add_argument("--host-name", dest="host_name", help="terminal host from the config"); s.add_argument("--path")
+    s.add_argument("--workspace", type=int)
+    s = sub.add_parser("focus"); s.add_argument("id")
+    s = sub.add_parser("close"); s.add_argument("id", nargs="?")
+    s = sub.add_parser("float"); s.add_argument("id", nargs="?")
+    g = s.add_mutually_exclusive_group(); g.add_argument("--on", action="store_true"); g.add_argument("--off", action="store_true")
+    s = sub.add_parser("web")
+    s.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read"])
+    s.add_argument("--id"); s.add_argument("--url"); s.add_argument("--selector"); s.add_argument("--text"); s.add_argument("--value")
+    sub.add_parser("reload-config")
+    s = sub.add_parser("toast"); s.add_argument("text"); s.add_argument("--duration", type=float)
+    s = sub.add_parser("bar-widget")
+    s.add_argument("op", choices=["register", "update", "remove"]); s.add_argument("id")
+    s.add_argument("--glyph"); s.add_argument("--text"); s.add_argument("--tint"); s.add_argument("--tooltip")
+    s.add_argument("--action"); s.add_argument("--zone", choices=["left", "centerBegin", "center", "centerEnd", "right"])
+    g = s.add_mutually_exclusive_group(); g.add_argument("--hidden", action="store_true"); g.add_argument("--visible", action="store_true")
+    s = sub.add_parser("notify"); s.add_argument("summary"); s.add_argument("body", nargs="?")
+    s.add_argument("--app"); s.add_argument("--urgency", choices=["low", "normal", "critical"])
+    s.add_argument("--sticky", action="store_true"); s.add_argument("--transient", action="store_true")
+    s.add_argument("--timeout", type=int); s.add_argument("--replaces"); s.add_argument("--group"); s.add_argument("--glyph")
+    args = p.parse_args(argv)
+
+    c = args.cmd
+    if c == "state":
+        return show(*request(args, "GET", "/v1/state"))
+    if c == "screenshot":
+        status, body = request(args, "GET", "/v1/screenshot", raw=True,
+                               query={"workspace": args.workspace, "format": args.format, "max_width": args.max_width})
+        if status != 200:
+            return show(status, decode(body))
+        with open(args.output, "wb") as f:
+            f.write(body)
+        print(args.output)
+        return 0
+    if c == "content":
+        return show(*request(args, "GET", "/v1/tile/content", query={"id": args.id}))
+    if c == "workspace":
+        return show(*request(args, "POST", "/v1/workspace", {"workspace": args.n}))
+    if c == "open":
+        return show(*request(args, "POST", "/v1/tile/open", {
+            "kind": args.kind, "url": args.url, "private": True if args.private else None, "name": args.name,
+            "host": args.host_name, "path": args.path, "workspace": args.workspace}))
+    if c == "focus":
+        return show(*request(args, "POST", "/v1/tile/focus", {"id": args.id}))
+    if c == "close":
+        return show(*request(args, "POST", "/v1/tile/close", {"id": args.id}))
+    if c == "float":
+        body = {"id": args.id}
+        if args.on or args.off:
+            body["floating"] = bool(args.on)
+        else:
+            body["toggleFloat"] = True
+        return show(*request(args, "POST", "/v1/tile/layout", body))
+    if c == "web":
+        return show(*request(args, "POST", "/v1/web", {
+            "action": args.action, "id": args.id, "url": args.url, "selector": args.selector,
+            "text": args.text, "value": args.value}))
+    if c == "reload-config":
+        return show(*request(args, "POST", "/v1/config/reload", {}))
+    if c == "toast":
+        return show(*request(args, "POST", "/v1/toast", {"text": args.text, "duration": args.duration}))
+    if c == "bar-widget":
+        visible = False if args.hidden else True if args.visible else None
+        return show(*request(args, "POST", "/v1/bar/widget", {
+            "op": args.op, "id": args.id, "glyph": args.glyph, "text": args.text, "tint": args.tint,
+            "visible": visible, "tooltip": args.tooltip, "action": args.action, "zone": args.zone}))
+    if c == "notify":
+        return show(*request(args, "POST", "/v1/notify", {
+            "summary": args.summary, "body": args.body, "app": args.app, "urgency": args.urgency,
+            "sticky": True if args.sticky else None, "transient": True if args.transient else None,
+            "timeout": args.timeout, "replacesId": args.replaces, "groupKey": args.group, "glyph": args.glyph}))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

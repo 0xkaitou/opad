@@ -1,0 +1,653 @@
+import AVFoundation
+import SwiftTerm
+import UIKit
+import WebKit
+import XCTest
+@testable import OPad
+
+/// Held Delete and the arrows repeat at Omarchy's pace (250 ms, then 40 a second) in Notes and other native fields,
+/// pages, terminals and streamed apps, and the repeat always stops: key-up, focus loss, a workspace switch, the lock,
+/// the app resigning active. Dictated text is spaced on every surface: one space before it after a word, one after it.
+@MainActor final class KeyRepeatDictationTests: XCTestCase {
+    private var dir: URL!
+    override func setUp() async throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: dir) }
+
+    private func wait(_ seconds: Double) async { try? await Task.sleep(for: .milliseconds(Int(seconds * 1000))) }
+
+    /// A shell window holding one Notes editor with the keys, over a desk whose focused tile is a note.
+    private func notes(_ text: String) throws -> (WindowManager, ShellWindow, NotesEditorView, () -> Void) {
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        _ = try XCTUnwrap(wm.open(.notes))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = ShellWindow(windowScene: scene)
+        window.manager = wm
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        wm.sceneWindow = window
+        let editor = NotesEditorView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), textContainer: nil)
+        window.rootViewController?.view.addSubview(editor)
+        editor.text = text
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+        return (wm, window, editor, { window.keyRepeater.cancel(); window.isHidden = true; previous?.makeKey() })
+    }
+
+    // MARK: Key repeat
+
+    func testHeldBackspaceDeletesInNotesAtOmarchysPaceAndStopsOnKeyUp() async throws {
+        let text = String(repeating: "abcdefghij", count: 10)
+        let (wm, window, editor, done) = try notes(text)
+        defer { done() }
+        let driver = window.keyRepeater
+        XCTAssertTrue(driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window))
+        XCTAssertTrue(driver.active)
+        await wait(0.30)
+        XCTAssertEqual(editor.text.count, 100, "nothing before the 380 ms stickiness delay (the press itself went to UIKit)")
+        await wait(0.45)  // 0.75 s held: 1 + (0.37 / 0.0333) ≈ 12 repeats
+        let deleted = 100 - editor.text.count
+        XCTAssertTrue((7...16).contains(deleted), "≈12 repeats in 0.75 s at 30 Hz after 380 ms delay, got \(deleted)")
+        XCTAssertEqual(driver.fired, deleted)
+        driver.cancel()  // the key-up
+        let after = editor.text.count
+        await wait(0.3)
+        XCTAssertEqual(editor.text.count, after, "nothing after key-up")
+        XCTAssertFalse(driver.active)
+        XCTAssertTrue(text.hasPrefix(editor.text), "it deleted from the caret back")
+    }
+
+    func testConfiguredRateIsUsed() async throws {
+        let (wm, window, editor, done) = try notes(String(repeating: "x", count: 60))
+        defer { done() }
+        wm.config.keyboard = KeyboardConfig(repeatDelayMs: 100, repeatRateHz: 10)
+        window.keyRepeater.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+        await wait(0.52)  // 1 + 0.42 / 0.1 ≈ 5
+        let deleted = 60 - editor.text.count
+        XCTAssertTrue((3...7).contains(deleted), "≈5 at 10 Hz after 100 ms, got \(deleted)")
+    }
+
+    func testForwardDeleteAndArrowsInNotes() async throws {
+        let (wm, window, editor, done) = try notes("0123456789")
+        defer { done() }
+        editor.selectedRange = NSRange(location: 2, length: 0)
+        window.keyRepeater.begin(.forwardDelete, code: .keyboardDeleteForward, destination: wm, window: window)
+        await wait(0.48)
+        window.keyRepeater.cancel()
+        XCTAssertTrue(editor.text.hasPrefix("01"), "forward delete keeps what is left of the caret")
+        XCTAssertLessThan(editor.text.count, 10)
+        XCTAssertEqual(editor.selectedRange.location, 2)
+
+        editor.text = "0123456789"
+        editor.selectedRange = NSRange(location: 10, length: 0)
+        window.keyRepeater.begin(.left, code: .keyboardLeftArrow, flags: .shift, destination: wm, window: window)
+        await wait(0.48)
+        window.keyRepeater.cancel()
+        XCTAssertEqual(editor.text, "0123456789", "arrows never edit")
+        XCTAssertGreaterThan(editor.selectedRange.length, 0, "Shift+← extends the selection")
+        XCTAssertEqual(NSMaxRange(editor.selectedRange), 10)
+    }
+
+    func testRepeatStopsOnFocusLoss() async throws {
+        let (wm, window, editor, done) = try notes(String(repeating: "y", count: 80))
+        defer { done() }
+        window.keyRepeater.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+        await wait(0.42)
+        editor.resignFirstResponder()
+        await wait(0.06)
+        XCTAssertFalse(window.keyRepeater.active, "the field lost the keys")
+        let count = editor.text.count
+        await wait(0.25)
+        XCTAssertEqual(editor.text.count, count)
+    }
+
+    func testRepeatStopsOnWorkspaceSwitch() async throws {
+        let (wm, window, editor, done) = try notes(String(repeating: "y", count: 80))
+        defer { done() }
+        window.keyRepeater.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+        await wait(0.42)
+        wm.desk.active = 1
+        await wait(0.06)
+        XCTAssertFalse(window.keyRepeater.active, "another workspace")
+        let count = editor.text.count
+        await wait(0.25)
+        XCTAssertEqual(editor.text.count, count)
+    }
+
+    func testRepeatStopsOnResignActiveBackgroundLockAndPanel() async throws {
+        let (wm, window, editor, done) = try notes(String(repeating: "y", count: 200))
+        defer { done() }
+        let driver = window.keyRepeater
+        for stop in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+            XCTAssertTrue(driver.active)
+            NotificationCenter.default.post(name: stop, object: nil)
+            XCTAssertFalse(driver.active, "\(stop.rawValue) stops it at once")
+        }
+        driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+        await wait(0.42)
+        wm.panel = "Clipboard"
+        await wait(0.06)
+        XCTAssertFalse(driver.active, "a panel took the keys")
+        XCTAssertFalse(driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window),
+                       "no repeat starts in a background Notes view under a panel")
+        wm.panel = nil
+        let count = editor.text.count
+        await wait(0.3)
+        XCTAssertEqual(editor.text.count, count)
+    }
+
+    func testRepeatStopsUnderTheLockAndTheSaver() async throws {
+        let (wm, window, _, done) = try notes(String(repeating: "y", count: 200))
+        defer { done() }
+        let driver = window.keyRepeater
+        driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window)
+        await wait(0.42)
+        wm.run("lock")
+        if wm.lock.isLocked {
+            await wait(0.06)
+            XCTAssertFalse(driver.active, "the lock ends it")
+        }
+        driver.cancel()
+    }
+
+    func testHeldKeysInATerminalSendTheirBytes() async throws {
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        let id = try XCTUnwrap(wm.open(.terminal))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = ShellWindow(windowScene: scene)
+        window.manager = wm
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        wm.sceneWindow = window
+        defer { window.keyRepeater.cancel(); window.isHidden = true; previous?.makeKey() }
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        window.rootViewController?.view.addSubview(view)
+        XCTAssertTrue(view.becomeFirstResponder())
+        var sent: [Data] = []
+        let token = NotificationCenter.default.addObserver(forName: Notification.Name("opad.quickTerminalInput"), object: nil, queue: nil) { note in
+            if note.object as? UUID == id, let data = note.userInfo?["data"] as? Data { MainActor.assumeIsolated { sent.append(data) } }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        XCTAssertTrue(window.keyRepeater.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window))
+        await wait(0.50)
+        window.keyRepeater.cancel()
+        XCTAssertGreaterThanOrEqual(sent.count, 2)
+        XCTAssertTrue(sent.allSatisfy { $0 == Data([0x7F]) })
+        let count = sent.count
+        await wait(0.2)
+        XCTAssertEqual(sent.count, count, "nothing after key-up")
+    }
+
+
+    func testHeldBackspaceDeletesInPanelSearchBarAndStopsCleanlyAtEmpty() async throws {
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace() // empty workspace — no tile required for panel search bar
+        wm.panel = "AppGrid"
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = ShellWindow(windowScene: scene)
+        window.manager = wm
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        wm.sceneWindow = window
+        defer { window.keyRepeater.cancel(); window.isHidden = true; previous?.makeKey() }
+
+        let field = MenuSearchInput.Field(frame: CGRect(x: 0, y: 0, width: 320, height: 36))
+        var poppedMenuCount = 0
+        field.onEmptyBackspace = { poppedMenuCount += 1 }
+        window.rootViewController?.view.addSubview(field)
+        field.text = "gamevibes"
+        XCTAssertTrue(field.becomeFirstResponder())
+
+        let driver = window.keyRepeater
+        XCTAssertTrue(driver.begin(.backspace, code: .keyboardDeleteOrBackspace, destination: wm, window: window))
+        await wait(0.30)
+        XCTAssertEqual(field.text, "gamevibes", "respects initial 380 ms stickiness delay in search bar")
+        await wait(0.55)
+        driver.cancel()
+        XCTAssertEqual(field.text, "", "clears the search bar quickly once held past stickiness")
+        XCTAssertEqual(poppedMenuCount, 0, "holding backspace never pops parent submenus once empty")
+    }
+
+    // MARK: Dictation spacing
+
+    func testDictationIntoNotesIsSpaced() throws {
+        let (wm, _, editor, done) = try notes("")
+        defer { done() }
+        wm.insertDictation("hello")
+        XCTAssertEqual(editor.text, "hello ")
+        wm.insertDictation("world")
+        XCTAssertEqual(editor.text, "hello world ", "back to back: exactly one space")
+        editor.insertText("typed")
+        wm.insertDictation("more words")
+        XCTAssertEqual(editor.text, "hello world typed more words ", "typing then dictating")
+        wm.insertDictation(", and so on")
+        XCTAssertEqual(editor.text, "hello world typed more words , and so on ")
+        editor.text = "call("
+        editor.selectedRange = NSRange(location: 5, length: 0)
+        wm.insertDictation("this")
+        XCTAssertEqual(editor.text, "call(this ", "no space after an opener")
+        editor.text = "end"
+        editor.selectedRange = NSRange(location: 3, length: 0)
+        wm.insertDictation(". Next")
+        XCTAssertEqual(editor.text, "end. Next ", "punctuation attaches")
+        // Plain typed text from the shell is never spaced.
+        editor.text = "a"
+        editor.selectedRange = NSRange(location: 1, length: 0)
+        wm.insertTextIntoFocusedTile("b")
+        XCTAssertEqual(editor.text, "ab")
+    }
+
+    func testDictationIntoATerminalIsSpacedFromTheCursorCell() throws {
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        let id = try XCTUnwrap(wm.open(.terminal))
+        let posted = expectation(forNotification: Notification.Name("opad.quickTerminalInput"), object: nil) { note in
+            note.object as? UUID == id && note.userInfo?["dictated"] as? String == "list files"
+        }
+        wm.insertDictation("list files")
+        wait(for: [posted], timeout: 1)
+
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.feed(text: "$ ls")
+        XCTAssertEqual(TerminalSession.characterBeforeCursor(view.terminalStateSnapshot()), "s")
+        XCTAssertEqual(DictationSpacing.spaced("-la", before: TerminalSession.characterBeforeCursor(view.terminalStateSnapshot())), " -la ")
+        view.feed(text: " ")
+        XCTAssertEqual(DictationSpacing.spaced("-la", before: TerminalSession.characterBeforeCursor(view.terminalStateSnapshot())), "-la ")
+        view.feed(text: "\r\n")
+        XCTAssertNil(TerminalSession.characterBeforeCursor(view.terminalStateSnapshot()), "start of a line")
+    }
+
+    func testDictationIntoAStreamedAppFollowsWhatOPadTyped() throws {
+        final class KeySink: UIView, UIKeyInput {
+            var typed = ""
+            var hasText: Bool { !typed.isEmpty }
+            func insertText(_ text: String) { typed += text }
+            func deleteBackward() { _ = typed.popLast() }
+            override var canBecomeFirstResponder: Bool { true }
+        }
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        let request = RemoteDisplayRequest(name: "Editor", command: "editor", backend: .xpra)
+        let id = try XCTUnwrap(wm.open(.remoteDisplay, request.encode()))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = ShellWindow(windowScene: scene)
+        window.manager = wm
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        wm.sceneWindow = window
+        defer { window.isHidden = true; previous?.makeKey() }
+        let sink = KeySink(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        window.rootViewController?.view.addSubview(sink)
+        XCTAssertTrue(sink.becomeFirstResponder())
+
+        wm.insertDictation("hello")
+        XCTAssertEqual(sink.typed, "hello ", "nothing known before: no lead")
+        wm.insertDictation("world")
+        XCTAssertEqual(sink.typed, "hello world ", "back to back: one space")
+        sink.typed += "x"; wm.remoteTyped("x", flags: [], tile: id)  // a key OPad sent to the app
+        wm.insertDictation("again")
+        XCTAssertEqual(sink.typed, "hello world x again ", "after a typed letter: a space in front")
+        wm.remoteTyped("\u{8}", flags: [], tile: id)
+        XCTAssertNil(wm.remoteLastTyped[id], "Backspace leaves the neighbour unknown")
+        wm.remoteTyped("v", flags: .command, tile: id)
+        XCTAssertNil(wm.remoteLastTyped[id], "a chord is not text")
+    }
+
+    func testDictationIntoAPageIsSpacedAndHeldKeysEditIt() async throws {
+        let web = TileWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
+        web.loadHTMLString("<html><body><textarea id=t></textarea><div id=c contenteditable>word</div></body></html>",
+                           baseURL: URL(string: "https://example.com/"))
+        for _ in 0..<100 where web.isLoading || web.url == nil { await wait(0.05) }
+        _ = try await web.evaluateJavaScript("document.getElementById('t').focus(); 0")
+
+        do { let ok = await web.insertDictatedText("hello", spaced: true); XCTAssertTrue(ok) }
+        do { let ok = await web.insertDictatedText("world", spaced: true); XCTAssertTrue(ok) }
+        var value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world ", "back to back: exactly one space")
+        _ = try await web.evaluateJavaScript("(() => { const t = document.getElementById('t'); t.value += 'typed'; t.setSelectionRange(t.value.length, t.value.length); return 0; })()")
+        do { let ok = await web.insertDictatedText("then", spaced: true); XCTAssertTrue(ok) }
+        value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world typed then ")
+        do { let ok = await web.insertDictatedText("? yes", spaced: true); XCTAssertTrue(ok) }
+        value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world typed then ? yes ")
+
+        // Held keys in the textarea: each repeat is one delete or one caret step.
+        let back = try XCTUnwrap(WebKeyRepeat.script(.backspace, shift: false))
+        for _ in 0..<4 { _ = try await web.evaluateJavaScript(back) }
+        value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world typed then ? ")
+        let left = try XCTUnwrap(WebKeyRepeat.script(.left, shift: true))
+        for _ in 0..<3 { _ = try await web.evaluateJavaScript(left) }
+        let selected = try await web.evaluateJavaScript("(() => { const t = document.getElementById('t'); return t.value.slice(t.selectionStart, t.selectionEnd); })()") as? String
+        XCTAssertEqual(selected, " ? ", "Shift+← extends")
+        let forward = try XCTUnwrap(WebKeyRepeat.script(.forwardDelete, shift: false))
+        _ = try await web.evaluateJavaScript(forward)
+        value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world typed then", "Delete removes the selection")
+        // A page that handles the key itself (a code editor) keeps it.
+        _ = try await web.evaluateJavaScript("document.getElementById('t').addEventListener('keydown', e => e.preventDefault()); 0")
+        let result = try await web.evaluateJavaScript(back) as? String
+        XCTAssertEqual(result, "prevented")
+        value = try await web.evaluateJavaScript("document.getElementById('t').value") as? String
+        XCTAssertEqual(value, "hello world typed then")
+
+        // contentEditable: after "word" a space goes in front.
+        _ = try await web.evaluateJavaScript("""
+            (() => { const c = document.getElementById('c'); c.focus();
+            const r = document.createRange(); r.selectNodeContents(c); r.collapse(false);
+            const s = getSelection(); s.removeAllRanges(); s.addRange(r); return 0; })()
+            """)
+        do { let ok = await web.insertDictatedText("next", spaced: true); XCTAssertTrue(ok) }
+        let rich = try await web.evaluateJavaScript("document.getElementById('c').textContent") as? String
+        XCTAssertEqual(rich?.replacingOccurrences(of: "\u{a0}", with: " "), "word next ")
+    }
+
+    func testWebTileDictationIsMarkedForSpacing() throws {
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        let id = try XCTUnwrap(wm.open(.web))
+        let posted = expectation(forNotification: Notification.Name("opad.webInsertText"), object: nil) { note in
+            note.object as? UUID == id && note.userInfo?["text"] as? String == "hi" && note.userInfo?["dictated"] as? Bool == true
+        }
+        wm.insertDictation("hi")
+        wait(for: [posted], timeout: 1)
+    }
+
+    func testStandbyCaptureArmsInstantlyWithPreRollAndStaysWarmAcrossSentences() throws {
+        let savedStandby = DictationAudioSession.applyStandby
+        let savedDeactivate = DictationAudioSession.deactivate
+        var standbyApplied = 0
+        var deactivations = 0
+        DictationAudioSession.applyStandby = { standbyApplied += 1 }
+        DictationAudioSession.deactivate = { deactivations += 1 }
+        defer {
+            DictationAudioSession.applyStandby = savedStandby
+            DictationAudioSession.deactivate = savedDeactivate
+        }
+
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let cap = DictationAudioCapture(preRollCapacity: 4)
+        cap.inputFormat = { _ in format }
+        cap.installTap = { _, _, _ in }
+        var fakeRunning = false
+        cap.startEngine = { _ in fakeRunning = true }
+        cap.engineIsRunning = { _ in fakeRunning }
+
+        let info = try cap.startStandby()
+        XCTAssertEqual(info.sampleRate, 48_000)
+        XCTAssertEqual(standbyApplied, 1)
+        XCTAssertTrue(cap.isStandbyReady)
+        XCTAssertFalse(cap.holdsMicrophone, "standby must never mute web mic pages")
+
+        // Audio rolling before key-down goes only into pre-roll, never into utterance buffer.
+        cap.feedSamplesForTesting([10, 20, 30, 40, 50])
+        XCTAssertTrue(cap.snapshot().samples.isEmpty)
+
+        // Sentence 1: key-down arms synchronously in < 5 ms with chronological pre-roll seeded.
+        let t0 = CACurrentMediaTime()
+        let armed1 = try XCTUnwrap(cap.beginUtterance())
+        let armMs = (CACurrentMediaTime() - t0) * 1000
+        XCTAssertLessThan(armMs, 5.0, "warm arm must be near-instant (< 5 ms)")
+        XCTAssertEqual(armed1.info.sampleRate, 48_000)
+        cap.feedSamplesForTesting([60, 70])
+        let out1 = cap.finishUtterance(keepStandby: true)
+        XCTAssertEqual(out1.samples, [20, 30, 40, 50, 60, 70])
+        XCTAssertTrue(cap.isStandbyReady, "engine stays warm after sentence 1")
+        XCTAssertEqual(deactivations, 0, "no teardown stall between sentences")
+
+        // Modifier chord cancel keeps standby warm and discards primed samples.
+        cap.feedSamplesForTesting([1, 2])
+        XCTAssertNotNil(cap.beginUtterance())
+        cap.feedSamplesForTesting([3, 4])
+        cap.discardUtterance(keepStandby: true)
+        XCTAssertTrue(cap.isStandbyReady)
+        XCTAssertTrue(cap.snapshot().samples.isEmpty)
+
+        // Sentence 2: still warm with zero re-activation.
+        cap.feedSamplesForTesting([100, 200])
+        XCTAssertNotNil(cap.beginUtterance())
+        cap.feedSamplesForTesting([300])
+        let out2 = cap.finishUtterance(keepStandby: false)
+        XCTAssertEqual(out2.samples, [100, 200, 300])
+        XCTAssertFalse(cap.isStandbyReady)
+        XCTAssertEqual(standbyApplied, 1)
+    }
+
+    func testWarmControllerPrimesAndPromotesWithZeroStartDelayAndYieldsToWebMic() throws {
+        let tracker = WebMicTracker.shared
+        tracker.reset()
+        let savedStandby = DictationAudioSession.applyStandby
+        let savedDeactivate = DictationAudioSession.deactivate
+        DictationAudioSession.applyStandby = {}
+        DictationAudioSession.deactivate = {}
+        defer {
+            DictationAudioSession.applyStandby = savedStandby
+            DictationAudioSession.deactivate = savedDeactivate
+            tracker.reset()
+        }
+
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        var createdCaptures: [DictationAudioCapture] = []
+        let controller = VoiceDictationController()
+        controller.isForeground = { true }
+        controller.hasRecordPermission = { true }
+        controller.canKeepStandby = { true }
+        controller.makeCapture = {
+            let cap = DictationAudioCapture(preRollCapacity: 4)
+            cap.inputFormat = { _ in format }
+            cap.installTap = { _, _, _ in }
+            var running = false
+            cap.startEngine = { _ in running = true }
+            cap.engineIsRunning = { _ in running }
+            createdCaptures.append(cap)
+            return cap
+        }
+        XCTAssertTrue(controller.instantStandby, "Instant dictation is on by default")
+        controller.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        controller.standbyEnabled = true
+
+        // Wait briefly for background warm-up to finish.
+        let deadline = Date().addingTimeInterval(2)
+        while !controller.isStandbyReady, Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        XCTAssertTrue(controller.isStandbyReady)
+        XCTAssertEqual(createdCaptures.count, 1)
+        XCTAssertTrue(controller.micInputLive, "a warm mic shows the iPadOS privacy dot, so the bar keeps its corner clear")
+
+        // Push-to-talk key-down (`prime`) + promote (`start`) runs synchronously in < 10 ms.
+        createdCaptures[0].feedSamplesForTesting([11, 22, 33])
+        let t0 = CACurrentMediaTime()
+        controller.prime()
+        controller.start(source: "push-to-talk")
+        let elapsedMs = (CACurrentMediaTime() - t0) * 1000
+        XCTAssertLessThan(elapsedMs, 10.0, "warm prime+start must have ~0 ms delay")
+        XCTAssertTrue(controller.state.isListening)
+        XCTAssertEqual(createdCaptures[0].snapshot().samples, [11, 22, 33])
+
+        controller.cancel()
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertTrue(controller.isStandbyReady, "cancel keeps warm standby alive")
+
+        // Direct tap (`start` without `prime`) also arms instantaneously.
+        createdCaptures[0].feedSamplesForTesting([44, 55])
+        controller.start(source: "waybar-or-menu")
+        XCTAssertTrue(controller.state.isListening)
+        XCTAssertEqual(createdCaptures[0].snapshot().samples, [44, 55])
+        controller.cancel()
+
+        // Suspending standby (e.g. lock/background) releases it cleanly.
+        controller.suspendStandby(reason: "test-lock")
+        XCTAssertFalse(controller.isStandbyReady)
+        XCTAssertFalse(controller.micInputLive)
+    }
+
+    /// Opting out of Instant dictation: with Instant dictation turned off, launch and typing never open the
+    /// microphone; a real dictation keeps it warm for a short window, then it closes cleanly. Instant on is eager again.
+    func testInstantOffOpensTheMicOnlyAfterADictationAndClosesItAfterTheShortWindow() throws {
+        let tracker = WebMicTracker.shared
+        tracker.reset()
+        let savedStandby = DictationAudioSession.applyStandby
+        let savedDeactivate = DictationAudioSession.deactivate
+        DictationAudioSession.applyStandby = {}
+        DictationAudioSession.deactivate = {}
+        defer {
+            DictationAudioSession.applyStandby = savedStandby
+            DictationAudioSession.deactivate = savedDeactivate
+            tracker.reset()
+        }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        var created = 0
+        let controller = VoiceDictationController()
+        controller.isForeground = { true }
+        controller.hasRecordPermission = { true }
+        controller.canKeepStandby = { true }
+        controller.afterUseIdleTimeout = 0.3
+        controller.makeCapture = {
+            let cap = DictationAudioCapture(preRollCapacity: 4)
+            cap.inputFormat = { _ in format }
+            cap.installTap = { _, _, _ in }
+            var running = false
+            cap.startEngine = { _ in running = true }
+            cap.engineIsRunning = { _ in running }
+            created += 1
+            return cap
+        }
+        func spin(_ seconds: TimeInterval, until done: () -> Bool = { false }) {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !done(), Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        }
+
+        XCTAssertTrue(controller.instantStandby, "Instant dictation is on by default")
+        controller.instantStandby = false
+        // Launch with Instant off: a dictation server is configured and the shell enables standby, as WindowManager does.
+        controller.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        controller.standbyEnabled = true
+        controller.warmStandbyIfEligible(reason: "active")
+        spin(0.3)
+        XCTAssertEqual(created, 0, "launch never opens the microphone")
+        XCTAssertFalse(controller.micInputLive)
+
+        // Typing: every hardware key reports activity; none of it opens the microphone.
+        for _ in 0..<20 { controller.noteActivity() }
+        spin(0.3)
+        XCTAssertEqual(created, 0, "typing never opens the microphone")
+        XCTAssertFalse(controller.micInputLive)
+        XCTAssertFalse(controller.armedByUse)
+
+        // A real dictation arms the standby; once it ends the engine is kept warm for the next utterance.
+        controller.noteDictationUse()
+        controller.warmStandbyIfEligible(reason: "post-cold")
+        spin(1) { controller.isStandbyReady }
+        XCTAssertTrue(controller.isStandbyReady)
+        XCTAssertTrue(controller.micInputLive)
+        XCTAssertEqual(created, 1)
+
+        // ... and closed cleanly after the short window, disarmed so typing cannot reopen it.
+        spin(2) { !controller.micInputLive }
+        XCTAssertFalse(controller.isStandbyReady)
+        XCTAssertFalse(controller.micInputLive, "the orange dot goes away after the short window")
+        XCTAssertFalse(controller.armedByUse)
+        for _ in 0..<5 { controller.noteActivity() }
+        spin(0.3)
+        XCTAssertEqual(created, 1, "typing after the window does not reopen the microphone")
+
+        // Instant dictation on: the eager standby comes back at once, and typing keeps it warm.
+        controller.instantStandby = true
+        spin(1) { controller.isStandbyReady }
+        XCTAssertTrue(controller.isStandbyReady)
+        XCTAssertTrue(controller.micInputLive)
+        spin(0.6)
+        XCTAssertTrue(controller.isStandbyReady, "the instant window is minutes, not the short after-use one")
+
+        // Turning it off again closes the idle microphone.
+        controller.instantStandby = false
+        XCTAssertFalse(controller.isStandbyReady)
+        XCTAssertFalse(controller.micInputLive)
+    }
+
+    /// Ctrl+C and Right-Option chords with Instant dictation off: the dictation key-down primes, the chord cancels.
+    /// Neither may open the microphone or arm the after-use standby, so no orange dot now or after the next wake.
+    func testChordsOnTheDictationKeyNeverOpenTheMicWithInstantOff() throws {
+        let tracker = WebMicTracker.shared
+        tracker.reset()
+        let savedStandby = DictationAudioSession.applyStandby
+        let savedDeactivate = DictationAudioSession.deactivate
+        DictationAudioSession.applyStandby = {}
+        DictationAudioSession.deactivate = {}
+        defer {
+            DictationAudioSession.applyStandby = savedStandby
+            DictationAudioSession.deactivate = savedDeactivate
+            tracker.reset()
+        }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        var coldStarts = 0
+        let controller = VoiceDictationController()
+        controller.isForeground = { true }
+        controller.hasRecordPermission = { true }
+        controller.canKeepStandby = { true }
+        controller.makeCapture = {
+            let cap = DictationAudioCapture(preRollCapacity: 4)
+            cap.inputFormat = { _ in format }
+            cap.installTap = { _, _, _ in }
+            var running = false
+            cap.startEngine = { _ in coldStarts += 1; running = true }
+            cap.engineIsRunning = { _ in running }
+            return cap
+        }
+        func spin(_ seconds: TimeInterval) {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        }
+        controller.instantStandby = false
+        controller.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        controller.standbyEnabled = true
+        XCTAssertFalse(controller.instantStandby)
+
+        // Drive the real key machine, dispatching its push-to-talk events the way the shell does.
+        func chord(_ modifier: UIKeyboardHIDUsage, hotkey: DictationHotkey, then key: UIKeyboardHIDUsage, at t: TimeInterval) {
+            var machine = HardwareDictationKeyMachine()
+            for (code, pressed, time) in [(modifier, true, t), (key, true, t + 0.05), (key, false, t + 0.08), (modifier, false, t + 0.1)] {
+                _ = machine.handleKeyEvent(code: code, pressed: pressed, at: time, activeHotkey: hotkey, otherModifiersHeld: false)
+                switch machine.takePushToTalkEvent() {
+                case .prime: controller.prime()
+                case .start: controller.start(source: "push-to-talk")
+                case .stop: if controller.state.isActive { controller.stopAndCommit() }
+                case .cancel: controller.cancelPushToTalk()
+                case nil: break
+                }
+            }
+        }
+        chord(.keyboardLeftControl, hotkey: .controlTap, then: .keyboardC, at: 1)
+        chord(.keyboardRightAlt, hotkey: .rightOptionTap, then: .keyboardE, at: 2)
+        spin(0.3)
+        XCTAssertEqual(coldStarts, 0, "a chord never cold-starts the audio engine")
+        XCTAssertFalse(controller.armedByUse, "a discarded prime leaves the after-use standby disarmed")
+        XCTAssertFalse(controller.micInputLive)
+        XCTAssertFalse(controller.state.isActive)
+
+        // The next wake must not warm the microphone either.
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        spin(0.3)
+        XCTAssertEqual(coldStarts, 0, "didBecomeActive after a chord does not open the microphone")
+        XCTAssertFalse(controller.armedByUse)
+        XCTAssertFalse(controller.micInputLive)
+
+        // A real dictation still works: the hold starts it, which arms the standby for the next one.
+        controller.prime()
+        controller.start(source: "push-to-talk")
+        XCTAssertTrue(controller.armedByUse, "dictation that actually starts arms the after-use standby")
+        controller.cancel()
+        controller.suspendStandby(reason: "test-end")
+    }
+}
