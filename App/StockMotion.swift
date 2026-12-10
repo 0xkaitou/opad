@@ -71,6 +71,11 @@ enum StockMotion {
     static var powerBarFill: Animation? {
         enabled ? .timingCurve(0.33, 1, 0.68, 1, duration: PowerPanelModel.fillMilliseconds / 1000) : nil
     }
+    /// Approved leaf: Omarchy 4.6 slanted diagonal wallpaper curtain-cut (`Background.qml:595-612`,
+    /// `BackgroundIntro.qml:248-255`: 840 ms Easing.OutCubic, bezier 0.33, 1, 0.68, 1). Reduce Motion cuts.
+    static var wallpaperCut: Animation? {
+        enabled ? .timingCurve(0.33, 1, 0.68, 1, duration: Double(WallpaperTransition.durationMilliseconds) / 1000) : nil
+    }
     static var windows: Animation? { quint(303) }
     static var border: Animation? { quint(431) }
     static var layersIn: Animation? { quint(320) }

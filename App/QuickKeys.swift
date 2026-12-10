@@ -4,7 +4,14 @@ import SwiftUI
 
 @MainActor final class KeyboardPresence: ObservableObject {
     static let shared = KeyboardPresence()
+    static let softKeyboardChangedNotification = Notification.Name("opad.softKeyboardChanged")
     @Published private(set) var attached: Bool
+    @Published private(set) var softKeyboardRequested = false
+    @Published private(set) var softKeyboardHeight: CGFloat = 0
+    @Published var stickyControl = false
+    @Published var stickyOption = false
+
+    private var softState = SoftKeyboardPolicy.State()
 
     /// R22b d-N6: GameController reports the keyboard a few frames after launch, so a cold start trusts the last launch's
     /// answer until it does (or until `KeyboardPresenceLaunch.grace` passes), instead of flashing QuickKeys.
@@ -16,6 +23,8 @@ import SwiftUI
         notifications.addObserver(self, selector: #selector(connected), name: .GCKeyboardDidConnect, object: nil)
         notifications.addObserver(self, selector: #selector(refresh), name: .GCKeyboardDidDisconnect, object: nil)
         notifications.addObserver(self, selector: #selector(refresh), name: UIApplication.didBecomeActiveNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(keyboardWillHide(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(KeyboardPresenceLaunch.grace))
             self?.settled = true
@@ -23,14 +32,91 @@ import SwiftUI
         }
     }
 
-    @objc private func connected() { set(true) }
+    func requestSoftKeyboard() {
+        let hardware = GCKeyboard.coalesced != nil || attached
+        let active = softState.tapTerminal(hardwareAttached: hardware)
+        syncSoftState(notify: active || softKeyboardRequested)
+    }
+
+    func toggleSoftKeyboard() {
+        let hardware = GCKeyboard.coalesced != nil || attached
+        if !hardware && softKeyboardHeight > 0 && !softKeyboardRequested {
+            // A non-terminal field (e.g. Web/Notes) is showing the soft keyboard: dismiss it cleanly.
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            return
+        }
+        _ = softState.toggleSoftKeyboard(hardwareAttached: hardware)
+        syncSoftState(notify: true)
+    }
+
+    func dismissSoftKeyboard() {
+        let wasRequested = softState.softKeyboardRequested
+        softState.dismissSoftKeyboard()
+        syncSoftState(notify: wasRequested)
+    }
+
+    func clearStickyModifiers() {
+        softState.clearStickyModifiers()
+        if stickyControl { stickyControl = false }
+        if stickyOption { stickyOption = false }
+    }
+
+    private func syncSoftState(notify: Bool) {
+        if softKeyboardRequested != softState.softKeyboardRequested {
+            softKeyboardRequested = softState.softKeyboardRequested
+        }
+        if notify {
+            NotificationCenter.default.post(name: Self.softKeyboardChangedNotification, object: nil)
+        }
+    }
+
+    @objc private func connected() {
+        softState.hardwareConnected()
+        stickyControl = false
+        stickyOption = false
+        softKeyboardHeight = 0
+        set(true)
+        syncSoftState(notify: true)
+    }
+
     /// Until the grace passes, "no keyboard" is not trusted (didBecomeActive fires before GameController has looked).
     private var settled = false
     @objc private func refresh() {
         let present = GCKeyboard.coalesced != nil
         if !settled && !present { return }
+        let changed = (attached != present)
+        if present {
+            softState.hardwareConnected()
+            stickyControl = false
+            stickyOption = false
+            softKeyboardHeight = 0
+        }
         set(present)
+        if changed { syncSoftState(notify: true) }
     }
+
+    @objc private func keyboardWillChangeFrame(_ note: Notification) {
+        guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        let hardware = GCKeyboard.coalesced != nil || attached
+        let windowHeight = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen.bounds.height
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.bounds.height
+            ?? 0
+        let overlap = SoftKeyboardPolicy.dockedKeyboardOverlap(endFrame: endFrame, windowHeight: windowHeight, hardwareAttached: hardware)
+        if abs(softKeyboardHeight - overlap) > 0.5 {
+            softKeyboardHeight = overlap
+        }
+    }
+
+    @objc private func keyboardWillHide(_ note: Notification) {
+        if softKeyboardHeight != 0 { softKeyboardHeight = 0 }
+        if !attached && softState.softKeyboardRequested {
+            softState.dismissSoftKeyboard()
+            syncSoftState(notify: true)
+        }
+    }
+
     private func set(_ value: Bool) {
         attached = value
         UserDefaults.standard.set(value, forKey: Self.lastKey)
@@ -94,18 +180,27 @@ private enum QuickKey: String, CaseIterable {
 struct QuickKeys: View {
     @ObservedObject var wm: WindowManager
     @ObservedObject private var keyboard = KeyboardPresence.shared
-    @State private var control = false
-    @State private var option = false
     @State private var showMenu = false
     private let inputs = Notification.Name("opad.quickTerminalInput")
+    private var control: Bool { keyboard.stickyControl }
+    private var option: Bool { keyboard.stickyOption }
     var body: some View {
         if !keyboard.attached {
             HStack(spacing: 0) {
                 key(.escape)
                 key(.tab)
-                modifier("CTRL", active: control) { control.toggle() }
-                modifier("OPT", active: option) { option.toggle() }
+                modifier("CTRL", active: control) { keyboard.stickyControl.toggle() }
+                modifier("OPT", active: option) { keyboard.stickyOption.toggle() }
                 ForEach([QuickKey.left, .down, .up, .right], id: \.self) { key($0) }
+                Button { keyboard.toggleSoftKeyboard() } label: {
+                    Image(systemName: keyboard.softKeyboardRequested ? "keyboard.chevron.compact.down" : "keyboard")
+                        .frame(width: 44, height: 36)
+                        .foregroundStyle(Color(keyboard.softKeyboardRequested ? wm.theme.accent : wm.theme.fg))
+                        .background(Color(keyboard.softKeyboardRequested ? wm.theme.bg : wm.theme.surface))
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(keyboard.softKeyboardRequested ? "Hide keyboard" : "Show keyboard")
+                .accessibilityIdentifier("toggle-soft-keyboard")
                 Button { showMenu.toggle() } label: {
                     NerdIcon(QuickCommandMenu.glyph, size: 15).frame(width: 44, height: 36)
                         .foregroundStyle(Color(showMenu ? wm.theme.accent : wm.theme.fg)).contentShape(Rectangle())
@@ -161,7 +256,7 @@ struct QuickKeys: View {
                 .background(Color(active ? wm.theme.bg : wm.theme.surface))
         }.accessibilityValue(active ? "On for next key" : "Off")
     }
-    private func reset() { control = false; option = false }
+    private func reset() { keyboard.clearStickyModifiers() }
     private func command(_ action: String) { reset(); wm.run(action) }
     private func press(_ key: QuickKey) {
         defer { reset() }

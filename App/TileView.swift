@@ -861,6 +861,7 @@ struct TerminalTile: View {
             session.openLink = { [weak manager] raw in Task { await manager?.remote.open(raw, from: sourceID) } }
             session.disconnected = { [weak manager] in manager?.remote.detach(sourceID) }
             session.onDemoCommand = { [weak manager] command in manager?.runTerminalOnboarding(command) ?? [] }
+            session.onSoftKeyAction = { [weak manager] action in manager?.run(action) }
             session.resolveSSH = { [weak manager] target in
                 guard let manager, let host = manager.savedHost(for: target) else { return nil }
                 manager.setTileAddress(host.id, for: sourceID)

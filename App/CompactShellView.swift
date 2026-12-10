@@ -98,6 +98,15 @@ struct CompactWaybar: View {
             }
 
             HStack(spacing: 6) {
+                if currentTiles.isEmpty {
+                    Button { wm.run("terminal") } label: {
+                        Image(systemName: "terminal")
+                            .foregroundStyle(Color(t.accent))
+                            .frame(width: 24, height: ShellGeometry.waybarHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("New terminal")
+                }
                 Button { wm.run("Wi-Fi") } label: {
                     Image(systemName: wifi.symbol)
                         .foregroundStyle(Color(wifi.linkState == .online ? t.ok : wifi.linkState == .limited ? t.warn : t.err))
@@ -123,14 +132,59 @@ struct CompactWaybar: View {
 
 /// Thumb-ergonomic quick-key strip for Compact iPhone Mode anchored above the home indicator
 /// or software keyboard whenever no hardware keyboard is connected.
+/// First-boot / empty workspace callout for Compact iPhone Mode where the iPad Dock is hidden.
+struct CompactEmptyDesktop: View {
+    @ObservedObject var wm: WindowManager
+    private var t: Theme { wm.theme }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Button { wm.run("terminal") } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Open Terminal")
+                        .font(StockAppearance.font(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(Color(t.bg))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background(Color(t.accent))
+                .clipShape(RoundedRectangle(cornerRadius: t.radius))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Terminal")
+            .accessibilityIdentifier("compact-open-terminal")
+
+            Button { wm.run("Omarchy Menu") } label: {
+                Text("Omarchy Menu")
+                    .font(StockAppearance.font(size: 11, weight: .medium))
+                    .foregroundStyle(Color(t.fg))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(t.surface).opacity(0.92))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: t.radius)
+                            .strokeBorder(Color(t.borderInactive), lineWidth: 1)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: t.radius))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Omarchy Menu")
+            .padding(.bottom, 20)
+        }
+    }
+}
+
 struct CompactQuickKeys: View {
     @ObservedObject var wm: WindowManager
     @ObservedObject private var keyboard = KeyboardPresence.shared
-    @State private var control = false
-    @State private var option = false
     private let inputs = Notification.Name("opad.quickTerminalInput")
 
     private var t: Theme { wm.theme }
+    private var control: Bool { keyboard.stickyControl }
+    private var option: Bool { keyboard.stickyOption }
 
     private struct KeySpec: Identifiable {
         let id: String
@@ -161,14 +215,23 @@ struct CompactQuickKeys: View {
                     HStack(spacing: 2) {
                         keyButton(keys[0])
                         keyButton(keys[1])
-                        modifierButton("CTRL", active: control) { control.toggle() }
-                        modifierButton("OPT", active: option) { option.toggle() }
+                        modifierButton("CTRL", active: control) { keyboard.stickyControl.toggle() }
+                        modifierButton("OPT", active: option) { keyboard.stickyOption.toggle() }
                         ForEach(keys.dropFirst(2)) { spec in
                             keyButton(spec)
                         }
                     }
                     .padding(.horizontal, 4)
                 }
+                Button { keyboard.toggleSoftKeyboard() } label: {
+                    Image(systemName: keyboard.softKeyboardRequested ? "keyboard.chevron.compact.down" : "keyboard")
+                        .frame(width: 36, height: CompactLayout.quickKeysHeight)
+                        .foregroundStyle(Color(keyboard.softKeyboardRequested ? t.bg : t.fg))
+                        .background(Color(keyboard.softKeyboardRequested ? t.accent : t.surface))
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(keyboard.softKeyboardRequested ? "Hide keyboard" : "Show keyboard")
+                .accessibilityIdentifier("toggle-soft-keyboard")
                 Menu {
                     Section("Workspace") {
                         Button("Command palette") { runAction("Command palette") }
@@ -231,7 +294,7 @@ struct CompactQuickKeys: View {
         .accessibilityValue(active ? "On for next key" : "Off")
     }
 
-    private func resetModifiers() { control = false; option = false }
+    private func resetModifiers() { keyboard.clearStickyModifiers() }
 
     private func runAction(_ action: String) {
         resetModifiers()

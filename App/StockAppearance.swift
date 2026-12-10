@@ -32,32 +32,64 @@ enum StockAppearance {
     }
 }
 
+/// Omarchy 4.6 slanted diagonal curtain-cut clip shape (`Background.qml:595-612`).
+struct SlantedCutShape: Shape {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let points = WallpaperTransition.polygon(in: rect.size, progress: progress)
+        var path = Path()
+        guard points.count == 4 else { return path }
+        path.move(to: CGPoint(x: rect.minX + points[0].x, y: rect.minY + points[0].y))
+        path.addLine(to: CGPoint(x: rect.minX + points[1].x, y: rect.minY + points[1].y))
+        path.addLine(to: CGPoint(x: rect.minX + points[2].x, y: rect.minY + points[2].y))
+        path.addLine(to: CGPoint(x: rect.minX + points[3].x, y: rect.minY + points[3].y))
+        path.closeSubpath()
+        return path
+    }
+}
+
 struct StockWallpaper: View {
+    private struct Snapshot {
+        let identity: String
+        let image: CGImage?
+        let bg: UIColor
+        let accent: UIColor
+    }
+
     let theme: Theme
     var documents: URL = .documentsDirectory
+    var animated: Bool = false
     @State private var reload = 0
     @Environment(\.displayScale) private var scale
-    @State private var loaded: (id: String, path: String, image: CGImage)?
+    @State private var current: Snapshot?
+    @State private var outgoing: Snapshot?
+    @State private var revealProgress: CGFloat = 1
+    @State private var transitionState = WallpaperTransition.State()
+    @State private var transitionID = 0
+    @State private var revealTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             let pixels = min(5120, max(256, Int(ceil(max(size.width, size.height) * scale / 256)) * 256))
             ZStack {
-                Color(uiColor: theme.bg)
-                if let loaded, loaded.id == theme.id {
-                    Image(decorative: loaded.image, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                        .id(loaded.path)
-                        .transition(.opacity)
+                if let outgoing {
+                    wallpaperLayer(outgoing, in: size)
+                }
+                if let current {
+                    wallpaperLayer(current, in: size)
+                        .clipShape(SlantedCutShape(progress: outgoing == nil ? 1 : revealProgress))
+                        .id(transitionID)
                 } else {
-                    StockAppearance.launcher.resizable().scaledToFit()
-                        .frame(width: 432 * max(size.width / 3840, size.height / 2160))
-                        .foregroundStyle(Color(uiColor: theme.accent))
+                    fallbackLayer(bg: theme.bg, accent: theme.accent, in: size)
                 }
             }
-            .animation(StockMotion.fadeLayersIn, value: loaded?.path)
             .frame(width: size.width, height: size.height).clipped()
             .onReceive(NotificationCenter.default.publisher(for: UIScene.willEnterForegroundNotification)) { _ in reload += 1 }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opad.hostThemeUpdated"))) { event in
@@ -66,8 +98,14 @@ struct StockWallpaper: View {
             .onReceive(NotificationCenter.default.publisher(for: WallpaperCycler.changedNotification)) { event in
                 if let id = event.object as? String, id == theme.id { reload += 1 }
             }
+            .onDisappear {
+                revealTask?.cancel()
+                revealTask = nil
+            }
             .task(id: "\(theme.id)-\(pixels)-\(reload)") {
                 let id = theme.id
+                let bg = theme.bg
+                let accent = theme.accent
                 let root = documents
                 let storageID = theme.hostStorageID
                 let hostDir = Theme.hostDirectory
@@ -77,9 +115,95 @@ struct StockWallpaper: View {
                     Self.load(id: id, storageID: storageID, hostDirectory: hostDir, documents: root, bundleURL: bundleURL, selectedIndex: selectedIndex, pixels: pixels)
                 }.value
                 guard !Task.isCancelled else { return }
-                loaded = result.map { (id, $0.path, $0.image) }
+                let identity = WallpaperTransition.identity(themeID: id, path: result?.path, stamp: result?.stamp)
+                let next = Snapshot(identity: identity, image: result?.image, bg: bg, accent: accent)
+                applyLoaded(next)
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func wallpaperLayer(_ snapshot: Snapshot, in size: CGSize) -> some View {
+        ZStack {
+            Color(uiColor: snapshot.bg)
+            if let image = snapshot.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                StockAppearance.launcher.resizable().scaledToFit()
+                    .frame(width: 432 * max(size.width / 3840, size.height / 2160))
+                    .foregroundStyle(Color(uiColor: snapshot.accent))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+
+    @ViewBuilder
+    private func fallbackLayer(bg: UIColor, accent: UIColor, in size: CGSize) -> some View {
+        ZStack {
+            Color(uiColor: bg)
+            StockAppearance.launcher.resizable().scaledToFit()
+                .frame(width: 432 * max(size.width / 3840, size.height / 2160))
+                .foregroundStyle(Color(uiColor: accent))
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+
+    @MainActor
+    private func applyLoaded(_ next: Snapshot) {
+        let previous = current
+        var nextState = transitionState
+        let decision = WallpaperTransition.apply(
+            next.identity,
+            to: &nextState,
+            animated: animated,
+            motionEnabled: StockMotion.enabled
+        )
+        transitionState = nextState
+
+        if !decision.animate {
+            if previous?.identity == next.identity {
+                current = next
+            } else {
+                revealTask?.cancel()
+                revealTask = nil
+                var reset = Transaction()
+                reset.disablesAnimations = true
+                withTransaction(reset) {
+                    outgoing = nil
+                    current = next
+                    revealProgress = 1
+                }
+            }
+            return
+        }
+
+        revealTask?.cancel()
+        let token = decision.generation
+        var reset = Transaction()
+        reset.disablesAnimations = true
+        withTransaction(reset) {
+            outgoing = previous
+            current = next
+            revealProgress = 0
+            transitionID = token
+        }
+
+        revealTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(WallpaperTransition.startDelayMilliseconds))
+            guard !Task.isCancelled, transitionState.generation == token else { return }
+            withAnimation(StockMotion.wallpaperCut) {
+                revealProgress = 1
+            }
+            try? await Task.sleep(for: .milliseconds(WallpaperTransition.settleMilliseconds))
+            guard !Task.isCancelled, WallpaperTransition.settle(generation: token, in: &transitionState) else { return }
+            outgoing = nil
+        }
     }
 
     nonisolated private static func load(
@@ -90,7 +214,7 @@ struct StockWallpaper: View {
         bundleURL: URL,
         selectedIndex: Int,
         pixels: Int
-    ) -> (path: String, image: CGImage)? {
+    ) -> (path: String, stamp: String, image: CGImage)? {
         let wallpapers = WallpaperCatalog.discover(
             themeID: id,
             hostStorageID: storageID,
@@ -108,7 +232,10 @@ struct StockWallpaper: View {
         for file in ordered {
             if let source = CGImageSourceCreateWithURL(file as CFURL, nil),
                let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return (file.path, image)
+                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let mtime = Int64((values?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                let size = values?.fileSize ?? 0
+                return (file.path, "\(mtime):\(size)", image)
             }
         }
         return nil

@@ -41,6 +41,11 @@ apart. Reduce Motion: no travel, a cut.
 An eleventh approved leaf: StockMotion.arrowIn, the first-boot Dock Terminal arrow's entrance: it rises 14 pt out of the
 Dock's edge while fading in, 420 ms on the same curve (DockTerminalArrow.entrance, a `.modifier` transition); it
 leaves with a plain fade. Reduce Motion: no travel, a cut.
+
+A twelfth approved leaf: StockMotion.wallpaperCut, the Omarchy 4.6 slanted diagonal wallpaper curtain-cut
+(`Background.qml:595-612`, `BackgroundIntro.qml:248-255`): the incoming wallpaper opens symmetrically outward from a
+`-0.18` slanted centre line over 840 ms (`Easing.OutCubic`, bezier `0.33, 1, 0.68, 1`). A `.timingCurve` on
+`SlantedCutShape.progress` only. Reduce Motion: instant swap, no outgoing retention.
 """
 import re
 import sys
@@ -77,3 +82,5 @@ if "powerBarFill" not in motion:
     sys.exit("App/StockMotion.swift: the approved powerBarFill animation is missing")
 if "barPress" not in motion:
     sys.exit("App/StockMotion.swift: the approved barPress animation is missing")
+if "wallpaperCut" not in motion:
+    sys.exit("App/StockMotion.swift: the approved wallpaperCut animation is missing")

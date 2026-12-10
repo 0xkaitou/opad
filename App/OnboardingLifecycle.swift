@@ -719,7 +719,7 @@ private struct HostedDesktop: UIViewControllerRepresentable {
 private struct SetupWallpaper: View {
     @ObservedObject var flow: SetupFlow
     var body: some View {
-        StockWallpaper(theme: flow.theme, documents: flow.documents).ignoresSafeArea()
+        StockWallpaper(theme: flow.theme, documents: flow.documents, animated: true).ignoresSafeArea()
     }
 }
 

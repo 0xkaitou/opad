@@ -37,15 +37,20 @@ struct ShellView: View {
             let isFullscreen = wm.desk.current.isFullscreen && wm.desk.scratchpad?.visible != true
             let isCompact = !wm.isExternal && CompactLayout.isCompact(width: geometry.size.width, horizontalSizeClassCompact: horizontalSizeClass == .compact)
             let showQuickKeys = !keyboard.attached && !wm.isExternal && !isFullscreen
-            let bottomInset: CGFloat = isCompact ? max(geometry.safeAreaInsets.bottom, geometry.size.height > geometry.size.width ? 20 : 8) : 0
+            let defaultBottomInset: CGFloat = isCompact ? max(geometry.safeAreaInsets.bottom, geometry.size.height > geometry.size.width ? 20 : 8) : 0
+            let kbHeight: CGFloat = (!keyboard.attached && !wm.isExternal) ? keyboard.softKeyboardHeight : 0
+            let bottomInset = SoftKeyboardPolicy.bottomReserve(keyboardOverlap: kbHeight, defaultBottomInset: defaultBottomInset, hardwareAttached: keyboard.attached)
             let bounds: CGRect = {
-                if isFullscreen { return CGRect(origin: .zero, size: geometry.size) }
+                if isFullscreen {
+                    return CGRect(origin: .zero, size: CGSize(width: geometry.size.width, height: max(0, geometry.size.height - kbHeight)))
+                }
                 if isCompact {
                     return CGRect(origin: .zero, size: CompactLayout.areaSize(
                         for: geometry.size, safeTop: 0, safeBottom: bottomInset, quickKeys: showQuickKeys, fullscreen: false
                     ))
                 }
-                return CGRect(origin: .zero, size: ShellGeometry.areaSize(for: geometry.size, quickKeys: showQuickKeys))
+                let area = ShellGeometry.areaSize(for: geometry.size, quickKeys: showQuickKeys)
+                return CGRect(origin: .zero, size: CGSize(width: area.width, height: max(0, area.height - bottomInset)))
             }()
             let tileArea = wm.tileBounds(in: bounds)
             let tiles = placements(in: bounds, tileArea: tileArea, compact: isCompact, fullscreen: isFullscreen)
@@ -56,7 +61,7 @@ struct ShellView: View {
                                     uniquingKeysWith: { first, _ in first })
             ZStack(alignment:.top) {
                 Color(theme.bg).ignoresSafeArea().opacity(drawsBackground ? 1 : 0)
-                StockWallpaper(theme:theme, documents:wm.documents)
+                StockWallpaper(theme:theme, documents:wm.documents, animated: true)
                     .frame(width:geometry.size.width,height:geometry.size.height)
                     .clipped().allowsHitTesting(false).accessibilityHidden(true).opacity(drawsBackground ? 1 : 0)
                 VStack(spacing: isFullscreen ? 0 : (isCompact ? CompactLayout.outerGap : ShellGeometry.outerGap)) {
@@ -123,6 +128,10 @@ struct ShellView: View {
                         .animation(motionEnabled ? StockMotion.windowsIn : nil, value: Set(tiles.map(\.id)))
                         .transaction(value: wm.desk.active) { if !slides { $0.disablesAnimations = true; $0.animation = nil } }
                         .transaction(value: wm.visibleSpaces) { $0.disablesAnimations = true; $0.animation = nil }
+                        if isCompact && chromeVisible && tiles.isEmpty && wm.panel == nil && !isFullscreen {
+                            CompactEmptyDesktop(wm: wm)
+                                .frame(width: bounds.width, height: bounds.height)
+                        }
                         if wm.desk.scratchpad?.visible != true && !isCompact && !isFullscreen {
                             workspaceControls(bounds: tileArea)
                                 .zIndex(PopoutLayer.dividerZ)
@@ -160,7 +169,10 @@ struct ShellView: View {
                                 .background(Color(theme.surface))
                                 .stockLayer(visible: chromeVisible)
                         } else {
-                            QuickKeys(wm:wm).frame(height:ShellGeometry.quickKeysHeight).stockLayer(visible: chromeVisible)
+                            QuickKeys(wm:wm)
+                                .frame(height:ShellGeometry.quickKeysHeight)
+                                .padding(.bottom, bottomInset)
+                                .stockLayer(visible: chromeVisible)
                         }
                     }
                 }
@@ -201,12 +213,17 @@ struct ShellView: View {
                     }
                 }
                 .animation(wm.osd.content == nil ? StockMotion.fadeOut : StockMotion.fadeIn, value: wm.osd.content)
+                .onChange(of: wm.desk.active) {
+                    if !keyboard.attached && keyboard.softKeyboardRequested {
+                        keyboard.dismissSoftKeyboard()
+                    }
+                }
                 // R24n: while locked, nothing under the lock is in the accessibility tree (VoiceOver, Switch Control).
                 .accessibilityHidden(lock.isLocked)
                 if wm.desk.scratchpad?.visible != true && !isCompact && !isFullscreen {
                     let topBarInset: CGFloat = (!wm.barHidden && wm.barPosition == .top) ? ShellGeometry.waybarHeight : 0
                     let bottomBarInset: CGFloat = ((!wm.barHidden && wm.barPosition == .bottom) ? ShellGeometry.waybarHeight : 0)
-                        + (showQuickKeys ? ShellGeometry.quickKeysHeight : 0)
+                        + (showQuickKeys ? ShellGeometry.quickKeysHeight : 0) + bottomInset
                     let dockBounds = CGRect(x: 0, y: 0, width: geometry.size.width,
                                             height: max(0, geometry.size.height - topBarInset - bottomBarInset))
                     let origin = CGPoint(x: geometry.frame(in: .global).minX,

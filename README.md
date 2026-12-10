@@ -22,7 +22,7 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.1.1.ipa from the Releases page with
+   On Linux (no Xcode): tell me to install OPad-v0.1.2.ipa from the Releases page with
    AltStore or SideStore, then type `ssh <user>@<address>` in OPad's Terminal.
 ```
 
@@ -32,13 +32,24 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
+| **AltStore / SideStore** | Download `OPad-v0.1.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
 **Requirements:** iPadOS 18 or later, made for A12-or-newer and all M-series iPads. A Magic Keyboard is recommended. Sideloaded apps need Developer Mode (Settings → Privacy & Security).
 
 Older iPad (A5–A11)? Try [Omarchy A](https://orchardlinux.org/omarchy-a/), real Linux on bare metal.
+
+## Make It Feel Native: Turn On Guided Access
+
+> [!IMPORTANT]
+> **Guided Access is night-and-day for OPad.** Turning it on hides the bottom iPadOS Home bar, lets OPad's Liquid Glass Dock drop flush to the bottom edge like Omarchy 4.6, stops accidental iPadOS system Dock and edge-swipe exits, and turns your iPad into a dedicated fullscreen Omarchy desktop.
+
+1. **Enable Guided Access on iPad:** open **Settings → Accessibility → Guided Access → ON**, and turn on **Passcode Settings → Face ID / Touch ID** for instant exit.
+2. **One-time pre-flight:** join your main Wi-Fi and pair Bluetooth peripherals, open OPad, and tap **Allow** on the Local Network dialog when connecting SSH (optional: **Settings → General → Keyboard → Hardware Keyboard → Modifier Keys → Caps Lock → Escape** for Vim/Linux).
+3. **Enter full kiosk mode:** open **OPad** and **triple-click the top button** (triple-click again anytime to exit).
+
+See the full [30-Second Pre-Flight Checklist](#30-second-pre-flight-checklist-before-locking-into-guided-access) before locking in.
 
 ## What you get
 
@@ -221,7 +232,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.1.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh

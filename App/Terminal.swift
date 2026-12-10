@@ -267,6 +267,8 @@ final class SocketLifecycle: ChannelInboundHandler {
 
 final class ShellTerminalView: TerminalView {
     var shellKey: ((UIKey) -> Bool)?
+    var softKeyAction: ((String) -> Void)?
+    var onTapToType: (() -> Void)?
     var shellFocused = false
     /// R24k w-L1: whether this terminal's tile is the shell's current one. A tap on the visible strip of a terminal a
     /// pinned pop-out hides gives the keys to the pop-out; the terminal's own tap must not take them back afterwards.
@@ -305,6 +307,7 @@ final class ShellTerminalView: TerminalView {
         guard tap.state == .ended else { return }
         let point = tap.location(in: self)
         if let known = linkRequest(at: point), known.isExplicit || TerminalDestination(known.link) != nil { return }
+        onTapToType?()
         let pixels = max(1, traitCollection.displayScale)
         let cellWidth = max(1, ("W".size(withAttributes: [.font:font]).width * pixels).rounded() / pixels)
         let cellHeight = max(1, ceil((CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)) * lineSpacing))
@@ -402,6 +405,26 @@ final class ShellTerminalView: TerminalView {
             $0.input == command.input && $0.flags == command.modifierFlags
         }) else { return }
         send(data: chord.bytes[...])
+    }
+
+    override func insertText(_ text: String) {
+        let presence = KeyboardPresence.shared
+        let control = presence.stickyControl
+        let option = presence.stickyOption
+        if control || option {
+            presence.clearStickyModifiers()
+            switch SoftKeyboardPolicy.transform(text: text, control: control, option: option) {
+            case .terminalBytes(let bytes):
+                send(data: bytes[...])
+                return
+            case .shellAction(let action):
+                softKeyAction?(action)
+                return
+            case .passThrough:
+                break
+            }
+        }
+        super.insertText(text)
     }
 
     override func target(forAction action: Selector, withSender sender: Any?) -> Any? {
@@ -563,6 +586,7 @@ final class ShellTerminalView: TerminalView {
     var resolveSSH: ((DemoShell.SSHTarget) -> Host?)?
     /// Saves the typed `ssh` target with its password and returns the host to connect to.
     var saveSSH: ((DemoShell.SSHTarget, String) throws -> Host)?
+    var onSoftKeyAction: ((String) -> Void)?
     private var pendingSSH: DemoShell.SSHTarget?
     private var secret = ""
     @Published private(set) var title = ""
@@ -573,6 +597,11 @@ final class ShellTerminalView: TerminalView {
         (view as? ShellTerminalView)?.installBareLinkTap()
         (view as? ShellTerminalView)?.bareLink = { [weak self] raw in self?.openLink?(raw) }
         (view as? ShellTerminalView)?.imagePaste = { [weak self] image in Task { await self?.sendImage(image) } }
+        (view as? ShellTerminalView)?.softKeyAction = { [weak self] action in self?.onSoftKeyAction?(action) }
+        (view as? ShellTerminalView)?.onTapToType = { [weak self] in
+            guard self != nil else { return }
+            KeyboardPresence.shared.requestSoftKeyboard()
+        }
         view.optionAsMetaKey = true
         view.autocorrectionType = .no; view.autocapitalizationType = .none
         view.smartQuotesType = .no; view.smartDashesType = .no
@@ -582,6 +611,7 @@ final class ShellTerminalView: TerminalView {
         configureKeyboard()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(quickInput(_:)), name: Notification.Name("opad.quickTerminalInput"), object: nil)
+        center.addObserver(self, selector: #selector(configureKeyboard), name: KeyboardPresence.softKeyboardChangedNotification, object: nil)
         center.addObserver(self, selector: #selector(background), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(foreground), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(background), name: UIScene.didEnterBackgroundNotification, object: nil)
@@ -599,9 +629,26 @@ final class ShellTerminalView: TerminalView {
         }
     }
     @objc private func configureKeyboard() {
-        view.inputView = hardwareInput
+        let presence = KeyboardPresence.shared
+        let useEmpty = SoftKeyboardPolicy.usesEmptyInputView(
+            hardwareAttached: presence.attached,
+            softKeyboardRequested: presence.softKeyboardRequested
+        )
+        let target: UIView? = useEmpty ? hardwareInput : nil
+        let changed = (view.inputView !== target)
+        view.inputView = target
         view.inputAccessoryView = nil
-        view.reloadInputViews()
+        if changed || !useEmpty {
+            view.reloadInputViews()
+        }
+        guard !presence.attached else { return }
+        if !useEmpty {
+            if quickInputTile != nil && !view.isFirstResponder && view.window != nil {
+                _ = view.becomeFirstResponder()
+            }
+        } else if view.isFirstResponder {
+            _ = view.resignFirstResponder()
+        }
     }
     /// The bytes of a quick-input post addressed to this session's tile, else nil.
     func acceptedQuickInput(_ note: Notification) -> Data? {
