@@ -22,7 +22,7 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.1.0.ipa from the Releases page with
+   On Linux (no Xcode): tell me to install OPad-v0.1.1.ipa from the Releases page with
    AltStore or SideStore, then type `ssh <user>@<address>` in OPad's Terminal.
 ```
 
@@ -32,7 +32,7 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.1.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
+| **AltStore / SideStore** | Download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
@@ -42,7 +42,7 @@ Older iPad (A5–A11)? Try [Omarchy A](https://orchardlinux.org/omarchy-a/), rea
 
 ## What you get
 
-- **All 24 stock Omarchy themes**, each `colors.toml` copied unchanged from upstream. Option–T previews them live across the whole desktop, and any other theme's `colors.toml` dropped into Files joins the list.
+- **All 24 stock Omarchy themes**, each `colors.toml` copied unchanged from upstream. Option–Ctrl–T previews them live across the whole desktop, and any other theme's `colors.toml` dropped into Files joins the list.
 - **The Omarchy 4.6 window model:** dwindle tiling, floating windows with titlebars, the scrolling layout and the dock with minimize and restore. The logic follows a written contract with test vectors: [docs/SHARED-WM-CONTRACT.md](docs/SHARED-WM-CONTRACT.md).
 - **A five-zone bar** laid out by `bar.layout` in `shell.json`, with apps registering their own indicators through `BarWidgetRegistry`, plus JSON `custom/*` widgets run over SSH.
 - **Omarchy 4.6 notification boxes:** a Web Notification shim for web tiles, terminal OSC 9, 777 and 99, a Copy button for 2FA codes, quiet rules and lifetimes, and a local `/v1/notify` endpoint.
@@ -51,7 +51,7 @@ Older iPad (A5–A11)? Try [Omarchy A](https://orchardlinux.org/omarchy-a/), rea
 - **Media and PDF Viewer** with Apple Pencil PDF signing, video trim to MP4, and a slide presenter for Notes (`---` between slides).
 - **Dictation**, on-device or through your own speech server, typed into the focused terminal.
 - **A GPU terminal** built on SwiftTerm: SSH imports `~/.ssh/config`, honors `ProxyJump`, auto-attaches tmux and echoes ahead on slow links.
-- **Omarchy keys with Option as SUPER:** Option–Return terminal, Option–B browser, Option–H/J/K/L focus, Option–1…9 workspaces, Option–Space Omarchy Menu, Option–Shift–Space AppGrid.
+- **Omarchy 4.6 keys with Option as SUPER:** Option–Return terminal, Option–Shift–B browser, Option–arrows focus, Option–1…9 workspaces, Option–Space Omarchy Menu, Option–A AppGrid, Option–K keybindings.
 - **Two-way Omarchy 4.6 Sync** over your existing SSH sign-in: pull your host's theme, `shell.json`, web apps, notes and games, push yours back, or export everything as one bundle. Nothing is ever written over; see [Two-Way Omarchy 4.6 Sync](#two-way-omarchy-46-sync).
 - **Agents bar (Omarchy 4.6).** When your host reports coding-agent usage in `~/.local/state/omarchy/agents/usage/`, the bar shows the fullest limit (warning at 75%, error at 90%). Tap it for today's tokens and prompts and each agent's limits with reset countdowns. It reads those files over your SSH session and sends nothing anywhere. Place it with `omarchy.agents` in `bar.layout`, or switch it off in Settings or Omarchy Menu › Style › Bar.
 - **Game Vibes:** the four stock Omarchy 4.6 games (Cards, Checkmate, Death Wish, Neon Swarm) ship in the app and play offline in your theme from AppGrid or Omarchy Menu › Apps › Game Vibes. Omarchy Sync carries `~/Games/vibes/` both ways: Pull brings your host's games, Push sends yours back, and a game changed on both sides is kept beside the original as `<name>-ipad` or `<name>-host`, never written over. The stock games and three.js are MIT licensed; see [THIRD_PARTY.md](THIRD_PARTY.md).
@@ -115,13 +115,13 @@ OPad sends a 16 kHz mono WAV as multipart `file=dictation.wav` with `response_fo
 - **19 stock Web Apps** from Omarchy's catalog (ChatGPT, YouTube, WhatsApp, Spotify, Discord, Maps and more). None open by default.
 - **Auto-closing TUI tiles.** Launch a terminal program such as `btop` straight into a tile. The tile closes when the program exits.
 - **Wallpaper cycling** (Option–Ctrl–Space) and an **idle ASCII screensaver**.
-- **Clipboard History** (Option–Shift–V) keeps the last 50 entries.
+- **Clipboard History** (Option–Ctrl–V) keeps the last 50 entries.
 - **Mako-style notifications** with a Do Not Disturb toggle and replay (Option–Shift–D / Option–Shift–N).
 - **Voice dictation** (Option–Shift–X) types into the focused terminal. Speech recognition runs on the iPad by default; set `dictation.endpointURL` to send clips to your own Whisper- or Parakeet-compatible server instead ([setup](#voice-dictation-bring-your-own-whisper-or-parakeet-server)). If the on-device model is missing, OPad tells you how to install it.
-- **Hyprland window control:** resize (Option–Ctrl–H/J/K/L), split toggle (Option–\), true fullscreen (Option–F) and monocle (Option–Ctrl–F).
-- **Offline Markdown Notes** (Option–O).
+- **Hyprland window control:** resize (Option–Ctrl–arrows), split toggle (Option–J), float toggle (Option–T), layout cycle (Option–L), true fullscreen (Option–F) and monocle (Option–Ctrl–F).
+- **Offline Markdown Notes** (Option–Shift–W).
 - **Compact iPhone Mode** for narrow windows and small screens.
-- **UX polish:** multi-wallpaper packs per stock theme, touch-friendly Waybar context bar for tile actions, Cmd+= / Cmd+− / Cmd+0 terminal zoom, searchable Keybindings sheet (Option–Shift–/), and **Bonjour LAN SSH discovery** (`_ssh._tcp`).
+- **UX polish:** multi-wallpaper packs per stock theme, touch-friendly Waybar context bar for tile actions, Cmd+= / Cmd+− / Cmd+0 terminal zoom, searchable Keybindings sheet (Option–K), and **Bonjour LAN SSH discovery** (`_ssh._tcp`).
 
 </details>
 
@@ -179,29 +179,31 @@ Do these once in iPadOS Settings before you triple-click into Guided Access ([se
 | Action | Shortcut |
 |---|---|
 | Omarchy Menu | Option–Space |
-| AppGrid | Option–Shift–Space |
-| Open terminal, web, sketch | Option–Return, Option–B, Option–P |
+| AppGrid | Option–A |
+| Open terminal, web, sketch | Option–Return, Option–Shift–B (or Option–B), Option–P |
 | Private Browser | Option–Ctrl–Shift–B |
-| Files, Notes, Calculator | Option–Shift–F, Option–O, Option–Shift–Q |
+| Files, Notes, Calculator | Option–Shift–F, Option–Shift–W, Option–Shift–Q |
 | Open Linux GUI app | Option–G |
 | Capture and annotate | Option–Shift–C |
-| Clipboard history | Option–Shift–V |
+| Clipboard history | Option–Ctrl–V |
 | Notifications: Do Not Disturb, history | Option–Shift–D, Option–Shift–N |
 | Voice dictation | Option–Shift–X |
 | Cycle wallpaper | Option–Ctrl–Space |
-| Toggle the bar | Option–Shift–Ctrl–Space |
-| Resize focused tile | Option–Ctrl–H/J/K/L |
-| Toggle split direction | Option–\ |
+| Toggle the bar | Option–Shift–Space |
+| Resize focused tile (fine) | Option–Ctrl–arrows (Option–Ctrl–Shift–arrows) |
+| Toggle split direction | Option–J (or Option–\) |
 | True fullscreen, monocle | Option–F, Option–Ctrl–F |
-| Float or tuck the focused tile | Option–Ctrl–T |
-| Dock, lock | Option–Ctrl–D, Option–Ctrl–Q |
-| Focus left, down, up, right | Option–H/J/K/L or Option–arrows |
-| Swap tiles | Option–Shift–H/J/K/L |
+| Float or tuck the focused tile, float and pin it | Option–T, Option–O |
+| Cycle layout: tiling, floating, scrolling | Option–L |
+| Minimize, restore | Option–M, Option–Shift–M |
+| Dock, lock | Option–Ctrl–D, Option–Ctrl–L |
+| Focus left, down, up, right | Option–arrows |
+| Swap tiles | Option–Shift–arrows |
 | Switch workspace or move focused tile there | Option–1…9 or Option–Shift–1…9 |
-| Close tile | Option–W |
-| Keybindings sheet | Option–Shift–/ |
+| Close tile | Option–W or Option–Q |
+| Keybindings sheet | Option–K (or Option–Shift–/) |
 | Terminal zoom (in, out, reset) | Cmd+=, Cmd+−, Cmd+0 |
-| Themes, Wi-Fi, Settings / Hosts | Option–T, Option–N, Option–comma |
+| Themes, Wi-Fi, Settings / Hosts | Option–Ctrl–T, Option–Ctrl–N, Option–comma |
 
 Option–S shows or hides the floating scratchpad. An empty scratchpad opens a terminal. Option–Shift–S moves the focused tile into the scratchpad or returns it to the desktop. Its contents survive workspace changes and app restarts.
 
@@ -211,7 +213,7 @@ Tiles start headerless with square corners, 2 pt borders, 10 pt between tiles an
 
 To keep OPad awake, tap the battery in the Waybar and switch on **Stay awake** in the Power panel. It holds only while OPad is in the foreground; the screensaver and lock screen still let the display sleep. The Wi-Fi pill shows the current SSID when iPadOS provides it. The battery percentage appears when the device reports a level.
 
-Stock theme colors come from Omarchy. To install another theme, place its `colors.toml` at `On My iPad/OPad/Themes/<name>/colors.toml` in Files, reopen the app and select the theme with Option–T. See [the design spec](DESIGN.md) for the palette format and complete chord map.
+Stock theme colors come from Omarchy. To install another theme, place its `colors.toml` at `On My iPad/OPad/Themes/<name>/colors.toml` in Files, reopen the app and select the theme with Option–Ctrl–T. See [the design spec](DESIGN.md) for the palette format and complete chord map.
 
 ## Install details
 
@@ -219,7 +221,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.1.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh
@@ -353,7 +355,7 @@ Press Option+I in a Web tile to open its console. Filter by level or text, selec
 
 ### Use an external display
 
-Connect a USB-C monitor to put workspaces 1–5 on the monitor and 6–9 on the iPad. The workspace shortcuts focus the corresponding display. Option+M switches the keyboard target. Option+Shift+M moves the focused tile to the other display’s current workspace. Pencil stays on the iPad. Each display has its own scratchpad. Unplugging makes all nine workspaces available on iPad and returns the monitor’s tiles to the tablet. Reconnecting restores the monitor layout using the surviving tiles.
+Connect a USB-C monitor to put workspaces 1–5 on the monitor and 6–9 on the iPad. The workspace shortcuts focus the corresponding display. Option+Ctrl+M switches the keyboard target. Option+Ctrl+Shift+M moves the focused tile to the other display’s current workspace. Pencil stays on the iPad. Each display has its own scratchpad. Unplugging makes all nine workspaces available on iPad and returns the monitor’s tiles to the tablet. Reconnecting restores the monitor layout using the surviving tiles.
 
 ## Optional: embedded Tailscale
 

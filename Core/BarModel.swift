@@ -39,10 +39,10 @@ enum LayoutNotice {
     static func text(for mode: WorkspaceLayoutMode) -> String { "Workspace layout set to \(mode.rawValue)" }
 }
 
-/// ⌥⌃M outside a floating workspace (R22b w-NEW-3 / d-N10).
+/// ⌥M outside a floating workspace (R22b w-NEW-3 / d-N10).
 enum MinimizeNotice {
     static let replaceKey = "minimize-floating-only"
-    static let floatingOnly = "Minimize works on floating workspaces · ⌥⇧T to switch layout"
+    static let floatingOnly = "Minimize works on floating workspaces · ⌥L to switch layout"
 }
 
 /// Adds up small trackpad deltas until they make a wheel notch (upstream `Util.wheelSteps`).

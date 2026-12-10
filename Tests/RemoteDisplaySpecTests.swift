@@ -210,7 +210,7 @@ final class RemoteDisplaySpecTests: XCTestCase {
 
         // Leader chords route to OPad shell first; Escape, Cmd+C, Ctrl+[, and plain keys route to remote app.
         let leaderMatch = BindingKey.all.contains {
-            $0.matches(.keyboardH, flags: .alternate, leader: .option, rightHeld: false)
+            $0.matches(.keyboardLeftArrow, flags: .alternate, leader: .option, rightHeld: false)
         }
         XCTAssertEqual(RemoteDisplayKeyRoute.route(isPanelOpen: false, isLeaderChord: leaderMatch), .shell)
 

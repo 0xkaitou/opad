@@ -61,10 +61,10 @@ enum KeybindingsCatalog {
             KeybindingEntry(id: "gesture-workspace-trackpad-waybar", title: "Swipe workspace on the bar (trackpad)", action: "gesture-workspace-trackpad-waybar", category: .workspacesTiling, shortcut: "2-finger ← / → on bar", keywords: "swipe gesture trackpad touchpad top bar workspace switch"),
             KeybindingEntry(id: "gesture-workspace-trackpad-option", title: "Swipe workspace anywhere (trackpad)", action: "gesture-workspace-trackpad-option", category: .workspacesTiling, shortcut: "⌥ + 2-finger ← / →", keywords: "swipe gesture trackpad touchpad option alt workspace switch screen"),
             entry(forAction: "send1", title: "Move tile to workspace 1–9", overrideShortcut: "\(g) ⇧ 1–9", category: .workspacesTiling, keywords: "send move workspace 1 2 3 4 5 6 7 8 9", leader: leader),
-            entry(forAction: "left", title: "Focus left / down / up / right", overrideShortcut: "\(g) H J K L / ← ↓ ↑ →", category: .workspacesTiling, keywords: "focus move direction hjkl arrows left down up right", leader: leader),
-            entry(forAction: "swap-left", title: "Swap tile left / down / up / right", overrideShortcut: "\(g) ⇧ H J K L", category: .workspacesTiling, keywords: "swap reorder direction hjkl", leader: leader),
-            entry(forAction: "resize-left", title: "Resize tile (5% / fine 1%)", overrideShortcut: "\(g) ⌃ [⇧] H J K L", category: .workspacesTiling, keywords: "resize split width height fine", leader: leader),
-            entry(forAction: "togglesplit", title: "Toggle split orientation", category: .workspacesTiling, keywords: "split horizontal vertical layout", leader: leader),
+            entry(forAction: "left", title: "Focus left / down / up / right", overrideShortcut: "\(g) ← ↓ ↑ →", category: .workspacesTiling, keywords: "focus move direction arrows left down up right", leader: leader),
+            entry(forAction: "swap-left", title: "Swap tile left / down / up / right", overrideShortcut: "\(g) ⇧ ← ↓ ↑ →", category: .workspacesTiling, keywords: "swap reorder direction arrows", leader: leader),
+            entry(forAction: "resize-left", title: "Resize tile (5% / fine 1%)", overrideShortcut: "\(g) ⌃ [⇧] ← ↓ ↑ →", category: .workspacesTiling, keywords: "resize split width height fine arrows", leader: leader),
+            entry(forAction: "togglesplit", title: "Toggle split orientation", overrideShortcut: "\(g) J / \(g) \\", category: .workspacesTiling, keywords: "split horizontal vertical layout", leader: leader),
             entry(forAction: "popout-toggle", title: "Float window above the tiles / tuck it back", category: .workspacesTiling, keywords: "float pop out window tiled single", leader: leader),
             entry(forAction: "popout-pin", title: "Pin pop-out window across workspaces", category: .workspacesTiling, keywords: "pin pip picture floating follow workspaces", leader: leader),
             KeybindingEntry(id: "tile-private", title: "Hide window from agents (private) / show it again", action: "tile-private", category: .workspacesTiling, shortcut: "Omarchy Menu › System", keywords: "private hide agent screenshot privacy redact window"),
@@ -79,7 +79,7 @@ enum KeybindingsCatalog {
             entry(forAction: "scratchpad", title: "Toggle scratchpad", category: .workspacesTiling, keywords: "floating overlay terminal scratch", leader: leader),
             entry(forAction: "move-scratchpad", title: "Move tile to / from scratchpad", category: .workspacesTiling, keywords: "scratchpad stash pop", leader: leader),
             entry(forAction: "cycle-next", title: "Cycle focus next / previous", overrideShortcut: "\(g) ] / [", category: .workspacesTiling, keywords: "next prev cycle tile focus", leader: leader),
-            entry(forAction: "close", title: "Close focused tile", category: .workspacesTiling, keywords: "kill quit close window", leader: leader)
+            entry(forAction: "close", title: "Close focused tile", overrideShortcut: "\(g) W / \(g) Q", category: .workspacesTiling, keywords: "kill quit close window", leader: leader)
         ]
 
         // 2. Launchers & Apps
@@ -162,7 +162,7 @@ enum KeybindingsCatalog {
             entry(forAction: "minimal", title: "Toggle tile headers", category: .displaySystem, keywords: "chrome headers minimal bar", leader: leader),
             entry(forAction: "display-focus", title: "Focus external display", category: .displaySystem, keywords: "monitor screen external display", leader: leader),
             entry(forAction: "display-move", title: "Move tile to external display", category: .displaySystem, keywords: "monitor screen external move", leader: leader),
-            entry(forAction: "Keybindings", title: "Show keybindings cheat-sheet", category: .displaySystem, keywords: "help shortcuts cheat sheet", leader: leader)
+            entry(forAction: "Keybindings", title: "Show keybindings cheat-sheet", overrideShortcut: "\(g) K / \(g) ⇧ /", category: .displaySystem, keywords: "help shortcuts cheat sheet", leader: leader)
         ]
 
         return list

@@ -113,10 +113,10 @@ enum SplashModel {
 enum FirstRunToasts {
     struct Toast: Equatable { var key: String; var title: String; var body: String; var glyph: String; var action: String }
     static let all: [Toast] = [
-        Toast(key: "first-run-theme", title: "Try a different theme", body: "Change it any time with Super (⌥) + T",
+        Toast(key: "first-run-theme", title: "Try a different theme", body: "Change it any time with Super (⌥) + Ctrl + T",
               glyph: "\u{F0E0C}", action: "Themes"),
         // md-keyboard, the glyph the palette's Keybindings row uses (PaletteIcons).
-        Toast(key: "first-run-keybindings", title: "Learn Keybindings", body: "Super (⌥) + ? for cheatsheet.\nSuper (⌥) + Space for Omarchy Menu.",
+        Toast(key: "first-run-keybindings", title: "Learn Keybindings", body: "Super (⌥) + K for cheatsheet.\nSuper (⌥) + Space for Omarchy Menu.",
               glyph: "\u{F030C}", action: "Keybindings")
     ]
     static let keys: Set<String> = Set(all.map(\.key))

@@ -114,8 +114,7 @@ Upstream `SUPER+T` float toggle and `SUPER+O` pop out (float + pin). A popped-ou
 Pinned pop-outs follow the user across workspaces (`PopoutLayer.placements`): other workspaces' pinned ones draw first, then the active workspace's own. Fullscreen hides all; monocle keeps pinned only.
 Chrome: the same 30 pt titlebar as floating windows, with pin and tuck buttons instead of minimize.
 
-**Keybind conflict resolution.** OPad's plain `⌥T` is Themes and `⌥O` is Notes, so Notes keeps `⌥O` and the pop-out chords carry Control:
-`⌥⌃T` float / tuck the focused window, `⌥⌃O` pin / unpin it (pin = float + follow across workspaces). The Android port should keep the same chords where its modifier is free.
+**Chords.** Since v0.1.1 OPad uses the upstream chords: `⌥T` float / tuck the focused window, `⌥O` pin / unpin it (pin = float + follow across workspaces). Themes moved to `⌥⌃T` and Notes to `⌥⇧W`, as in Omarchy 4.6. The Android port should keep the same chords where its modifier is free.
 
 ## 11. Pointer drag (`Core/WindowPointerDrag.swift`)
 

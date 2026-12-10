@@ -55,7 +55,7 @@ Terminal palette follows upstream's own terminal templates (`default/themed/alac
 - Users place a folder `<name>/colors.toml` (the stock Omarchy format, e.g. a copy of an upstream theme or a community theme) in the app's Documents/`Themes/` directory (visible in the Files app; `UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`), or import via Settings -> Themes -> Import (document picker accepting a `colors.toml` file or a folder).
 - Required keys: `background`, `foreground`, `accent`, `lighter_background`, `muted`, `dark_foreground`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`. Optional: `selection`, `bright_*`, `bright_foreground`, `mode`. Missing optional keys fall back as: `selection` -> `muted`; `bright_X` -> `X`; `bright_foreground` -> `foreground`; `mode` -> derived from `background` luminance. A file missing a required key is rejected with a one-line error naming the key; the previous theme stays active.
 - Hex values accepted as `#rrggbb` (case-insensitive); other keys are ignored, never an error.
-- Imported themes appear in the theme switcher (Option+T) and palette alongside built-ins, sorted alphabetically with the built-ins first. Selection persists in `UserDefaults` `theme.id` (`builtin:<name>` or `user:<name>`); a missing theme falls back to `tokyo-night`.
+- Imported themes appear in the theme switcher (Option+Ctrl+T) and palette alongside built-ins, sorted alphabetically with the built-ins first. Selection persists in `UserDefaults` `theme.id` (`builtin:<name>` or `user:<name>`); a missing theme falls back to `tokyo-night`.
 - Switching themes re-renders at 0 ms. No gradients, blur, shadows or translucency in any theme. Light themes (`mode = "light"`) use the same mapping; nothing is inverted by the app.
 
 ### 1.2 Geometry tokens (pt)
@@ -156,9 +156,9 @@ Height 28 pt, full width, `surface` background, 1 pt `borderInactive` line along
 - 12 pt `fg` for title, `fgMuted` for the separator and host. Max width 50% of screen.
 
 **Right (leading -> trailing, 6 pt gaps)**
-1. **Wi-Fi pill** — icon + SSID (truncated at 14 chars), `ok` when connected, `warn` when connected without internet, `err`/slashed when off. Tap or Option+N opens the in-shell Wi-Fi modal (see 5.2).
+1. **Wi-Fi pill** — icon + SSID (truncated at 14 chars), `ok` when connected, `warn` when connected without internet, `err`/slashed when off. Tap or Option+Ctrl+N opens the in-shell Wi-Fi modal (see 5.2).
 2. **Audio pill** — speaker glyph; the pill hosts a transparent `AVRoutePickerView` over it so a tap opens the system route picker. Glyph reflects output route (speaker / headphones / AirPlay).
-3. **Theme pill** — theme name, colored dot in `accent`. Tap or Option+T opens the theme switcher.
+3. **Theme pill** — theme name, colored dot in `accent`. Tap or Option+Ctrl+T opens the theme switcher.
 4. **Battery** — `NN%` with a 12 x 6 pt battery glyph; `warn` <= 20%, `err` <= 10%, `ok` when charging. Uses `UIDevice.batteryLevel`, updated on notification.
 5. **Clock** — `EEE d MMM  HH:mm` in the device 24h/12h preference, refreshed on the minute boundary via a timer aligned to `:00`.
 
@@ -172,8 +172,8 @@ Pills: `surface` bg, `fg` text, no border, radius = `cornerRadius`. Pressed stat
 - Gap math: leaf rects computed from the layout area; two siblings are separated by exactly `innerGap` (5 pt), each giving 2.5 pt. Outer edges use the layout area edge (outerGap already applied). Pixel-snap all frames to 0.5 pt.
 - If a split would produce a child below `minTileSize`, the new tile is rejected with a 0 ms Waybar center flash in `warn` for 600 ms — except via the web `target=_blank` path, which instead opens in the **next workspace with room** (or replaces nothing).
 - Close tile: sibling absorbs the space.
-- Swap (Option+Shift+H/J/K/L): swap the focused leaf with the nearest leaf in that direction; focus follows the tile.
-- Focus move (Option+H/J/K/L, arrows): choose the neighbour whose rect overlaps the focused rect's edge in that direction, tie-break by overlap length then most recently focused. If none, no-op (no wraparound).
+- Swap (Option+Shift+arrows): swap the focused leaf with the nearest leaf in that direction; focus follows the tile.
+- Focus move (Option+arrows): choose the neighbour whose rect overlaps the focused rect's edge in that direction, tie-break by overlap length then most recently focused. If none, no-op (no wraparound).
 - Monocle (Option+F): focused tile fills the layout area (outerGap respected, innerGap not applicable). Toggle again restores the tree. Other tiles stay alive but hidden.
 - Max 9 workspaces, max 8 tiles per workspace.
 - State (trees, tiles, hosts, URLs, scroll position of terminals via tmux) persisted to disk on every structural change; restored on cold launch.
@@ -189,21 +189,31 @@ Leader is **Option (Alt)**, chosen because it never collides with iPadOS system 
 | Chord | Action |
 |---|---|
 | Option+Return | New SSH terminal tile (default host; picker if several and none default) |
-| Option+B | New web tile (opens URL bar focused) |
+| Option+Shift+B (or Option+B) | New web tile (opens URL bar focused) |
 | Option+P | New Apple Pencil canvas tile |
-| Option+Space | Omarchy command palette |
+| Option+Space | Omarchy Menu |
+| Option+A | AppGrid |
 | Option+1 … 9 | Switch to workspace N |
 | Option+Shift+1 … 9 | Move focused tile to workspace N |
-| Option+H / J / K / L | Focus left / down / up / right |
-| Option+Left / Down / Up / Right | Same as H / J / K / L |
-| Option+Shift+H / J / K / L | Swap focused tile left / down / up / right |
-| Option+F | Monocle fullscreen toggle |
-| Option+W | Close focused tile (terminals: confirm only if a foreground process other than the shell is detected) |
-| Option+T | Theme switcher |
-| Option+N | Wi-Fi modal |
+| Option+Left / Down / Up / Right | Focus left / down / up / right |
+| Option+Shift+arrows | Swap focused tile left / down / up / right |
+| Option+Ctrl+arrows (Option+Ctrl+Shift+arrows) | Resize focused tile 5% (1%) |
+| Option+F / Option+Ctrl+F | True fullscreen / monocle |
+| Option+T / Option+O | Float or tuck the focused tile / float and pin it |
+| Option+L | Cycle layout: tiling, floating, scrolling |
+| Option+J (or Option+\\) | Toggle split direction |
+| Option+M / Option+Shift+M | Minimize / restore |
+| Option+Ctrl+M / Option+Ctrl+Shift+M | Focus / move to the external display |
+| Option+W (or Option+Q) | Close focused tile (terminals: confirm only if a foreground process other than the shell is detected) |
+| Option+Shift+W | Notes |
+| Option+Ctrl+T | Theme switcher |
+| Option+Ctrl+N (or Option+N) | Wi-Fi modal |
+| Option+Ctrl+L | Lock screen |
+| Option+Ctrl+V | Clipboard history |
+| Option+Shift+Space | Show or hide the bar |
 | Option+, | Settings / Hosts |
 | Option+U | Toggle tile headers on/off (default off; see 5.1) |
-| Option+Shift+/ | Show keybinding cheat sheet |
+| Option+K (or Option+Shift+/) | Show keybinding cheat sheet |
 | Esc | Dismiss any modal |
 
 ### 4.2 Implementation rules (determinism)
@@ -238,7 +248,7 @@ Leader is **Option (Alt)**, chosen because it never collides with iPadOS system 
 
 ### 5.2 Modals
 
-Wi-Fi (Option+N), Theme switcher (Option+T), Palette (Option+Space) share modal chrome: centered 420 x up-to-360 pt, `surface`, 2 pt `borderActive`, entrance per 1.4 (`layersIn`/`fadeLayersIn`: fade only).
+Wi-Fi (Option+Ctrl+N), Theme switcher (Option+Ctrl+T), Palette (Option+Space) share modal chrome: centered 420 x up-to-360 pt, `surface`, 2 pt `borderActive`, entrance per 1.4 (`layersIn`/`fadeLayersIn`: fade only).
 - **Wi-Fi modal**: iOS provides no public API to scan or join arbitrary networks, so the modal is honest: it shows current SSID/IP/link state (via `NWPathMonitor` and `NEHotspotNetwork.fetchCurrent` with the Access Wi-Fi Information entitlement), a "Open Wi-Fi settings" row (`App-Prefs:root=WIFI` is **not** used because it is rejected in review; use `UIApplication.openSettingsURLString`), and a list of "known" networks only if the user opts in to `NEHotspotConfiguration` to join named networks they type (SSID + passphrase, stored in Keychain). Up/Down selects, Return acts.
 - **Theme switcher**: list of all built-in and imported themes with a 5-swatch strip each (bg, surface, accent, ok, err). Up/Down **previews live at 0 ms**, Return commits, Esc reverts.
 
@@ -308,7 +318,7 @@ Opens as a tile type (not a modal), list/detail: Hosts, Pinned web apps, Termina
 - [ ] Waybar is exactly 28 pt with the three zones above.
 - [ ] Every animation matches the 1.4 table (durations, curves, popin 87%); workspace switch is instant; nothing slides in from any edge.
 - [ ] Every chord in 4.1 works with the hardware keyboard and wins over the focused tile.
-- [ ] All 9 bundled stock themes load from verbatim upstream `colors.toml` files; a user-dropped `colors.toml` theme appears in Option+T.
+- [ ] All 9 bundled stock themes load from verbatim upstream `colors.toml` files; a user-dropped `colors.toml` theme appears in Option+Ctrl+T.
 - [ ] `target=_blank` opens a new tile; Pencil canvas holds 120 Hz while drawing.
 - [ ] First-run completes with a seeded or quick-added host and detects Guided Access.
 
@@ -667,7 +677,7 @@ Generic Arch/Omarchy Linux shell helper, MIT, no private values; it ships in the
 
 Portable rules live in `docs/SHARED-WM-CONTRACT.md`; this section records the iPad behaviour.
 
-- **Floating layout** (⌥⇧T cycles tiling/floating per workspace; `wm.workspaceLayout` sets the default). 30 pt titlebar above each frame, drag to move, 44 pt grip to resize, minimize (⌥⌃M) / unminimize (⌥⌃⇧M). New windows cascade 36 pt x4.
+- **Floating layout** (⌥L cycles tiling/floating/scrolling per workspace; `wm.workspaceLayout` sets the default). 30 pt titlebar above each frame, drag to move, 44 pt grip to resize, minimize (⌥M) / unminimize (⌥⇧M). New windows cascade 36 pt x4.
 - **Dock** (⌥⌃D reveals): shown on floating workspaces only; pinned apps, tap to launch/restore, drag to snap to the nearest edge, `dock.visibility` always|first-app|hidden|off.
-- **Lock screen** (⌥⌃Q, palette "Lock Screen", `wm.lock.afterMinutes` idle). Upstream chord SUPER+CTRL+L collides with resize-right, hence ⌥⌃Q. Blurred wallpaper over an opaque base, centred 381x67 field, 3 pt border (`borderActive`, error on failure). Unlock: Face ID/Touch ID (with device passcode fallback) if `lock.biometric`; else optional PIN; else a plain tap/keypress. No auth is forced unless configured. While locked all hotkeys, gestures, dictation and control-API commands are dropped.
+- **Lock screen** (⌥⌃L as upstream SUPER+CTRL+L, palette "Lock Screen", `wm.lock.afterMinutes` idle). Blurred wallpaper over an opaque base, centred 381x67 field, 3 pt border (`borderActive`, error on failure). Unlock: Face ID/Touch ID (with device passcode fallback) if `lock.biometric`; else optional PIN; else a plain tap/keypress. No auth is forced unless configured. While locked all hotkeys, gestures, dictation and control-API commands are dropped.
 - **Motion**: the wrong-answer shake (250 ms, x -14/12/-8/4/0) is the one owner-approved lock motion and uses `keyframeAnimator`; the lock overlay itself uses the stock layer transition.

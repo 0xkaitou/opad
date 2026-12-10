@@ -144,9 +144,9 @@ final class S10PowerTests: XCTestCase {
     func testS10KeyboardBindingsRegisteredWithoutCollisions() {
         XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardBackslash && $0.action == "togglesplit" && $0.flags == .alternate })
         XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardF && $0.action == "fullscreen" && $0.flags == .alternate })
-        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardO && $0.action == "notes" && $0.flags == .alternate })
-        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardJ && $0.action == "down" && $0.flags == .alternate })
-        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardM && $0.action == "display-focus" && $0.flags == .alternate })
+        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardW && $0.action == "notes" && $0.flags == [.alternate, .shift] })
+        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardJ && $0.action == "togglesplit" && $0.flags == .alternate })
+        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardM && $0.action == "display-focus" && $0.flags == [.alternate, .control] })
         for dir in Direction.allCases {
             XCTAssertTrue(BindingKey.all.contains { $0.action == "resize-" + dir.rawValue && $0.flags == [.alternate, .control] })
             XCTAssertTrue(BindingKey.all.contains { $0.action == "resize-fine-" + dir.rawValue && $0.flags == [.alternate, .control, .shift] })

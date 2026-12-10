@@ -218,7 +218,7 @@ final class FirstRunEdgeCaseTests: XCTestCase {
                 guard let signature = entry.probeSignature else { continue }
                 let key = BindingKey.all.first { $0.signature == signature && $0.action == entry.action }
                 XCTAssertNotNil(key, "\(entry.title) points at a binding that does not exist")
-                if let key, !entry.shortcut.contains("–"), !entry.shortcut.contains("/"), !entry.shortcut.contains("J K L") {
+                if let key, !entry.shortcut.contains("–"), !entry.shortcut.contains("/"), !entry.shortcut.contains("← ↓ ↑ →") {
                     XCTAssertEqual(entry.shortcut, key.hint(leader: leader), entry.title)
                 }
             }
@@ -229,7 +229,7 @@ final class FirstRunEdgeCaseTests: XCTestCase {
         var seen: [String: String] = [:]
         for key in BindingKey.all {
             if let other = seen[key.signature], other != key.action {
-                // Arrow keys intentionally duplicate hjkl actions; same action on a different signature is fine.
+                // An alias (same action on a different signature) is fine.
                 XCTFail("\(key.action) and \(other) share a chord")
             }
             seen[key.signature] = key.action
@@ -250,13 +250,13 @@ final class FirstRunEdgeCaseTests: XCTestCase {
 
     func testNewChordsForFloatingDockLockPopoutAreListed() {
         let byAction = Dictionary(uniqueKeysWithValues: KeybindingsCatalog.entries(leader: .option).map { ($0.action, $0.shortcut) })
-        XCTAssertEqual(byAction["layout"], "⌥ ⇧ T")
-        XCTAssertEqual(byAction["popout-toggle"], "⌥ ⌃ T")
-        XCTAssertEqual(byAction["popout-pin"], "⌥ ⌃ O")
-        XCTAssertEqual(byAction["lock"], "⌥ ⌃ Q")
+        XCTAssertEqual(byAction["layout"], "⌥ L")
+        XCTAssertEqual(byAction["popout-toggle"], "⌥ T")
+        XCTAssertEqual(byAction["popout-pin"], "⌥ O")
+        XCTAssertEqual(byAction["lock"], "⌥ ⌃ L")
         XCTAssertEqual(byAction["dock"], "⌥ ⌃ D")
-        XCTAssertEqual(byAction["minimize"], "⌥ ⌃ M")
-        XCTAssertEqual(byAction["unminimize"], "⌥ ⌃ ⇧ M")
+        XCTAssertEqual(byAction["minimize"], "⌥ M")
+        XCTAssertEqual(byAction["unminimize"], "⌥ ⇧ M")
         XCTAssertEqual(byAction["gui-app"], "⌥ G")
     }
 

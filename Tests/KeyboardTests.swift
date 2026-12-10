@@ -2,6 +2,58 @@ import UIKit
 import XCTest
 
 final class KeyboardTests: XCTestCase {
+    /// v0.1.1: Omarchy 4.6's keymap with Option as SUPER.
+    func testOmarchy46KeymapParity() {
+        func action(_ code: UIKeyboardHIDUsage, _ flags: UIKeyModifierFlags = .alternate) -> String? {
+            let hits = BindingKey.all.filter { $0.code == code && $0.flags == flags }
+            XCTAssertLessThanOrEqual(hits.count, 1, "\(code.rawValue)-\(flags.rawValue)")
+            return hits.first?.action
+        }
+        XCTAssertEqual(action(.keyboardT), "popout-toggle")
+        XCTAssertEqual(action(.keyboardL), "layout")
+        XCTAssertEqual(action(.keyboardO), "popout-pin")
+        XCTAssertEqual(action(.keyboardJ), "togglesplit")
+        XCTAssertEqual(action(.keyboardK), "Keybindings")
+        XCTAssertEqual(action(.keyboardT, [.alternate, .control]), "Themes")
+        XCTAssertEqual(action(.keyboardL, [.alternate, .control]), "lock")
+        XCTAssertEqual(action(.keyboardV, [.alternate, .control]), "Clipboard")
+        XCTAssertEqual(action(.keyboardM), "minimize")
+        XCTAssertEqual(action(.keyboardM, [.alternate, .shift]), "unminimize")
+        XCTAssertEqual(action(.keyboardM, [.alternate, .control]), "display-focus")
+        XCTAssertEqual(action(.keyboardM, [.alternate, .control, .shift]), "display-move")
+        XCTAssertEqual(action(.keyboardW, [.alternate, .shift]), "notes")
+        XCTAssertEqual(action(.keyboardSpacebar, [.alternate, .shift]), "toggle-bar")
+        XCTAssertEqual(action(.keyboardA), "AppGrid")
+        XCTAssertEqual(action(.keyboardW), "close")
+        XCTAssertEqual(action(.keyboardQ), "close")
+        XCTAssertEqual(action(.keyboardB, [.alternate, .shift]), "web")
+        XCTAssertEqual(action(.keyboardN, [.alternate, .control]), "Wi-Fi")
+        for (arrow, dir) in [(UIKeyboardHIDUsage.keyboardLeftArrow, "left"), (.keyboardDownArrow, "down"),
+                             (.keyboardUpArrow, "up"), (.keyboardRightArrow, "right")] {
+            XCTAssertEqual(action(arrow), dir)
+            XCTAssertEqual(action(arrow, [.alternate, .shift]), "swap-" + dir)
+            XCTAssertEqual(action(arrow, [.alternate, .control]), "resize-" + dir)
+            XCTAssertEqual(action(arrow, [.alternate, .control, .shift]), "resize-fine-" + dir)
+        }
+        // The old vim-key focus, swap and resize chords and the moved chords are gone.
+        for code: UIKeyboardHIDUsage in [.keyboardH, .keyboardJ, .keyboardK, .keyboardL] {
+            XCTAssertNil(action(code, [.alternate, .shift]))
+            XCTAssertNil(action(code, [.alternate, .control, .shift]))
+        }
+        XCTAssertNil(action(.keyboardH))
+        XCTAssertNil(action(.keyboardQ, [.alternate, .control]))
+        XCTAssertNil(action(.keyboardV, [.alternate, .shift]))
+        XCTAssertNil(action(.keyboardO, [.alternate, .control]))
+        let signatures = BindingKey.all.map(\.signature)
+        XCTAssertEqual(signatures.count, Set(signatures).count, "duplicate BindingKey signatures")
+        let catalog = Dictionary(KeybindingsCatalog.entries(leader: .option).map { ($0.action, $0.shortcut) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(catalog["Keybindings"], "⌥ K / ⌥ ⇧ /")
+        XCTAssertEqual(catalog["Themes"], "⌥ ⌃ T")
+        XCTAssertEqual(catalog["notes"], "⌥ ⇧ W")
+        XCTAssertEqual(catalog["AppGrid"], "⌥ A")
+        XCTAssertEqual(catalog["toggle-bar"], "⌥ ⇧ Space")
+    }
+
     func testLeaderRoutingRetainsShiftAndDoesNotConsumeMetaOrCmdAlone() {
         for binding in BindingKey.all {
             XCTAssertTrue(binding.matches(binding.code,flags:binding.flags,leader:.option,rightHeld:false))
@@ -35,9 +87,9 @@ final class KeyboardTests: XCTestCase {
             XCTAssertTrue(BindingKey.all.contains { $0.action == "ws\(index)" && $0.flags == .alternate })
             XCTAssertTrue(BindingKey.all.contains { $0.action == "send\(index)" && $0.flags == [.alternate,.shift] })
         }
-        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardSpacebar && $0.action == "AppGrid" })
+        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardA && $0.flags == .alternate && $0.action == "AppGrid" })
         for dir in Direction.allCases {
-            XCTAssertEqual(BindingKey.all.filter { $0.action == dir.rawValue }.count,2)
+            XCTAssertEqual(BindingKey.all.filter { $0.action == dir.rawValue }.count,1)
             XCTAssertTrue(BindingKey.all.contains { $0.action == "swap-" + dir.rawValue })
         }
     }

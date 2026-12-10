@@ -12,20 +12,20 @@ private struct Choice: Identifiable {
 }
 struct ShellPanel: View {
     /// The palette's verb rows: (title, hint, action). Hints are written with ⌥ and must match `BindingKey.all` (R22 A5:
-    /// monocle is ⌥⌃F and true fullscreen ⌥F, per Omarchy tiling.lua; the Omarchy Menu is ⌥Space, ⌥⇧Space is the AppGrid).
+    /// monocle is ⌥⌃F and true fullscreen ⌥F, per Omarchy tiling.lua; the Omarchy Menu is ⌥Space, ⌥A is the AppGrid).
     static let verbs: [(title: String, hint: String, action: String)] = {
         var verbs: [(title: String, hint: String, action: String)] = [
-        ("New terminal","⌥ ↵","terminal"),("Open browser","⌥ B","web"),("New sketch","⌥ P","pencil"),
-        ("New notes","⌥ O","notes"),("Files","⌥ ⇧ F","files"),("Private browser","⌥ ⌃ ⇧ B","browser-private"),("Calculator","⌥ ⇧ Q","calculator"),("Apps › Linux GUI app…","⌥ G","gui-app"),("Omarchy Menu","⌥ Space","Omarchy Menu"),
-        ("Switch theme","⌥ T","Themes"),(Wireless.panelTitle,"⌥ N","Wi-Fi"),("Settings / Hosts","⌥ ,","Settings / Hosts"),
-        ("Toggle monocle","⌥ ⌃ F","monocle"),("True fullscreen","⌥ F","fullscreen"),("Toggle split","⌥ \\","togglesplit"),
-        ("Cycle layout: tiling / floating / scrolling","⌥ ⇧ T","layout"),("Float / tuck window","⌥ ⌃ T","popout-toggle"),("Pin pop-out window","⌥ ⌃ O","popout-pin"),("Lock Screen","⌥ ⌃ Q","lock"),("Minimize window","⌥ ⌃ M","minimize"),("Restore minimized window","⌥ ⌃ ⇧ M","unminimize"),
+        ("New terminal","⌥ ↵","terminal"),("Open browser","⌥ ⇧ B","web"),("New sketch","⌥ P","pencil"),
+        ("New notes","⌥ ⇧ W","notes"),("Files","⌥ ⇧ F","files"),("Private browser","⌥ ⌃ ⇧ B","browser-private"),("Calculator","⌥ ⇧ Q","calculator"),("Apps › Linux GUI app…","⌥ G","gui-app"),("Omarchy Menu","⌥ Space","Omarchy Menu"),
+        ("Switch theme","⌥ ⌃ T","Themes"),(Wireless.panelTitle,"⌥ ⌃ N","Wi-Fi"),("Settings / Hosts","⌥ ,","Settings / Hosts"),
+        ("Toggle monocle","⌥ ⌃ F","monocle"),("True fullscreen","⌥ F","fullscreen"),("Toggle split","⌥ J","togglesplit"),
+        ("Cycle layout: tiling / floating / scrolling","⌥ L","layout"),("Float / tuck window","⌥ T","popout-toggle"),("Pin pop-out window","⌥ O","popout-pin"),("Lock Screen","⌥ ⌃ L","lock"),("Minimize window","⌥ M","minimize"),("Restore minimized window","⌥ ⇧ M","unminimize"),
         ("Close tile","⌥ W","close"),("Toggle headers","⌥ U","minimal"),
         ("Toggle scratchpad","⌥ S","scratchpad"),("Move to or from scratchpad","⌥ ⇧ S","move-scratchpad"),
-        ("Keybindings","⌥ ⇧ /","Keybindings"),("Run setup again","","Setup"),
+        ("Keybindings","⌥ K","Keybindings"),("Run setup again","","Setup"),
         ("Capture","⌥ ⇧ C","capture-annotate"),("Capture to Pencil (annotate)","⌥ ⇧ A","capture-pencil"),("Capture modes","","capture-modes"),("Capture workspace","","capture-workspace"),
-        ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⌃ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
-        ("Clipboard history","⌥ ⇧ V","Clipboard"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
+        ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
+        ("Clipboard history","⌥ ⌃ V","Clipboard"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
         ("Replay notifications","⌥ ⇧ N","replay-notifications"),("Voice dictation","⌥ ⇧ X","voice-dictation"),
         ("Share a folder over the file server…","","file-server-add-folder"),
         ("Connect to tailnet…","","tailnet-connect")

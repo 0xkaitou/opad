@@ -14,7 +14,7 @@ final class DelightCoreTests: XCTestCase {
         XCTAssertEqual(byAction["cycle-wallpaper"]?.first?.code, .keyboardSpacebar)
         XCTAssertEqual(byAction["cycle-wallpaper"]?.first?.flags, [.alternate, .control])
         XCTAssertEqual(byAction["Clipboard"]?.first?.code, .keyboardV)
-        XCTAssertEqual(byAction["Clipboard"]?.first?.flags, [.alternate, .shift])
+        XCTAssertEqual(byAction["Clipboard"]?.first?.flags, [.alternate, .control])
         XCTAssertEqual(byAction["toggle-dnd"]?.first?.code, .keyboardD)
         XCTAssertEqual(byAction["toggle-dnd"]?.first?.flags, [.alternate, .shift])
         XCTAssertEqual(byAction["replay-notifications"]?.first?.code, .keyboardN)

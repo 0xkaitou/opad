@@ -171,7 +171,7 @@ final class EdgeFirstRunTests: XCTestCase {
 
     func testDemoHelpListsLiveChordsAndHowToConnect() {
         let help = DemoShell.run("help", leader: "⌥").replacingOccurrences(of: "\u{1b}[1m", with: "")
-        for chord in ["⌥ ↵", "⌥ Space", "⌥ ⇧ Space", "⌥ ,", "⌥ ⇧ /", "⌥ ⇧ V", "⌥ S"] { XCTAssertTrue(help.contains(chord), chord) }
+        for chord in ["⌥ ↵", "⌥ Space", "⌥ A", "⌥ ,", "⌥ K", "⌥ ⌃ V", "⌥ S", "⌥ ⌃ T", "⌥ L", "⌥ T", "⌥ ⇧ W"] { XCTAssertTrue(help.contains(chord), chord) }
         XCTAssertTrue(help.contains("ssh user@host"))
         XCTAssertTrue(help.contains("Omarchy Menu → Setup → Import ~/.ssh/config…"))
         XCTAssertTrue(help.hasSuffix(DemoShell.prompt))

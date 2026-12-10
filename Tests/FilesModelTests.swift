@@ -106,7 +106,8 @@ final class FilesModelTests: XCTestCase {
         func cmd(_ k: FilesKey.Key, _ m: FilesKey.Modifiers = []) -> FilesCommand? { FilesKey(key: k, modifiers: m).command }
         XCTAssertEqual(cmd(.char("2"), .command), .view(.list))
         XCTAssertEqual(cmd(.char("3"), .control), .view(.grid))
-        XCTAssertEqual(cmd(.char("n"), [.control, .option]), .split)
+        XCTAssertEqual(cmd(.char("\\"), [.control, .option]), .split)
+        XCTAssertNil(cmd(.char("n"), [.control, .option]))
         XCTAssertEqual(cmd(.char("N"), [.command, .shift]), .newFolder)
         XCTAssertEqual(cmd(.char("l"), .command), .pathBar)
         XCTAssertEqual(cmd(.char("l"), .control), .pathBar)

@@ -922,7 +922,7 @@ struct FilesSidebarEntry: Identifiable, Equatable {
     static let shortcutList: [(String, String)] = [
         ("↑ ↓ ← →", "Move"), ("Return", "Open (.md / .txt in Notes)"), ("Space", "Preview"), ("Backspace", "Up a folder"),
         ("⌥← / ⌥→", "Back / Forward"), ("⌘L / ⌃L", "Edit the path"), ("/", "Search this folder and below"),
-        ("⌘1 2 3 / ⌃1 2 3", "Columns · List · Grid"), ("⌃⌥N", "Split pane"), ("Tab / ⇧Tab", "Sidebar and panes"),
+        ("⌘1 2 3 / ⌃1 2 3", "Columns · List · Grid"), ("⌃⌥\\", "Split pane"), ("Tab / ⇧Tab", "Sidebar and panes"),
         ("⌘C ⌘X ⌘V", "Copy · Cut · Paste (never overwrites)"), ("F2", "Rename"), ("Delete / ⌘Backspace", "Move to Trash"),
         ("⌘⇧N", "New folder"), ("⌘P", "Pin folder"), ("⌥Return", "Actions"), ("⌘⇧.", "Hidden files"), ("?", "This list"),
     ]

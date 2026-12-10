@@ -33,7 +33,7 @@ enum DemoShell {
             "    Guided Access so the bottom Dock sits flush.",
             "",
             "Try right now: \(cmd("theme")) \(dim)(roll dark theme)\(off)" + dot + "\(cmd("esc")) \(dim)(map ` → Esc)\(off)",
-            "  \(cmd("tour")) \(dim)(what OPad can do)\(off)" + dot + "\(cmd("keys")) \(dim)(\(leader) ⇧ /)\(off)" + dot + "\(cmd("help"))",
+            "  \(cmd("tour")) \(dim)(what OPad can do)\(off)" + dot + "\(cmd("keys")) \(dim)(\(leader) K)\(off)" + dot + "\(cmd("help"))",
             "",
         ].joined(separator: "\r\n") + "\r\n" + prompt
     }
@@ -42,12 +42,12 @@ enum DemoShell {
     static func tour(leader: String) -> [String] {
         let b = "\u{1b}[1m", dim = "\u{1b}[90m", off = "\u{1b}[0m"
         return ["\(b)What OPad can do\(off)",
-                "  Layouts     click the active workspace glyph in Waybar to cycle",
-                "              Tiling → Floating → Scrolling",
-                "  Themes      \(leader) T previews all 24 stock themes live",
+                "  Layouts     \(leader) L cycles Tiling → Floating → Scrolling (or click",
+                "              the active workspace glyph); \(leader) T floats one window",
+                "  Themes      \(leader) ⌃ T previews all 24 stock themes live",
                 "  Waybar      double-click empty bar: Clear → Liquid Glass → Opaque",
                 "  Files       Folio Files, Camera Roll and the Web File Picker",
-                "  Games       Game Vibes: offline games in \(leader) ⇧ Space (AppGrid)",
+                "  Games       Game Vibes: offline games in \(leader) A (AppGrid)",
                 "  Kiosk       Guided Access: no Home swipe, the Dock sits flush",
                 "\(dim)type guided for Guided Access steps, keys for every binding.\(off)"]
     }
@@ -58,9 +58,10 @@ enum DemoShell {
 
     static func help(leader: String) -> [String] {
         let chords: [(String, String)] = [
-            ("↵", "new terminal"), ("Space", "Omarchy Menu"), ("⇧ Space", "AppGrid"),
-            (",", "Settings / Hosts"), ("B", "web tile"), ("O", "notes"), ("S", "scratchpad"),
-            ("⇧ V", "clipboard history"), ("W", "close tile"), ("⇧ /", "all keybindings"),
+            ("↵", "new terminal"), ("Space", "Omarchy Menu"), ("A", "AppGrid"),
+            (",", "Settings / Hosts"), ("⇧ B", "web tile"), ("⇧ W", "notes"), ("S", "scratchpad"),
+            ("⌃ T", "themes"), ("L", "cycle layout"), ("T", "float window"),
+            ("⌃ V", "clipboard history"), ("W", "close tile"), ("K", "all keybindings"),
         ]
         var lines = ["\u{1b}[1mCommands\u{1b}[0m",
                      "  connect  ssh user@host  agent  esc  theme  tour  guided  keys  welcome",
@@ -89,9 +90,9 @@ enum DemoShell {
                 "  normal  " + row(40),
                 "  bright  " + row(100),
                 "",
-                "  " + pad("Theme", 10) + "\(leader) T to preview all 24 stock themes",
+                "  " + pad("Theme", 10) + "\(leader) ⌃ T to preview all 24 stock themes",
                 "  " + pad("Menu", 10) + "\(leader) Space for the Omarchy Menu",
-                "  " + pad("Keys", 10) + "\(leader) ⇧ / for every binding"]
+                "  " + pad("Keys", 10) + "\(leader) K for every binding"]
     }
 
     /// Output for one entered line, already terminated with a fresh prompt.
@@ -199,7 +200,7 @@ enum DemoShell {
     static func themeSwitched(_ name: String, leader: String) -> [String] {
         func row(_ base: Int) -> String { (0..<8).map { "\u{1b}[\(base + $0)m  \u{1b}[0m" }.joined() }
         return ["Theme: \u{1b}[1m\(name)\u{1b}[0m", "  " + row(40), "  " + row(100),
-                "\u{1b}[90mtheme again for another, \(leader) T to browse them all.\u{1b}[0m"]
+                "\u{1b}[90mtheme again for another, \(leader) ⌃ T to browse them all.\u{1b}[0m"]
     }
 
     static let guided = [

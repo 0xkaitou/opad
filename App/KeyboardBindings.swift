@@ -23,70 +23,77 @@ struct BindingKey {
         switch input {
         case " ": label = "Space"
         case "\r": label = "↵"
+        case UIKeyCommand.inputLeftArrow: label = "←"
+        case UIKeyCommand.inputDownArrow: label = "↓"
+        case UIKeyCommand.inputUpArrow: label = "↑"
+        case UIKeyCommand.inputRightArrow: label = "→"
         default: label = input.uppercased()
         }
         parts.append(label)
         return parts.joined(separator: " ")
     }
 
+    /// Omarchy 4.6 keymap with Option as SUPER (v0.1.1 parity). When an action has several chords, the first is the
+    /// one the cheat-sheet shows, so the upstream chord comes first and an OPad alias after it.
     static let all: [BindingKey] = {
         var keys: [BindingKey] = [
-            .init(code: .keyboardReturnOrEnter,input:"\r",action:"terminal"), .init(code:.keyboardB,input:"b",action:"web"),
-            .init(code:.keyboardP,input:"p",action:"pencil"), .init(code:.keyboardSpacebar,input:" ",action:"Omarchy Menu"),
-            .init(code:.keyboardSpacebar,input:" ",action:"AppGrid",flags:[.alternate,.shift]),
+            // Applications
+            .init(code:.keyboardReturnOrEnter,input:"\r",action:"terminal"),
+            .init(code:.keyboardB,input:"b",action:"web",flags:[.alternate,.shift]), .init(code:.keyboardB,input:"b",action:"web"),
+            .init(code:.keyboardB,input:"b",action:"browser-private",flags:[.alternate,.shift,.control]),
+            .init(code:.keyboardF,input:"f",action:"files",flags:[.alternate,.shift]),
+            .init(code:.keyboardW,input:"w",action:"notes",flags:[.alternate,.shift]),
+            .init(code:.keyboardQ,input:"q",action:"calculator",flags:[.alternate,.shift]),
+            .init(code:.keyboardP,input:"p",action:"pencil"),
+            .init(code:.keyboardG,input:"g",action:"gui-app"),
+            .init(code:.keyboardI,input:"i",action:"web-console"),
+            // Menus, themes, keybindings and utilities
+            .init(code:.keyboardSpacebar,input:" ",action:"Omarchy Menu"),
+            .init(code:.keyboardA,input:"a",action:"AppGrid"),
+            .init(code:.keyboardK,input:"k",action:"Keybindings"),
+            .init(code:.keyboardSlash,input:"/",action:"Keybindings",flags:[.alternate,.shift]),
+            .init(code:.keyboardT,input:"t",action:"Themes",flags:[.alternate,.control]),
+            .init(code:.keyboardSpacebar,input:" ",action:"Themes",flags:[.alternate,.shift,.control]),
+            .init(code:.keyboardL,input:"l",action:"lock",flags:[.alternate,.control]),
+            .init(code:.keyboardV,input:"v",action:"Clipboard",flags:[.alternate,.control]),
             .init(code:.keyboardE,input:"e",action:"Emojis",flags:[.alternate,.control]),
-            .init(code:.keyboardF,input:"f",action:"fullscreen"), .init(code:.keyboardW,input:"w",action:"close"),
-            .init(code:.keyboardT,input:"t",action:"Themes"), .init(code:.keyboardN,input:"n",action:"Wi-Fi"),
-            .init(code:.keyboardComma,input:",",action:"Settings / Hosts"), .init(code:.keyboardU,input:"u",action:"minimal"),
+            .init(code:.keyboardSpacebar,input:" ",action:"cycle-wallpaper",flags:[.alternate,.control]),
+            .init(code:.keyboardSpacebar,input:" ",action:"toggle-bar",flags:[.alternate,.shift]),
+            .init(code:.keyboardD,input:"d",action:"dock",flags:[.alternate,.control]),
+            .init(code:.keyboardN,input:"n",action:"Wi-Fi",flags:[.alternate,.control]), .init(code:.keyboardN,input:"n",action:"Wi-Fi"),
+            .init(code:.keyboardComma,input:",",action:"Settings / Hosts"),
+            .init(code:.keyboardU,input:"u",action:"minimal"),
+            // Window and workspace tiling
+            .init(code:.keyboardW,input:"w",action:"close"), .init(code:.keyboardQ,input:"q",action:"close"),
+            .init(code:.keyboardT,input:"t",action:"popout-toggle"),
+            .init(code:.keyboardL,input:"l",action:"layout"),
+            .init(code:.keyboardO,input:"o",action:"popout-pin"),
+            .init(code:.keyboardJ,input:"j",action:"togglesplit"), .init(code:.keyboardBackslash,input:"\\",action:"togglesplit"),
+            .init(code:.keyboardM,input:"m",action:"minimize"),
+            .init(code:.keyboardM,input:"m",action:"unminimize",flags:[.alternate,.shift]),
+            .init(code:.keyboardM,input:"m",action:"display-focus",flags:[.alternate,.control]),
+            .init(code:.keyboardM,input:"m",action:"display-move",flags:[.alternate,.control,.shift]),
+            .init(code:.keyboardF,input:"f",action:"fullscreen"),
+            .init(code:.keyboardF,input:"f",action:"monocle",flags:[.alternate,.control]),
             .init(code:.keyboardS,input:"s",action:"scratchpad"), .init(code:.keyboardS,input:"s",action:"move-scratchpad",flags:[.alternate,.shift]),
-            .init(code:.keyboardSlash,input:"/",action:"Keybindings",flags:[.alternate,.shift])
+            .init(code:.keyboardCloseBracket,input:"]",action:"cycle-next"),
+            .init(code:.keyboardOpenBracket,input:"[",action:"cycle-prev"),
+            // Capture and delight
+            .init(code:.keyboardC,input:"c",action:"capture-annotate",flags:[.alternate,.shift]),
+            .init(code:.keyboardA,input:"a",action:"capture-pencil",flags:[.alternate,.shift]),
+            .init(code:.keyboardD,input:"d",action:"toggle-dnd",flags:[.alternate,.shift]),
+            .init(code:.keyboardN,input:"n",action:"replay-notifications",flags:[.alternate,.shift]),
+            .init(code:.keyboardX,input:"x",action:"voice-dictation",flags:[.alternate,.shift])
         ]
-        keys.append(.init(code:.keyboardG,input:"g",action:"gui-app"))
-        keys.append(.init(code:.keyboardI,input:"i",action:"web-console"))
-        keys.append(.init(code:.keyboardM,input:"m",action:"display-focus"))
-        keys.append(.init(code:.keyboardM,input:"m",action:"display-move",flags:[.alternate,.shift]))
-        // S9 Omarchy Signature Delight chords (reconciled per SPEC-S9-S11 Section 0)
-        keys.append(.init(code:.keyboardC,input:"c",action:"capture-annotate",flags:[.alternate,.shift]))
-        keys.append(.init(code:.keyboardA,input:"a",action:"capture-pencil",flags:[.alternate,.shift]))
-        keys.append(.init(code:.keyboardSpacebar,input:" ",action:"cycle-wallpaper",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardV,input:"v",action:"Clipboard",flags:[.alternate,.shift]))
-        keys.append(.init(code:.keyboardD,input:"d",action:"toggle-dnd",flags:[.alternate,.shift]))
-        keys.append(.init(code:.keyboardN,input:"n",action:"replay-notifications",flags:[.alternate,.shift]))
-        keys.append(.init(code:.keyboardX,input:"x",action:"voice-dictation",flags:[.alternate,.shift]))
-        // S10 Power-user & compact iPhone chords (reconciled per SPEC-S9-S11 Section 0)
-        // Omarchy tiling.lua: SUPER+F true fullscreen (bar hidden), SUPER+CTRL+F the tiled/monocle fullscreen (bar kept).
-        keys.append(.init(code:.keyboardF,input:"f",action:"monocle",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardBackslash,input:"\\",action:"togglesplit"))
-        // Omarchy 4.6 floating layout (upstream SUPER+L / SUPER+M); ⌥L is taken by focus-right, so the cycle sits on ⌥⇧T.
-        keys.append(.init(code:.keyboardT,input:"t",action:"layout",flags:[.alternate,.shift]))
-        // Single-window float on a tiled workspace (⌥T is Themes, ⌥O is Notes, so the pop-out chords carry ⌃).
-        keys.append(.init(code:.keyboardT,input:"t",action:"popout-toggle",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardO,input:"o",action:"popout-pin",flags:[.alternate,.control]))
-        // Upstream lock is SUPER+CTRL+L; here ⌥⌃L is resize-right, so the lock chord is ⌥⌃Q.
-        keys.append(.init(code:.keyboardQ,input:"q",action:"lock",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardD,input:"d",action:"dock",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardM,input:"m",action:"minimize",flags:[.alternate,.control]))
-        keys.append(.init(code:.keyboardM,input:"m",action:"unminimize",flags:[.alternate,.control,.shift]))
-        keys.append(.init(code:.keyboardO,input:"o",action:"notes"))
-        // Omarchy 4.5 Folio (SUPER+SHIFT+F): the native Files tile.
-        keys.append(.init(code:.keyboardF,input:"f",action:"files",flags:[.alternate,.shift]))
-        // A Private (incognito) browser: SUPER+SHIFT+CTRL+B.
-        keys.append(.init(code:.keyboardB,input:"b",action:"browser-private",flags:[.alternate,.shift,.control]))
-        // Omarchy's calculator (SUPER+SHIFT+Q in our leader terms): a compact floating Calculator tile.
-        keys.append(.init(code:.keyboardQ,input:"q",action:"calculator",flags:[.alternate,.shift]))
-        // Omarchy's toggle-bar (SUPER+SHIFT+SPACE upstream; ⌥⇧Space is the AppGrid here): shows or hides the bar.
-        keys.append(.init(code:.keyboardSpacebar,input:" ",action:"toggle-bar",flags:[.alternate,.shift,.control]))
-        keys.append(.init(code:.keyboardCloseBracket,input:"]",action:"cycle-next"))
-        keys.append(.init(code:.keyboardOpenBracket,input:"[",action:"cycle-prev"))
-        let moves: [(UIKeyboardHIDUsage,String,UIKeyboardHIDUsage,String,Direction)] = [
-            (.keyboardH,"h",.keyboardLeftArrow,UIKeyCommand.inputLeftArrow,.left), (.keyboardJ,"j",.keyboardDownArrow,UIKeyCommand.inputDownArrow,.down),
-            (.keyboardK,"k",.keyboardUpArrow,UIKeyCommand.inputUpArrow,.up), (.keyboardL,"l",.keyboardRightArrow,UIKeyCommand.inputRightArrow,.right)]
-        for (code, input, arrow, symbol, dir) in moves {
-            keys.append(.init(code:code,input:input,action:dir.rawValue))
+        // Omarchy 4.6 arrows: SUPER focus, SUPER+SHIFT swap, SUPER+CTRL resize, SUPER+CTRL+SHIFT fine resize.
+        let arrows: [(UIKeyboardHIDUsage,String,Direction)] = [
+            (.keyboardLeftArrow,UIKeyCommand.inputLeftArrow,.left), (.keyboardDownArrow,UIKeyCommand.inputDownArrow,.down),
+            (.keyboardUpArrow,UIKeyCommand.inputUpArrow,.up), (.keyboardRightArrow,UIKeyCommand.inputRightArrow,.right)]
+        for (arrow, symbol, dir) in arrows {
             keys.append(.init(code:arrow,input:symbol,action:dir.rawValue))
-            keys.append(.init(code:code,input:input,action:"swap-"+dir.rawValue,flags:[.alternate,.shift]))
-            keys.append(.init(code:code,input:input,action:"resize-"+dir.rawValue,flags:[.alternate,.control]))
-            keys.append(.init(code:code,input:input,action:"resize-fine-"+dir.rawValue,flags:[.alternate,.control,.shift]))
+            keys.append(.init(code:arrow,input:symbol,action:"swap-"+dir.rawValue,flags:[.alternate,.shift]))
+            keys.append(.init(code:arrow,input:symbol,action:"resize-"+dir.rawValue,flags:[.alternate,.control]))
+            keys.append(.init(code:arrow,input:symbol,action:"resize-fine-"+dir.rawValue,flags:[.alternate,.control,.shift]))
         }
         for i in 1...9 {
             let code = UIKeyboardHIDUsage(rawValue: UIKeyboardHIDUsage.keyboard1.rawValue+i-1)!

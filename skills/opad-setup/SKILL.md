@@ -9,7 +9,7 @@ Works with any coding agent that can run shell commands (Claude Code, Codex, Gem
 
 ## No Mac? Use SideStore or AltStore
 
-Building OPad needs a Mac with Xcode. Without one, skip steps 2 and 3: download `OPad-v0.1.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and have the user install it with SideStore or AltStore and a free Apple ID (human step). A free Apple ID's signature lasts 7 days, so SideStore or AltStore must refresh it. Then continue at step 4. `seed-ssh.sh` and `screen-ipad.sh` work from Linux too, through pymobiledevice3.
+Building OPad needs a Mac with Xcode. Without one, skip steps 2 and 3: download `OPad-v0.1.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and have the user install it with SideStore or AltStore and a free Apple ID (human step). A free Apple ID's signature lasts 7 days, so SideStore or AltStore must refresh it. Then continue at step 4. `seed-ssh.sh` and `screen-ipad.sh` work from Linux too, through pymobiledevice3.
 
 ## Rules
 

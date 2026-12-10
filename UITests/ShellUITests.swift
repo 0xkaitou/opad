@@ -132,9 +132,9 @@ final class ShellUITests: XCTestCase {
         try key(4, [])
         let value = try XCTUnwrap(url.value as? String)
         XCTAssertTrue(value.contains("a"))
-        // With one leaf every direction is a no-op. A leaked press would
-        // insert ˙, ∆, ˚, or ¬ into the focused address field.
-        for usage in [11, 13, 14, 15] { try key(usage) }
+        // With one leaf every direction is a no-op. A leaked Option press would
+        // edit the focused address field instead of moving focus.
+        for usage in [80, 81, 82, 79] { try key(usage) }
         XCTAssertEqual(url.value as? String, value)
     }
 
@@ -226,7 +226,7 @@ final class ShellUITests: XCTestCase {
     }
 
     func testPaletteSearchAndThemes() throws {
-        try key(23)
+        try key(23,[226,224]) // Super+Ctrl+T: Themes
         app.buttons.matching(NSPredicate(format:"label CONTAINS[c] %@", "Tokyo Night")).firstMatch.tap()
         app.buttons["Pen"].tap()
         let start = app.coordinate(withNormalizedOffset:CGVector(dx:0.65,dy:0.76))
@@ -262,10 +262,10 @@ final class ShellUITests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout:4))
         try key(55,[227])
         XCTAssertTrue(search.waitForNonExistence(timeout:3))
-        try key(23)
+        try key(23,[226,224]) // Super+Ctrl+T: Themes
         app.buttons.matching(NSPredicate(format:"label CONTAINS[c] %@", "Rose Pine")).firstMatch.tap()
         try capture("rose-pine")
-        try key(23)
+        try key(23,[226,224]) // Super+Ctrl+T: Themes
         app.buttons.matching(NSPredicate(format:"label CONTAINS[c] %@", "Tokyo Night")).firstMatch.tap()
     }
 }

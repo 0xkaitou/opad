@@ -24,7 +24,7 @@ enum WindowTileHint {
     static let title = "Window tiled"
     static let replaceKey = "window-tile-hint"
     /// OPad's binding for the float toggle (upstream: Super + T).
-    static let floatShortcut = "Option + Ctrl + T"
+    static let floatShortcut = "Option + T"
     static func body(floatShortcut: String = WindowTileHint.floatShortcut) -> String { "Float it again using \(floatShortcut)." }
     static func shouldShow(hinted: Bool) -> Bool { !hinted }
 }

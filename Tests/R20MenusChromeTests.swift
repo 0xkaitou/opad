@@ -165,9 +165,9 @@ final class R20MenusChromeTests: XCTestCase {
         XCTAssertTrue(KeybindingMenuRows.filter(rows, query: "zzzzqq").isEmpty)
     }
 
-    func testBindingsRouteSpaceToMenuAndShiftSpaceToAppGrid() {
+    func testBindingsRouteSpaceToMenuAndAToAppGrid() {
         XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardSpacebar && $0.flags == .alternate && $0.action == "Omarchy Menu" })
-        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardSpacebar && $0.flags == [.alternate, .shift] && $0.action == "AppGrid" })
+        XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardA && $0.flags == .alternate && $0.action == "AppGrid" })
         XCTAssertTrue(BindingKey.all.contains { $0.code == .keyboardE && $0.flags == [.alternate, .control] && $0.action == "Emojis" })
     }
 }

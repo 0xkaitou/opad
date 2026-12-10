@@ -6,7 +6,7 @@ Short answers to common questions. For setup, see [skills/opad-setup/SKILL.md](.
 
 ### Do I need a paid Apple Developer account?
 
-No. A free Apple ID installs OPad, either from `OPad-v0.1.0.ipa` in [Releases](https://github.com/0xkaitou/opad/releases) through AltStore or SideStore, or by building the `OPad` scheme in Xcode.
+No. A free Apple ID installs OPad, either from `OPad-v0.1.1.ipa` in [Releases](https://github.com/0xkaitou/opad/releases) through AltStore or SideStore, or by building the `OPad` scheme in Xcode.
 
 | | Free Apple ID | Paid Apple Developer account |
 |---|---|---|
@@ -56,7 +56,7 @@ Each button runs once and finishes; nothing syncs in the background. If both sid
 
 ### What is Game Vibes?
 
-Omarchy 4.6's small offline browser games. Cards, Checkmate, Death Wish and Neon Swarm ship inside OPad and play from AppGrid (Option–Shift–Space) or **Omarchy Menu › Apps › Game Vibes**. Each game opens in the current theme's colors. Sync carries `~/Games/vibes/` both ways, so games you add on the host show up on the iPad. To add one by hand, copy its folder into Files › On My iPad › OPad › Games/vibes/. Games run from local files with no network access. To write your own, see the Game Vibes recipe in [AGENTS.md](../AGENTS.md).
+Omarchy 4.6's small offline browser games. Cards, Checkmate, Death Wish and Neon Swarm ship inside OPad and play from AppGrid (Option–A) or **Omarchy Menu › Apps › Game Vibes**. Each game opens in the current theme's colors. Sync carries `~/Games/vibes/` both ways, so games you add on the host show up on the iPad. To add one by hand, copy its folder into Files › On My iPad › OPad › Games/vibes/. Games run from local files with no network access. To write your own, see the Game Vibes recipe in [AGENTS.md](../AGENTS.md).
 
 ### What is the Agents bar?
 

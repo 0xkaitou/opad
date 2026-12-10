@@ -136,7 +136,7 @@ final class FloatTilingUXTests: XCTestCase {
         XCTAssertTrue(WindowTileHint.shouldShow(hinted: false))
         XCTAssertFalse(WindowTileHint.shouldShow(hinted: true))
         XCTAssertEqual(WindowTileHint.title, "Window tiled")
-        XCTAssertEqual(WindowTileHint.body(), "Float it again using Option + Ctrl + T.")
+        XCTAssertEqual(WindowTileHint.body(), "Float it again using Option + T.")
         XCTAssertEqual(WindowTileHint.glyph, "\u{F106C}")
     }
 }

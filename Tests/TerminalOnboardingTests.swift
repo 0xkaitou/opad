@@ -85,7 +85,7 @@ final class TerminalOnboardingTests: XCTestCase {
                        " 3  Lock out iPadOS gestures (recommended): triple-click power for",
                        "Guided Access so the bottom Dock sits flush",
                        "Try right now: theme (roll dark theme) · esc (map ` → Esc)",
-                       "tour (what OPad can do) · keys (⌥ ⇧ /) · help"] {
+                       "tour (what OPad can do) · keys (⌥ K) · help"] {
             XCTAssertTrue(text.contains(needle), needle)
         }
         let lines = text.components(separatedBy: "\r\n")
@@ -137,7 +137,7 @@ final class TerminalOnboardingTests: XCTestCase {
 
     func testTourListsTheSignatureTricks() {
         let tour = plain(DemoShell.run("tour", leader: "⌥"))
-        for needle in ["Tiling → Floating → Scrolling", "active workspace glyph", "⌥ T previews all 24 stock themes",
+        for needle in ["Tiling → Floating → Scrolling", "active workspace glyph", "⌥ ⌃ T previews all 24 stock themes", "⌥ L cycles", "⌥ T floats one window",
                        "double-click", "Clear → Liquid Glass → Opaque", "Folio Files", "Camera Roll", "Web File Picker",
                        "Game Vibes", "Guided Access"] {
             XCTAssertTrue(tour.contains(needle), needle)
@@ -238,8 +238,8 @@ final class TerminalOnboardingTests: XCTestCase {
 
     func testFirstRunCopySaysSuperLikeOmarchyNeverLeader() {
         let bodies = FirstRunToasts.all.map(\.body).joined(separator: "\n")
-        XCTAssertTrue(bodies.contains("Super (⌥) + T"))
-        XCTAssertTrue(bodies.contains("Super (⌥) + ? for cheatsheet."))
+        XCTAssertTrue(bodies.contains("Super (⌥) + Ctrl + T"))
+        XCTAssertTrue(bodies.contains("Super (⌥) + K for cheatsheet."))
         XCTAssertFalse(bodies.contains("Leader"))
     }
 

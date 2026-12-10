@@ -22,7 +22,7 @@ final class R22bPolishTests: XCTestCase {
 
     func testMinimizeHintNamesTheLayoutSwitch() {
         XCTAssertTrue(MinimizeNotice.floatingOnly.contains("floating"))
-        XCTAssertTrue(MinimizeNotice.floatingOnly.contains("⌥⇧T"))
+        XCTAssertTrue(MinimizeNotice.floatingOnly.contains("⌥L"))
     }
 
     // MARK: p-N5: transient bar messages clear themselves; "screensaver" finds the local one

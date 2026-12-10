@@ -87,12 +87,12 @@ import UIKit
         XCTAssertEqual(files.panes[0].mode, .list)
         XCTAssertTrue(files.handle(FilesKey(key: .char("3"), modifiers: .control)))
         XCTAssertEqual(files.panes[0].mode, .grid)
-        XCTAssertTrue(files.handle(FilesKey(key: .char("n"), modifiers: [.control, .option])))
+        XCTAssertTrue(files.handle(FilesKey(key: .char("\\"), modifiers: [.control, .option])))
         XCTAssertEqual(files.panes.count, 2)
         XCTAssertEqual(files.active, 1)
         XCTAssertTrue(files.handle(FilesKey(key: .tab)))
         XCTAssertEqual(files.focus, .sidebar)
-        XCTAssertTrue(files.handle(FilesKey(key: .char("n"), modifiers: [.control, .option])))
+        XCTAssertTrue(files.handle(FilesKey(key: .char("\\"), modifiers: [.control, .option])))
         XCTAssertEqual(files.panes.count, 1)
     }
 

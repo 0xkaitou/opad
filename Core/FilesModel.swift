@@ -354,7 +354,8 @@ struct FilesKey: Equatable, Sendable {
                 if c == "/" { return .search }
                 if c == "?" { return .shortcuts }
             }
-            if m == [.control, .option] && lower == "n" { return .split }
+            // v0.1.1: ⌃⌥N is the shell's Wi-Fi chord (Omarchy 4.6), so the split pane sits on ⌃⌥\.
+            if m == [.control, .option] && c == "\\" { return .split }
             if m == [.command, .shift] && lower == "n" { return .newFolder }
             if m == [.command, .shift] && c == "." { return .toggleHidden }
             guard cmdOrCtrl else { return nil }

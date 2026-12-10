@@ -23,9 +23,9 @@ import UIKit
     }
 
     func testToggleBarChordActionAndMenuPersistAcrossRelaunch() throws {
-        let chord = BindingKey.all.filter { $0.code == .keyboardSpacebar && $0.flags == [.alternate, .shift, .control] }
+        let chord = BindingKey.all.filter { $0.code == .keyboardSpacebar && $0.flags == [.alternate, .shift] }
         XCTAssertEqual(chord.map(\.action), [BarSettings.toggleAction])
-        XCTAssertTrue(ShellPanel.verbs.contains { $0.action == "toggle-bar" && $0.hint == "⌥ ⌃ ⇧ Space" })
+        XCTAssertTrue(ShellPanel.verbs.contains { $0.action == "toggle-bar" && $0.hint == "⌥ ⇧ Space" })
         XCTAssertEqual(KeybindingsCatalog.entries(leader: .option).first { $0.action == "toggle-bar" }?.shortcut.isEmpty, false)
 
         let wm = WindowManager(storage: dir)

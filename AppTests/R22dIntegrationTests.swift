@@ -17,7 +17,7 @@ import WebKit
         super.tearDown()
     }
 
-    /// p-R22d-1: ⌥⌃Q over the saver is the lock binding, passes the wake gate and locks; ⌥W, ⌥↵ and ⌥2 do not pass.
+    /// p-R22d-1: ⌥⌃L over the saver is the lock binding, passes the wake gate and locks; ⌥W, ⌥↵ and ⌥2 do not pass.
     func testLockChordOverScreensaverLocks() throws {
         let wm = WindowManager(storage: dir)
         _ = try XCTUnwrap(wm.open(.terminal))
@@ -26,17 +26,17 @@ import WebKit
         // R24g t-N1: a saver started on purpose has a 0.5 s start grace; the lock chord comes after it.
         XCTAssertTrue(wm.screensaver.recordKeyActivity(at: Date().addingTimeInterval(ScreensaverState.startGrace + 0.1)),
                       "⌥ going down wakes the saver")
-        let lockKey = try XCTUnwrap(wm.match(.keyboardQ, flags: [.alternate, .control], rightOption: false))
+        let lockKey = try XCTUnwrap(wm.match(.keyboardL, flags: [.alternate, .control], rightOption: false))
         XCTAssertTrue(WakeKeyGate<UIKeyboardHIDUsage>.passesThrough(action: lockKey.action))
         var gate = WakeKeyGate<UIKeyboardHIDUsage>()
         gate.woke(by: [.keyboardLeftAlt], at: 0)
         XCTAssertTrue(gate.began(.keyboardLeftControl, at: 0.1))
-        XCTAssertTrue(gate.began(.keyboardQ, at: 0.2))
+        XCTAssertTrue(gate.began(.keyboardL, at: 0.2))
         var lockGate = LockKeyGate<UIKeyboardHIDUsage>()
         for held in gate.handOff() { _ = lockGate.began(held, locked: true, at: 0.2) }
         wm.run(lockKey.action, hardware: true)
         XCTAssertTrue(wm.lock.isLocked, "the desktop is locked, not left open behind the woken saver")
-        XCTAssertTrue(lockGate.ended(.keyboardQ, locked: true))
+        XCTAssertTrue(lockGate.ended(.keyboardL, locked: true))
     }
 
     func testDestructiveChordsOverScreensaverStaySwallowed() throws {
