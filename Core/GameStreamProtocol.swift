@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// OPADSTREAM v1 (`OPS1`) wire protocol — 100% MIT, big-endian network byte order, pure Foundation.
 /// Matches the companion `opad-stream` Linux host binary byte-for-byte.
@@ -624,6 +625,134 @@ enum GameStreamKeyMap {
 
 // MARK: - Launch Specification & SSH Handshake
 
+/// Supported OPad GameStream bitrate tiers (default 50 Mbps, persisted in UserDefaults).
+enum GameStreamBitrate {
+    static let tiers: [Int] = [25, 50, 80]
+    static let defaultMbps: Int = 50
+    static let defaultsKey = "opad.gamestream.bitrateMbps"
+
+    static func normalize(_ value: Int) -> Int {
+        guard value > 0 else { return defaultMbps }
+        if tiers.contains(value) { return value }
+        return tiers.min(by: { abs($0 - value) < abs($1 - value) }) ?? defaultMbps
+    }
+
+    static func next(after current: Int) -> Int {
+        let norm = normalize(current)
+        guard let idx = tiers.firstIndex(of: norm) else { return defaultMbps }
+        return tiers[(idx + 1) % tiers.count]
+    }
+
+    static func label(for mbps: Int) -> String {
+        "\(normalize(mbps))M"
+    }
+
+    static func stored(in defaults: UserDefaults = .standard) -> Int {
+        let saved = defaults.integer(forKey: defaultsKey)
+        return saved > 0 ? normalize(saved) : defaultMbps
+    }
+
+    static func save(_ mbps: Int, in defaults: UserDefaults = .standard) {
+        defaults.set(normalize(mbps), forKey: defaultsKey)
+    }
+}
+
+/// Resolution ceiling for OPad GameStream: `1200p` (default, silky 120Hz) or `1600p` (Retina).
+enum GameStreamResolution: String, Codable, Equatable, Sendable, CaseIterable {
+    case r1200p = "1200p"
+    case r1600p = "1600p"
+
+    static let defaultResolution: GameStreamResolution = .r1200p
+    static let defaultsKey = "opad.gamestream.resolution"
+
+    var label: String { rawValue }
+
+    var maxHeight: Int {
+        switch self {
+        case .r1200p: return 1200
+        case .r1600p: return 1600
+        }
+    }
+
+    var maxWidth: Int {
+        switch self {
+        case .r1200p: return 1920
+        case .r1600p: return 2560
+        }
+    }
+
+    func toggled() -> GameStreamResolution {
+        self == .r1200p ? .r1600p : .r1200p
+    }
+
+    /// Computes even-aligned pixel dimensions preserving viewport aspect ratio within `(maxWidth, maxHeight)`.
+    func targetSize(viewportWidth: Double, viewportHeight: Double, scale: Double) -> (width: Int, height: Int) {
+        let rawW = max(640.0, viewportWidth * max(1.0, scale))
+        let rawH = max(480.0, viewportHeight * max(1.0, scale))
+        let ratio = min(1.0, min(Double(maxWidth) / rawW, Double(maxHeight) / rawH))
+        let scaledW = Int((rawW * ratio).rounded())
+        let scaledH = Int((rawH * ratio).rounded())
+        let evenW = max(640, min(maxWidth, (scaledW / 2) * 2))
+        let evenH = max(480, min(maxHeight, (scaledH / 2) * 2))
+        return (evenW, evenH)
+    }
+
+    static func stored(in defaults: UserDefaults = .standard) -> GameStreamResolution {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let parsed = GameStreamResolution(rawValue: raw) else {
+            return defaultResolution
+        }
+        return parsed
+    }
+
+    static func save(_ resolution: GameStreamResolution, in defaults: UserDefaults = .standard) {
+        defaults.set(resolution.rawValue, forKey: defaultsKey)
+    }
+}
+
+/// Pure 120 Hz hardware `CMTimebase` playout pacer.
+/// Anchors the display layer timebase 8 ms (1 frame @ 120 Hz) behind incoming frame PTS so CoreAnimation
+/// presents frames smoothly on VSync without Wi-Fi ±4 ms arrival jitter causing double/skipped refreshes,
+/// and re-anchors cleanly if drift exceeds 25 ms so latency never accumulates.
+struct GameStreamTimebasePacer: Sendable {
+    static let targetLeadUS: Int64 = 8_000        // 8 ms (~1 frame @ 120 Hz)
+    static let resyncThresholdUS: Int64 = 25_000  // 25 ms max drift before clean re-anchor
+
+    enum Action: Equatable, Sendable {
+        case keep
+        case anchor(timebaseUS: Int64)
+    }
+
+    private(set) var basePTSUS: UInt64?
+    private(set) var lastPTSUS: Int64?
+
+    mutating func reset() {
+        basePTSUS = nil
+        lastPTSUS = nil
+    }
+
+    mutating func evaluate(framePTSUS: UInt64, currentTimebaseUS: Int64?) -> (ptsUS: Int64, action: Action) {
+        guard let base = basePTSUS, let currentTB = currentTimebaseUS else {
+            basePTSUS = framePTSUS
+            lastPTSUS = 0
+            return (0, .anchor(timebaseUS: -Self.targetLeadUS))
+        }
+
+        var relPTS: Int64 = framePTSUS >= base ? Int64(bitPattern: framePTSUS &- base) : ((lastPTSUS ?? 0) + 8_333)
+        if let prev = lastPTSUS, relPTS <= prev {
+            relPTS = prev + 1_000
+        }
+        lastPTSUS = relPTS
+
+        let lead = relPTS - currentTB
+        let drift = abs(lead - Self.targetLeadUS)
+        if drift > Self.resyncThresholdUS {
+            return (relPTS, .anchor(timebaseUS: relPTS - Self.targetLeadUS))
+        }
+        return (relPTS, .keep)
+    }
+}
+
 enum GameStreamPreset: String, Codable, Equatable, Sendable, CaseIterable {
     case steam
     case heroic
@@ -661,7 +790,8 @@ struct GameStreamRequest: Codable, Equatable, Sendable {
     var directPort: UInt16? = nil
     var sessionID: UInt32? = nil
     var fps: Int = 120
-    var bitrateMbps: Int = 25
+    var bitrateMbps: Int = GameStreamBitrate.defaultMbps
+    var resolution: GameStreamResolution? = nil
     var codec: OPS1.Codec = .hevc
     var testPattern: Bool = false
 
@@ -701,7 +831,7 @@ enum GameStreamLaunch {
         let w = max(640, min(3840, (width / 2) * 2))
         let h = max(480, min(2160, (height / 2) * 2))
         let fps = max(30, min(120, request.fps))
-        let bitrate = max(5, min(120, request.bitrateMbps))
+        let bitrate = max(5, min(100, request.bitrateMbps))
         let sid = sessionID ?? request.sessionID ?? 1
         let port = request.directPort ?? OPS1.defaultPort
         let appArg: String
@@ -780,5 +910,172 @@ enum GameStreamLaunch {
 
     static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+}
+
+/// Pure PCM16 LE interleaved stereo -> non-interleaved Float32 L/R converter for AVAudioEngine.
+enum GameStreamAudioConverter {
+    static func deinterleavePCM16LE(_ data: Data, sampleFrames: Int) -> (left: [Float], right: [Float]) {
+        guard sampleFrames > 0, data.count >= sampleFrames * 4 else { return ([], []) }
+        var left = [Float](repeating: 0, count: sampleFrames)
+        var right = [Float](repeating: 0, count: sampleFrames)
+        let scale: Float = 1.0 / 32768.0
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<sampleFrames {
+                let o = i * 4
+                let sL = Int16(bitPattern: UInt16(base[o]) | (UInt16(base[o + 1]) << 8))
+                let sR = Int16(bitPattern: UInt16(base[o + 2]) | (UInt16(base[o + 3]) << 8))
+                left[i] = Float(sL) * scale
+                right[i] = Float(sR) * scale
+            }
+        }
+        return (left, right)
+    }
+}
+
+/// Maps Apple GCController stick/trigger floats to Linux evdev/uinput integer ranges.
+/// Apple reports Y = +1.0 for UP and -1.0 for DOWN; Linux evdev ABS_Y/ABS_RY uses -32767 for UP and +32767 for DOWN.
+enum GameStreamAxisMap {
+    static func quantizeTrigger(_ value: Float) -> UInt8 {
+        let clamped = max(0, min(1, value))
+        return UInt8((clamped * 255.0).rounded())
+    }
+
+    static func quantizeX(_ value: Float) -> Int16 {
+        let clamped = max(-1, min(1, value))
+        return Int16((clamped * 32767.0).rounded())
+    }
+
+    static func quantizeY(_ value: Float) -> Int16 {
+        let clamped = max(-1, min(1, -value))
+        return Int16((clamped * 32767.0).rounded())
+    }
+}
+
+/// Real-time safe stereo Float32 ring buffer for `AVAudioSourceNode` playback of OPS1 48 kHz PCM16 LE audio.
+/// - Capacity: 16,384 stereo frames (~341 ms @ 48 kHz)
+/// - Startup jitter cushion: 720 frames (~15 ms) before un-muting render pull
+/// - Overflow trim cap: 1,680 frames (~35 ms) so latency never drifts under Wi-Fi bursts
+final class PCMFloatRingBuffer: @unchecked Sendable {
+    static let defaultCapacityFrames = 16_384
+    static let defaultPrefillFrames = 720      // 15 ms @ 48 kHz
+    static let defaultMaxBufferedFrames = 1_680 // 35 ms @ 48 kHz
+
+    let capacity: Int
+    let prefillFrames: Int
+    let maxBufferedFrames: Int
+
+    private var lock = os_unfair_lock_s()
+    private var left: [Float]
+    private var right: [Float]
+    private var readIndex = 0
+    private var writeIndex = 0
+    private var count = 0
+    private var prefilling = true
+    private var muted = false
+
+    init(
+        capacity: Int = defaultCapacityFrames,
+        prefillFrames: Int = defaultPrefillFrames,
+        maxBufferedFrames: Int = defaultMaxBufferedFrames
+    ) {
+        self.capacity = max(256, capacity)
+        self.prefillFrames = max(0, min(prefillFrames, self.capacity))
+        self.maxBufferedFrames = max(max(256, self.prefillFrames), min(maxBufferedFrames, self.capacity))
+        self.left = [Float](repeating: 0, count: self.capacity)
+        self.right = [Float](repeating: 0, count: self.capacity)
+    }
+
+    var bufferedFrames: Int {
+        os_unfair_lock_lock(&lock)
+        let n = count
+        os_unfair_lock_unlock(&lock)
+        return n
+    }
+
+    func setMuted(_ isMuted: Bool) {
+        os_unfair_lock_lock(&lock)
+        muted = isMuted
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func reset() {
+        os_unfair_lock_lock(&lock)
+        readIndex = 0
+        writeIndex = 0
+        count = 0
+        prefilling = prefillFrames > 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// De-interleaves OPS1 signed 16-bit LE stereo PCM into the ring buffer, trimming overflow cleanly.
+    func writePCM16LE(_ data: Data, sampleFrames: Int) {
+        guard sampleFrames > 0, data.count >= sampleFrames * 4 else { return }
+        let framesToWrite = min(sampleFrames, capacity)
+        let startFrame = sampleFrames - framesToWrite
+        let scale: Float = 1.0 / 32768.0
+
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            os_unfair_lock_lock(&lock)
+            defer { os_unfair_lock_unlock(&lock) }
+
+            for i in 0..<framesToWrite {
+                let o = (startFrame + i) * 4
+                let sL = Int16(bitPattern: UInt16(base[o]) | (UInt16(base[o + 1]) << 8))
+                let sR = Int16(bitPattern: UInt16(base[o + 2]) | (UInt16(base[o + 3]) << 8))
+                left[writeIndex] = Float(sL) * scale
+                right[writeIndex] = Float(sR) * scale
+                writeIndex += 1
+                if writeIndex == capacity { writeIndex = 0 }
+            }
+
+            count += framesToWrite
+            if count > maxBufferedFrames {
+                let drop = count - maxBufferedFrames
+                readIndex = (readIndex + drop) % capacity
+                count = maxBufferedFrames
+            }
+            if prefilling && count >= prefillFrames {
+                prefilling = false
+            }
+        }
+    }
+
+    /// Real-time render pull: zero heap allocations, fills silence cleanly on mute/prefill/underrun.
+    @discardableResult
+    func read(
+        frameCount: Int,
+        intoLeft dstLeft: UnsafeMutablePointer<Float>,
+        intoRight dstRight: UnsafeMutablePointer<Float>
+    ) -> Int {
+        guard frameCount > 0 else { return 0 }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        if muted || prefilling || count == 0 {
+            dstLeft.initialize(repeating: 0, count: frameCount)
+            dstRight.initialize(repeating: 0, count: frameCount)
+            return 0
+        }
+
+        let toRead = min(frameCount, count)
+        for i in 0..<toRead {
+            dstLeft[i] = left[readIndex]
+            dstRight[i] = right[readIndex]
+            readIndex += 1
+            if readIndex == capacity { readIndex = 0 }
+        }
+        count -= toRead
+
+        if toRead < frameCount {
+            (dstLeft + toRead).initialize(repeating: 0, count: frameCount - toRead)
+            (dstRight + toRead).initialize(repeating: 0, count: frameCount - toRead)
+        }
+        if count == 0 && prefillFrames > 0 {
+            prefilling = true
+        }
+        return toRead
     }
 }

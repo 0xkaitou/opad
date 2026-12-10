@@ -2399,6 +2399,7 @@ struct BrowserTile: UIViewRepresentable {
         controller.addUserScript(WKUserScript(source:WebPasteBridge.nativePasteTrackerScript,injectionTime:.atDocumentStart,forMainFrameOnly:false))
         controller.addUserScript(WKUserScript(source:WebNotificationMessage.shimScript(initialPermissions: WebNotificationPermissionStore.shared.initialPageStates()),injectionTime:.atDocumentStart,forMainFrameOnly:true,in:.page))
         controller.addUserScript(WKUserScript(source: WebFilePicker.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        controller.addUserScript(WKUserScript(source: CloudGamingPWAShim.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         controller.addUserScript(WKUserScript(source:themeScript,injectionTime:.atDocumentStart,
                                               forMainFrameOnly:true,in:WebConsole.world))
         controller.addUserScript(WKUserScript(source:BrowserPageHooks.gestureScript,injectionTime:.atDocumentStart,

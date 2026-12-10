@@ -256,12 +256,12 @@ final class GameStreamProtocolTests: XCTestCase {
 
     func testSSHLaunchCommandAndHandshakeParsing() throws {
         let steamReq = GameStreamRequest(name: "Steam (120Hz)", preset: .steam, fps: 120, codec: .hevc)
-        XCTAssertEqual(steamReq.bitrateMbps, 25)
+        XCTAssertEqual(steamReq.bitrateMbps, 50)
         let cmd = GameStreamLaunch.sshCommand(for: steamReq, width: 2561, height: 1441, sessionID: 123456)
         XCTAssertTrue(cmd.contains("opad-stream-host"))
         XCTAssertTrue(cmd.contains("--app 'steam'"))
         XCTAssertTrue(cmd.contains("--fps 120"))
-        XCTAssertTrue(cmd.contains("--bitrate 25"))
+        XCTAssertTrue(cmd.contains("--bitrate 50"))
         XCTAssertTrue(cmd.contains("--session-id 123456"))
         XCTAssertTrue(cmd.contains("--width 2560"))  // rounded even
         XCTAssertTrue(cmd.contains("--height 1440")) // rounded even
@@ -336,5 +336,180 @@ final class GameStreamProtocolTests: XCTestCase {
         XCTAssertEqual(AppIconResolver.known(app: "Heroic (120Hz)"), .glyph(BarGlyph.g(0xF04E5)))
         XCTAssertEqual(AppIconResolver.known(app: "Remote Desktop (120Hz)"), .glyph(BarGlyph.g(0xF0379)))
         XCTAssertEqual(AppIconResolver.known(app: "Stream Test Pattern (120Hz)"), .glyph(BarGlyph.g(0xF0EB5)))
+    }
+
+    func testPCM16InterleavedToFloat32DeinterleavingAccuracy() {
+        let samples: [Int16] = [-32768, 32767, 0, 16384, -16384, 0]
+        var pcm = Data(capacity: samples.count * 2)
+        for s in samples {
+            var le = s.littleEndian
+            withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+        }
+
+        let (left, right) = GameStreamAudioConverter.deinterleavePCM16LE(pcm, sampleFrames: 3)
+        XCTAssertEqual(left.count, 3)
+        XCTAssertEqual(right.count, 3)
+        XCTAssertEqual(left[0], -1.0, accuracy: 1e-6)
+        XCTAssertEqual(right[0], 32767.0 / 32768.0, accuracy: 1e-6)
+        XCTAssertEqual(left[1], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(right[1], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(left[2], -0.5, accuracy: 1e-6)
+        XCTAssertEqual(right[2], 0.0, accuracy: 1e-6)
+
+        let short = GameStreamAudioConverter.deinterleavePCM16LE(Data([0x00, 0x01]), sampleFrames: 2)
+        XCTAssertTrue(short.left.isEmpty)
+        XCTAssertTrue(short.right.isEmpty)
+    }
+
+    func testCloudGamingPWAShimOriginMatchingAndDesktopUA() {
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://play.geforcenow.com/mall/#/")!))
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/play")!))
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/en-US/play/games/halo")!))
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://xbox.com/play")!))
+
+        XCTAssertFalse(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/en-US/consoles")!))
+        XCTAssertFalse(CloudGamingPWAShim.matches(url: URL(string: "https://play.geforcenow.com.evil.example/")!))
+        XCTAssertFalse(CloudGamingPWAShim.matches(url: URL(string: "https://youtube.com/watch?v=1")!))
+        XCTAssertFalse(CloudGamingPWAShim.matches(url: nil))
+
+        XCTAssertTrue(WebLayoutPolicy.needsDesktopUA(host: "play.geforcenow.com"))
+        XCTAssertTrue(WebLayoutPolicy.needsDesktopUA(host: "www.xbox.com"))
+        XCTAssertTrue(CloudGamingPWAShim.script.contains("navigator, 'standalone'"))
+        XCTAssertTrue(CloudGamingPWAShim.script.contains("display-mode"))
+    }
+
+    func testGamepadYAxisInvertedForLinuxEvdev() {
+        // X-axis keeps standard sign (-1 left -> -32767, +1 right -> +32767)
+        XCTAssertEqual(GameStreamAxisMap.quantizeX(-1.0), -32767)
+        XCTAssertEqual(GameStreamAxisMap.quantizeX(0.0), 0)
+        XCTAssertEqual(GameStreamAxisMap.quantizeX(1.0), 32767)
+
+        // Y-axis is negated for Linux evdev ABS_Y/ABS_RY (Apple +1.0 UP -> -32767, Apple -1.0 DOWN -> +32767)
+        XCTAssertEqual(GameStreamAxisMap.quantizeY(1.0), -32767)
+        XCTAssertEqual(GameStreamAxisMap.quantizeY(0.0), 0)
+        XCTAssertEqual(GameStreamAxisMap.quantizeY(-1.0), 32767)
+
+        // Triggers clamp cleanly to 0...255
+        XCTAssertEqual(GameStreamAxisMap.quantizeTrigger(-0.2), 0)
+        XCTAssertEqual(GameStreamAxisMap.quantizeTrigger(0.5), 128)
+        XCTAssertEqual(GameStreamAxisMap.quantizeTrigger(1.5), 255)
+    }
+
+    func testPCMFloatRingBufferPrefillReadOverflowAndUnderrun() {
+        func makePCM(frames: Int, leftVal: Int16, rightVal: Int16) -> Data {
+            var d = Data(capacity: frames * 4)
+            var leL = leftVal.littleEndian
+            var leR = rightVal.littleEndian
+            for _ in 0..<frames {
+                withUnsafeBytes(of: &leL) { d.append(contentsOf: $0) }
+                withUnsafeBytes(of: &leR) { d.append(contentsOf: $0) }
+            }
+            return d
+        }
+
+        let ring = PCMFloatRingBuffer(capacity: 2048, prefillFrames: 480, maxBufferedFrames: 960)
+        var outL = [Float](repeating: 9.0, count: 240)
+        var outR = [Float](repeating: 9.0, count: 240)
+
+        // Below prefill threshold (240 < 480): outputs silence cleanly without consuming samples
+        ring.writePCM16LE(makePCM(frames: 240, leftVal: 16384, rightVal: -16384), sampleFrames: 240)
+        let n0 = ring.read(frameCount: 240, intoLeft: &outL, intoRight: &outR)
+        XCTAssertEqual(n0, 0)
+        XCTAssertEqual(outL[0], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(outR[0], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ring.bufferedFrames, 240)
+
+        // Second packet hits prefill (480 >= 480): now reads exact Float32 L/R values!
+        ring.writePCM16LE(makePCM(frames: 240, leftVal: 16384, rightVal: -16384), sampleFrames: 240)
+        let n1 = ring.read(frameCount: 240, intoLeft: &outL, intoRight: &outR)
+        XCTAssertEqual(n1, 240)
+        XCTAssertEqual(outL[0], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(outR[0], -0.5, accuracy: 1e-6)
+        XCTAssertEqual(ring.bufferedFrames, 240)
+
+        // Overflow trim: writing 1200 frames caps total buffered frames at maxBufferedFrames (960)
+        ring.writePCM16LE(makePCM(frames: 1200, leftVal: 32767, rightVal: -32768), sampleFrames: 1200)
+        XCTAssertEqual(ring.bufferedFrames, 960)
+
+        // Drain + partial underrun zero-fills the tail cleanly
+        var bigL = [Float](repeating: 9.0, count: 1000)
+        var bigR = [Float](repeating: 9.0, count: 1000)
+        let n2 = ring.read(frameCount: 1000, intoLeft: &bigL, intoRight: &bigR)
+        XCTAssertEqual(n2, 960)
+        XCTAssertEqual(bigL[0], 32767.0 / 32768.0, accuracy: 1e-6)
+        XCTAssertEqual(bigR[0], -1.0, accuracy: 1e-6)
+        XCTAssertEqual(bigL[960], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(bigR[999], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ring.bufferedFrames, 0)
+
+        // Mute forces silence cleanly
+        ring.writePCM16LE(makePCM(frames: 480, leftVal: 16384, rightVal: 16384), sampleFrames: 480)
+        ring.setMuted(true)
+        let n3 = ring.read(frameCount: 240, intoLeft: &outL, intoRight: &outR)
+        XCTAssertEqual(n3, 0)
+        XCTAssertEqual(outL[0], 0.0, accuracy: 1e-6)
+    }
+
+    func testBitrateTierCyclingAndSSHDefault50Mbps() {
+        XCTAssertEqual(GameStreamBitrate.defaultMbps, 50)
+        XCTAssertEqual(GameStreamBitrate.tiers, [25, 50, 80])
+        XCTAssertEqual(GameStreamBitrate.next(after: 25), 50)
+        XCTAssertEqual(GameStreamBitrate.next(after: 50), 80)
+        XCTAssertEqual(GameStreamBitrate.next(after: 80), 25)
+        XCTAssertEqual(GameStreamBitrate.normalize(0), 50)
+        XCTAssertEqual(GameStreamBitrate.normalize(90), 80)
+        XCTAssertEqual(GameStreamBitrate.label(for: 50), "50M")
+        XCTAssertEqual(GameStreamBitrate.label(for: 80), "80M")
+
+        let highReq = GameStreamRequest(name: "Steam (120Hz)", preset: .steam, fps: 120, bitrateMbps: 80, codec: .hevc)
+        let highCmd = GameStreamLaunch.sshCommand(for: highReq, width: 1920, height: 1200, sessionID: 99)
+        XCTAssertTrue(highCmd.contains("--bitrate 80"))
+    }
+
+    func testResolutionCapPreservesAspectAndTogglesCleanly() {
+        XCTAssertEqual(GameStreamResolution.defaultResolution, .r1200p)
+        XCTAssertEqual(GameStreamResolution.r1200p.toggled(), .r1600p)
+        XCTAssertEqual(GameStreamResolution.r1600p.toggled(), .r1200p)
+
+        // 16:10 viewport scaled @ 2x -> 1200p caps at 1920x1200, 1600p allows 2560x1600
+        let s1200 = GameStreamResolution.r1200p.targetSize(viewportWidth: 1280, viewportHeight: 800, scale: 2.0)
+        XCTAssertEqual(s1200.width, 1920)
+        XCTAssertEqual(s1200.height, 1200)
+        XCTAssertEqual(s1200.width % 2, 0)
+        XCTAssertEqual(s1200.height % 2, 0)
+
+        let s1600 = GameStreamResolution.r1600p.targetSize(viewportWidth: 1280, viewportHeight: 800, scale: 2.0)
+        XCTAssertEqual(s1600.width, 2560)
+        XCTAssertEqual(s1600.height, 1600)
+
+        // iPad Pro 4:3 landscape viewport (1376x1032 @ 2x) -> 1200p preserves 4:3 as 1600x1200
+        let ipad1200 = GameStreamResolution.r1200p.targetSize(viewportWidth: 1376, viewportHeight: 1032, scale: 2.0)
+        XCTAssertEqual(ipad1200.height, 1200)
+        XCTAssertEqual(ipad1200.width, 1600)
+    }
+
+    func testTimebasePacerAnchorsKeepsSmoothAndResyncsOnDrift() {
+        var pacer = GameStreamTimebasePacer()
+
+        // First frame anchors timebase 8 ms behind PTS=0
+        let first = pacer.evaluate(framePTSUS: 1_000_000, currentTimebaseUS: 0)
+        XCTAssertEqual(first.ptsUS, 0)
+        XCTAssertEqual(first.action, .anchor(timebaseUS: -8_000))
+
+        // Normal 120 Hz frame (+8333 us) with slight ±4 ms Wi-Fi arrival jitter -> .keep (no re-anchor!)
+        let f2 = pacer.evaluate(framePTSUS: 1_008_333, currentTimebaseUS: 4_000)
+        XCTAssertEqual(f2.ptsUS, 8_333)
+        XCTAssertEqual(f2.action, .keep)
+
+        // Large drift (> 25 ms behind after Wi-Fi stall) -> cleanly re-anchors to pts - 8 ms
+        let f3 = pacer.evaluate(framePTSUS: 1_050_000, currentTimebaseUS: 5_000)
+        XCTAssertEqual(f3.ptsUS, 50_000)
+        XCTAssertEqual(f3.action, .anchor(timebaseUS: 42_000))
+
+        // Reset clears anchor so next frame re-anchors cleanly
+        pacer.reset()
+        let afterReset = pacer.evaluate(framePTSUS: 2_000_000, currentTimebaseUS: 99_999)
+        XCTAssertEqual(afterReset.ptsUS, 0)
+        XCTAssertEqual(afterReset.action, .anchor(timebaseUS: -8_000))
     }
 }

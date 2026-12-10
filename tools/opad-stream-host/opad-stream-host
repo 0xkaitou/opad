@@ -573,6 +573,47 @@ def detect_encoder(requested_codec: str) -> Tuple[str, str, int]:
     return "h264", "libx264", KIND_VIDEO_H264
 
 
+def build_runtime_env() -> dict:
+    env = os.environ.copy()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    if not env.get("WAYLAND_DISPLAY") and os.path.isdir(runtime_dir):
+        for entry in sorted(os.listdir(runtime_dir)):
+            if entry.startswith("wayland-") and entry[8:].isdigit():
+                env["WAYLAND_DISPLAY"] = entry
+                break
+    if not env.get("DISPLAY"):
+        disp = detect_x11_display()
+        if disp:
+            env["DISPLAY"] = disp
+    return env
+
+
+def detect_gsr_monitor(env: dict) -> Optional[str]:
+    if not shutil.which("gpu-screen-recorder"):
+        return None
+    override = env.get("OPAD_MONITOR")
+    if override:
+        return override
+    try:
+        res = subprocess.run(
+            ["gpu-screen-recorder", "--list-monitors"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=3,
+        )
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if "|" in line:
+                mon = line.split("|", 1)[0].strip()
+                if mon:
+                    return mon
+    except Exception:
+        pass
+    return None
+
+
 def detect_x11_display() -> Optional[str]:
     if os.environ.get("DISPLAY"):
         return os.environ["DISPLAY"]
@@ -608,7 +649,7 @@ def build_video_command(
             "-maxrate", f"{bitrate_mbps}M",
             "-bufsize", f"{buf_m}M",
             "-bf", "0",
-            "-g", str(max(15, fps)),
+            "-g", str(max(60, fps * 5)),
             "-aud", "1",
         ]
     elif encoder == "libx265":
@@ -618,7 +659,7 @@ def build_video_command(
             "-preset", "ultrafast",
             "-tune", "zerolatency",
             "-b:v", f"{bitrate_mbps}M",
-            "-x265-params", f"keyint={max(15, fps)}:bframes=0:aud=1",
+            "-x265-params", f"keyint={max(60, fps * 5)}:bframes=0:aud=1",
         ]
     else:
         enc_args = [
@@ -628,7 +669,7 @@ def build_video_command(
             "-tune", "zerolatency",
             "-b:v", f"{bitrate_mbps}M",
             "-bf", "0",
-            "-g", str(max(15, fps)),
+            "-g", str(max(60, fps * 5)),
             "-aud", "1",
         ]
 
@@ -643,12 +684,33 @@ def build_video_command(
             "!", "videoconvert",
             "!", f"video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1",
             "!", gst_enc, "preset=low-latency-hq", f"bitrate={bitrate_mbps * 1000}",
-            f"gop-size={max(15, fps)}", "aud=true",
+            f"gop-size={max(60, fps * 5)}", "aud=true",
             "!", gst_parse,
             "!", "fdsink", "fd=1",
         ]
 
     if app in ("desktop", "steam", "heroic"):
+        env = build_runtime_env()
+        gsr_mon = detect_gsr_monitor(env)
+        if gsr_mon:
+            gsr_codec = "hevc" if codec == "hevc" else "h264"
+            return [
+                "gpu-screen-recorder",
+                "-w", gsr_mon,
+                "-s", f"{width}x{height}",
+                "-f", str(fps),
+                "-k", gsr_codec,
+                "-bm", "cbr",
+                "-q", str(bitrate_mbps * 1000),
+                "-tune", "performance",
+                "-fm", "cfr",
+                "-keyint", "5",
+                "-cursor", "yes",
+                "-ffmpeg-video-opts", "aud=1;flags=-global_header;zerolatency=1",
+                "-ffmpeg-opts", "flush_packets=1",
+                "-c", gsr_codec,
+                "-o", "/dev/stdout",
+            ]
         disp = detect_x11_display()
         if disp:
             return [
@@ -696,14 +758,82 @@ def build_audio_command() -> Optional[List[str]]:
     return None
 
 
+def is_steam_game_running(
+    env: Optional[dict] = None,
+    hyprctl_clients_json: Optional[str] = None,
+    ps_output: Optional[str] = None,
+) -> bool:
+    """Returns True if a Steam game window (`steam_app_*`) or SteamLaunch/Proton game process is already active."""
+    clients_raw = hyprctl_clients_json
+    if clients_raw is None and shutil.which("hyprctl"):
+        try:
+            res = subprocess.run(
+                ["hyprctl", "clients", "-j"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                clients_raw = res.stdout
+        except Exception:
+            clients_raw = None
+
+    if clients_raw:
+        try:
+            clients = json.loads(clients_raw)
+            if isinstance(clients, list):
+                for c in clients:
+                    if not isinstance(c, dict):
+                        continue
+                    cls = str(c.get("class") or "").lower()
+                    init_cls = str(c.get("initialClass") or "").lower()
+                    if cls.startswith("steam_app_") or init_cls.startswith("steam_app_"):
+                        return True
+        except Exception:
+            pass
+
+    proc_raw = ps_output
+    if proc_raw is None:
+        try:
+            res = subprocess.run(
+                ["ps", "-eo", "args"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                proc_raw = res.stdout
+        except Exception:
+            proc_raw = None
+
+    if proc_raw:
+        for line in proc_raw.splitlines():
+            if "SteamLaunch AppId=" in line or "steam_app_" in line:
+                return True
+    return False
+
+
 def build_app_launcher_command(app: str, width: int, height: int, fps: int, headless: bool) -> Optional[List[str]]:
+    env = build_runtime_env()
+    using_gsr = detect_gsr_monitor(env) is not None and not headless
     gs = shutil.which("gamescope")
     backend_args = ["--backend", "headless"] if headless else []
     if app == "steam" and shutil.which("steam"):
+        if using_gsr:
+            if is_steam_game_running(env):
+                return None
+            return ["steam", "steam://open/bigpicture"]
         if gs:
             return [gs, "-W", str(width), "-H", str(height), "-r", str(fps), "--force-grab-cursor", *backend_args, "--", "steam", "-bigpicture"]
         return ["steam", "-bigpicture"]
     if app == "heroic" and shutil.which("heroic"):
+        if using_gsr:
+            return ["heroic"]
         if gs:
             return [gs, "-W", str(width), "-H", str(height), "-r", str(fps), "--force-grab-cursor", *backend_args, "--", "heroic"]
         return ["heroic"]
@@ -735,7 +865,7 @@ class OPadStreamHost:
         self.width = width
         self.height = height
         self.fps = fps
-        self.bitrate_mbps = bitrate_mbps
+        self.bitrate_mbps = max(5, min(100, int(bitrate_mbps)))
         self.codec, self.encoder, self.video_kind = detect_encoder(codec)
         self.port = port
         self.session_id = session_id & 0xFFFFFFFF
@@ -774,9 +904,7 @@ class OPadStreamHost:
         self.audio_active = False
 
     def _spawn(self, cmd: List[str], stdout=subprocess.PIPE) -> subprocess.Popen:
-        env = os.environ.copy()
-        if "XDG_RUNTIME_DIR" not in env:
-            env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+        env = build_runtime_env()
         proc = subprocess.Popen(
             cmd,
             stdout=stdout,
@@ -929,11 +1057,16 @@ class OPadStreamHost:
                     frame_id=self._frame_id,
                     pts_us=monotonic_us(),
                 )
-                for pkt in pkts:
+                pace_large = len(pkts) > 24
+                for idx, pkt in enumerate(pkts):
                     try:
                         self.sock.sendto(pkt, target)
                     except OSError:
                         break
+                    # Micro-pace large frames (keyframes) to prevent Wi-Fi AP/kernel TX burst drops;
+                    # zero overhead on normal P-frames (<= 24 packets).
+                    if pace_large and (idx & 15) == 15:
+                        time.sleep(0.00015)
 
     def _audio_loop(self) -> None:
         cmd = build_audio_command()
@@ -1031,7 +1164,7 @@ class OPadStreamHost:
             self._procs.clear()
         for p in procs:
             try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                os.killpg(os.getpgid(p.pid), signal.SIGINT)
             except OSError:
                 try:
                     p.terminate()
@@ -1062,7 +1195,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--width", type=int, default=1920)
     p.add_argument("--height", type=int, default=1200)
     p.add_argument("--fps", type=int, default=120)
-    p.add_argument("--bitrate", type=int, default=25, help="Target video bitrate in Mbps")
+    p.add_argument("--bitrate", type=int, default=50, help="Target video bitrate in Mbps (5..100)")
     p.add_argument("--codec", choices=("hevc", "h264"), default="hevc")
     p.add_argument("--port", type=int, default=8495)
     p.add_argument("--session-id", type=int, required=True)

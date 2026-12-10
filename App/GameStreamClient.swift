@@ -12,64 +12,54 @@ import UIKit
 
 // MARK: - Low-Latency PCM16 Audio Player (48 kHz Stereo, 5 ms Frames)
 
-/// Plays 48 kHz interleaved PCM16 LE stereo packets from OPS1 (`0x10`) with bounded latency.
+/// Plays 48 kHz interleaved PCM16 LE stereo packets from OPS1 (`0x10`) using a real-time
+/// `AVAudioSourceNode` pulling from a lock-protected `PCMFloatRingBuffer`.
+/// Never touches `AVAudioEngine` in `init()`: activates `AVAudioSession(.playback)` first on `start()`,
+/// then builds & connects a fresh `AVAudioEngine` graph so iPadOS audio route changes never stall playback.
 final class GameStreamAudioPlayer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.omarchypad.gamestream.audio", qos: .userInteractive)
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private let ringBuffer = PCMFloatRingBuffer()
     private let format: AVAudioFormat
+
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
     private var started = false
     private var muted = false
-    private var pendingBuffers = 0
-    private let maxPendingBuffers = 6 // <= 30 ms cap at 5 ms/packet
     private var configObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
+    private var pendingRebuild: DispatchWorkItem?
 
     init() {
-        // OPS1 audio payload is interleaved signed 16-bit LE stereo at 48 kHz.
         format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Double(OPS1.defaultAudioSampleRate),
-            channels: AVAudioChannelCount(OPS1.defaultAudioChannels),
-            interleaved: true
+            standardFormatWithSampleRate: Double(OPS1.defaultAudioSampleRate),
+            channels: AVAudioChannelCount(OPS1.defaultAudioChannels)
         )!
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.queue.async { self?.recoverEngineIfNeeded() }
-        }
-        routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.queue.async { self?.recoverEngineIfNeeded() }
-        }
     }
 
     deinit {
+        pendingRebuild?.cancel()
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
-        player.stop()
-        engine.stop()
+        engine?.stop()
     }
 
     func setMuted(_ mute: Bool) {
+        ringBuffer.setMuted(mute)
         queue.async { [weak self] in
             guard let self else { return }
             self.muted = mute
-            self.engine.mainMixerNode.outputVolume = mute ? 0 : 1
+            self.engine?.mainMixerNode.outputVolume = mute ? 0 : 1
         }
     }
 
     func start() {
         queue.async { [weak self] in
-            self?.startOnQueue()
+            guard let self else { return }
+            self.started = true
+            self.ringBuffer.reset()
+            self.activateSessionLocked()
+            self.buildAndStartEngineLocked()
+            self.installRouteObserverLocked()
         }
     }
 
@@ -77,74 +67,117 @@ final class GameStreamAudioPlayer: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.started = false
-            self.pendingBuffers = 0
-            self.player.stop()
-            self.engine.stop()
+            self.pendingRebuild?.cancel()
+            self.pendingRebuild = nil
+            self.teardownEngineLocked()
+            if let routeObserver = self.routeObserver {
+                NotificationCenter.default.removeObserver(routeObserver)
+                self.routeObserver = nil
+            }
+            self.ringBuffer.reset()
         }
     }
 
     func enqueue(pcm16 data: Data, sampleFrames: Int) {
         guard !data.isEmpty, sampleFrames > 0 else { return }
-        queue.async { [weak self] in
-            guard let self, self.started, !self.muted else { return }
-            // Drop excess queued audio under jitter bursts so latency stays tight (<30 ms).
-            guard self.pendingBuffers < self.maxPendingBuffers else { return }
-            if !self.engine.isRunning {
-                self.startOnQueue()
-                guard self.engine.isRunning else { return }
-            }
-            let expectedBytes = sampleFrames * 4 // 2 ch * 2 bytes
-            guard data.count >= expectedBytes,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: AVAudioFrameCount(sampleFrames)) else {
-                return
-            }
-            buffer.frameLength = AVAudioFrameCount(sampleFrames)
-            guard let dst = buffer.audioBufferList.pointee.mBuffers.mData else { return }
-            data.withUnsafeBytes { raw in
-                guard let src = raw.baseAddress else { return }
-                memcpy(dst, src, expectedBytes)
-            }
-            self.pendingBuffers += 1
-            self.player.scheduleBuffer(buffer) { [weak self] in
-                self?.queue.async {
-                    guard let self else { return }
-                    self.pendingBuffers = max(0, self.pendingBuffers - 1)
-                }
-            }
-            if !self.player.isPlaying {
-                self.player.play()
-            }
-        }
+        // Directly feed the lock-protected Float32 ring buffer on the UDP receive thread (zero extra queue hops).
+        ringBuffer.writePCM16LE(data, sampleFrames: sampleFrames)
     }
 
-    private func startOnQueue() {
+    private func activateSessionLocked() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setPreferredSampleRate(Double(OPS1.defaultAudioSampleRate))
-        try? session.setPreferredIOBufferDuration(0.005)
-        try? session.setActive(true)
-
-        engine.mainMixerNode.outputVolume = muted ? 0 : 1
-        if !engine.isRunning {
-            engine.prepare()
-            do {
-                try engine.start()
-            } catch {
-                return
-            }
+        do {
+            // Full exclusive `.playback` (no `.mixWithOthers`) so iPadOS never ducks or silences game audio.
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setPreferredSampleRate(Double(OPS1.defaultAudioSampleRate))
+            try session.setPreferredIOBufferDuration(0.005)
+            try session.setActive(true)
+        } catch {
+            NSLog("[GameStreamAudioPlayer] AVAudioSession activation error: %@", error.localizedDescription)
         }
-        if !player.isPlaying {
-            player.play()
-        }
-        started = true
     }
 
-    private func recoverEngineIfNeeded() {
+    private func buildAndStartEngineLocked() {
+        teardownEngineLocked()
         guard started else { return }
-        pendingBuffers = 0
-        player.stop()
-        engine.stop()
-        startOnQueue()
+
+        let newEngine = AVAudioEngine()
+        let ring = self.ringBuffer
+        let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let count = Int(frameCount)
+            guard abl.count >= 2,
+                  let leftPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rightPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                for buf in abl {
+                    if let p = buf.mData { memset(p, 0, Int(buf.mDataByteSize)) }
+                }
+                return noErr
+            }
+            ring.read(frameCount: count, intoLeft: leftPtr, intoRight: rightPtr)
+            return noErr
+        }
+
+        newEngine.attach(node)
+        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+        newEngine.mainMixerNode.outputVolume = muted ? 0 : 1
+        newEngine.prepare()
+
+        do {
+            try newEngine.start()
+            self.engine = newEngine
+            self.sourceNode = node
+            self.configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: newEngine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.scheduleRebuild()
+            }
+        } catch {
+            NSLog("[GameStreamAudioPlayer] AVAudioEngine.start() failed: %@", error.localizedDescription)
+            newEngine.stop()
+        }
+    }
+
+    private func teardownEngineLocked() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+        engine?.stop()
+        engine = nil
+        sourceNode = nil
+    }
+
+    private func installRouteObserverLocked() {
+        guard routeObserver == nil else { return }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            // Ignore categoryChange notifications triggered by our own setup to prevent rebuild loops.
+            if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               AVAudioSession.RouteChangeReason(rawValue: raw) == .categoryChange {
+                return
+            }
+            self?.scheduleRebuild()
+        }
+    }
+
+    private func scheduleRebuild() {
+        queue.async { [weak self] in
+            guard let self, self.started else { return }
+            self.pendingRebuild?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.started else { return }
+                // Rebuild engine graph cleanly WITHOUT re-invoking setCategory in a loop.
+                self.buildAndStartEngineLocked()
+            }
+            self.pendingRebuild = work
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+        }
     }
 }
 
@@ -160,11 +193,24 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
     private var cachedVPS: Data?
     private var cachedSPS: Data?
     private var cachedPPS: Data?
-    private var basePTSUS: UInt64?
+    private var timebase: CMTimebase?
+    private var pacer = GameStreamTimebasePacer()
     var onNeedsIDR: (@Sendable () -> Void)?
 
     init(displayLayer: AVSampleBufferDisplayLayer) {
         self.displayLayer = displayLayer
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        ) == noErr, let tb {
+            CMTimebaseSetRate(tb, rate: 1.0)
+            self.timebase = tb
+            DispatchQueue.main.async {
+                displayLayer.controlTimebase = tb
+            }
+        }
     }
 
     func reset() {
@@ -175,7 +221,7 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
             self.cachedVPS = nil
             self.cachedSPS = nil
             self.cachedPPS = nil
-            self.basePTSUS = nil
+            self.pacer.reset()
             let layer = self.displayLayer
             DispatchQueue.main.async {
                 layer.flushAndRemoveImage()
@@ -218,9 +264,10 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
 
         guard let formatDesc else { return }
 
-        // Check display layer health before enqueuing; recover with flush + IDR request.
+        // Check display layer health before enqueuing; recover with flush + timebase reset + IDR request.
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
+            pacer.reset()
             onNeedsIDR?()
             if !parsed.isKeyframe { return }
         }
@@ -252,11 +299,20 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
         }
         guard copyStatus == kCMBlockBufferNoErr else { return }
 
-        if basePTSUS == nil { basePTSUS = frame.ptsUS }
-        let relUS = frame.ptsUS >= (basePTSUS ?? frame.ptsUS) ? (frame.ptsUS - (basePTSUS ?? frame.ptsUS)) : 0
+        // Pace frames cleanly against the hardware 120 Hz CMTimebase (8 ms target lead, 25 ms drift resync)
+        // WITHOUT DisplayImmediately so Wi-Fi arrival jitter never causes double/skipped refreshes.
+        let currentTBUS: Int64? = timebase.map { tb in
+            let t = CMTimebaseGetTime(tb)
+            return Int64((CMTimeGetSeconds(t) * 1_000_000.0).rounded())
+        }
+        let paced = pacer.evaluate(framePTSUS: frame.ptsUS, currentTimebaseUS: currentTBUS)
+        if let tb = timebase, case .anchor(let anchorUS) = paced.action {
+            CMTimebaseSetTime(tb, time: CMTime(value: CMTimeValue(anchorUS), timescale: 1_000_000))
+        }
+
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(relUS), timescale: 1_000_000),
+            presentationTimeStamp: CMTime(value: CMTimeValue(paced.ptsUS), timescale: 1_000_000),
             decodeTimeStamp: .invalid
         )
         var sampleSize = sampleLen
@@ -276,11 +332,13 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
+            if timebase == nil {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
             if !parsed.isKeyframe {
                 CFDictionarySetValue(
                     dict,
@@ -294,6 +352,7 @@ final class GameStreamVideoDecoder: @unchecked Sendable {
 
         if displayLayer.status == .failed {
             displayLayer.flush()
+            pacer.reset()
             onNeedsIDR?()
         }
     }
@@ -364,6 +423,7 @@ struct GameStreamStats: Equatable, Sendable {
     var width: Int = 0
     var height: Int = 0
     var receivedPackets: UInt64 = 0
+    var audioPacketsReceived: UInt64 = 0
     var hasVideoFrame: Bool = false
 
     var hudSummary: String {
@@ -410,6 +470,7 @@ private final class GameStreamUDPTransport: @unchecked Sendable {
     private var framesInWindow: UInt64 = 0
     private var bytesInWindow: UInt64 = 0
     private var totalPackets: UInt64 = 0
+    private var totalAudioPackets: UInt64 = 0
     private var hasVideoFrame = false
     private var activeCodec: OPS1.Codec?
     private var smoothedRTTMs: Double?
@@ -575,6 +636,7 @@ private final class GameStreamUDPTransport: @unchecked Sendable {
                 width: width,
                 height: height,
                 receivedPackets: self.totalPackets,
+                audioPacketsReceived: self.totalAudioPackets,
                 hasVideoFrame: self.hasVideoFrame
             )
             self.onStats?(snapshot)
@@ -622,6 +684,7 @@ private final class GameStreamUDPTransport: @unchecked Sendable {
 
         case .audio(let audioPkt):
             guard audioPkt.sessionID == sessionID || sessionID == 0 else { return }
+            totalAudioPackets += 1
             audio.enqueue(pcm16: audioPkt.payload, sampleFrames: Int(audioPkt.sampleFrames))
 
         case .pong(let sid, _, let clientTSUS):
@@ -695,9 +758,16 @@ private final class GameStreamUDPTransport: @unchecked Sendable {
         startTask?.cancel()
         teardownTransport()
 
-        let scale = UIScreen.main.scale
-        let pixelW = max(1280, min(2560, Int((viewportSize.width * scale).rounded())))
-        let pixelH = max(720, min(1600, Int((viewportSize.height * scale).rounded())))
+        let scale = Double(UIScreen.main.scale)
+        let activeRes = request.resolution ?? GameStreamResolution.stored()
+        request.resolution = activeRes
+        let target = activeRes.targetSize(
+            viewportWidth: Double(viewportSize.width),
+            viewportHeight: Double(viewportSize.height),
+            scale: scale
+        )
+        let pixelW = target.width
+        let pixelH = target.height
         lastSize = CGSize(width: pixelW, height: pixelH)
 
         // Direct UDP path (manual host:port or benchmark mode).
@@ -847,6 +917,33 @@ private final class GameStreamUDPTransport: @unchecked Sendable {
     func toggleMute() {
         isMuted.toggle()
         audio.setMuted(isMuted)
+    }
+
+    func setBitrate(_ mbps: Int, using wm: WindowManager, viewportSize: CGSize) {
+        let next = GameStreamBitrate.normalize(mbps)
+        GameStreamBitrate.save(next)
+        request.bitrateMbps = next
+        if case .streaming = phase {
+            start(using: wm, viewportSize: viewportSize)
+        }
+    }
+
+    func cycleBitrate(using wm: WindowManager, viewportSize: CGSize) {
+        let next = GameStreamBitrate.next(after: request.bitrateMbps)
+        setBitrate(next, using: wm, viewportSize: viewportSize)
+    }
+
+    func setResolution(_ resolution: GameStreamResolution, using wm: WindowManager, viewportSize: CGSize) {
+        GameStreamResolution.save(resolution)
+        request.resolution = resolution
+        if case .streaming = phase {
+            start(using: wm, viewportSize: viewportSize)
+        }
+    }
+
+    func toggleResolution(using wm: WindowManager, viewportSize: CGSize) {
+        let current = request.resolution ?? GameStreamResolution.stored()
+        setResolution(current.toggled(), using: wm, viewportSize: viewportSize)
     }
 
     func requestIDR() {

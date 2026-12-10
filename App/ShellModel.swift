@@ -838,6 +838,8 @@ struct TileContext: Equatable {
             preset: preset,
             directHost: directHost,
             directPort: directPort,
+            bitrateMbps: GameStreamBitrate.stored(),
+            resolution: GameStreamResolution.stored(),
             testPattern: testPattern || preset == .testPattern
         )
         open(.gameStream, req.encoded(), overflow: true)

@@ -17,5 +17,7 @@
   { "name": "Qwen", "url": "https://www.qianwen.com/" },
   { "name": "Amap", "url": "https://www.amap.com/" },
   { "name": "Bilibili", "url": "https://www.bilibili.com/" },
-  { "name": "Weibo", "url": "https://weibo.com/" }
+  { "name": "Weibo", "url": "https://weibo.com/" },
+  { "name": "GeForce NOW", "url": "https://play.geforcenow.com" },
+  { "name": "Xbox Cloud Gaming", "url": "https://www.xbox.com/play" }
 ]

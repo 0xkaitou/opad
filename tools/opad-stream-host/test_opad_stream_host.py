@@ -9,6 +9,7 @@ import struct
 import threading
 import time
 import unittest
+from unittest import mock
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "opad-stream-host"
 loader = importlib.machinery.SourceFileLoader("opad_stream_host", str(SCRIPT_PATH))
@@ -203,6 +204,46 @@ class TestOPS1Protocol(unittest.TestCase):
         self.assertEqual(ev_map[(mod.EV_ABS, mod.ABS_RZ)], 255)
         self.assertEqual(ev_map[(mod.EV_ABS, mod.ABS_X)], -12000)
         self.assertEqual(events[-1], (mod.EV_SYN, mod.SYN_REPORT, 0))
+
+    def test_build_video_command_prefers_gpu_screen_recorder(self):
+        with mock.patch.object(mod, "detect_gsr_monitor", return_value="HDMI-A-1"):
+            cmd = mod.build_video_command(
+                app="desktop",
+                width=1920,
+                height=1200,
+                fps=120,
+                bitrate_mbps=25,
+                encoder="hevc_nvenc",
+                codec="hevc",
+            )
+        self.assertEqual(cmd[0], "gpu-screen-recorder")
+        self.assertIn("HDMI-A-1", cmd)
+        self.assertIn("1920x1200", cmd)
+        self.assertIn("25000", cmd)
+        self.assertIn("aud=1;flags=-global_header;zerolatency=1", cmd)
+        self.assertIn("flush_packets=1", cmd)
+        self.assertIn("/dev/stdout", cmd)
+
+        with mock.patch.object(mod, "detect_gsr_monitor", return_value="HDMI-A-1"), \
+             mock.patch.object(mod.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"):
+            steam_live = mod.build_app_launcher_command("steam", 1920, 1200, 120, headless=False)
+            steam_headless = mod.build_app_launcher_command("steam", 1920, 1200, 120, headless=True)
+        self.assertEqual(steam_live, ["steam", "steam://open/bigpicture"])
+        self.assertEqual(steam_headless[0], "/usr/bin/gamescope")
+        self.assertIn("--headless" if False else "headless", steam_headless)
+
+
+    def test_steam_game_running_detection_skips_big_picture(self):
+        active_clients = '[{"class": "steam_app_2767030", "initialClass": "steam_app_2767030"}]'
+        idle_clients = '[{"class": "steam", "initialClass": "steam"}, {"class": "Alacritty"}]'
+        self.assertTrue(mod.is_steam_game_running(hyprctl_clients_json=active_clients, ps_output=""))
+        self.assertFalse(mod.is_steam_game_running(hyprctl_clients_json=idle_clients, ps_output="bash\nsteam\n"))
+        self.assertTrue(
+            mod.is_steam_game_running(
+                hyprctl_clients_json="[]",
+                ps_output="reaper SteamLaunch AppId=2767030 -- proton run\n",
+            )
+        )
 
 
 if __name__ == "__main__":

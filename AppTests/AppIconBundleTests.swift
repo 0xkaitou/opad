@@ -46,7 +46,7 @@ final class AppIconBundleTests: XCTestCase {
             }
         }
         XCTAssertEqual(images, 22)
-        XCTAssertEqual(glyphs, 18)
+        XCTAssertEqual(glyphs, 20)
     }
 
     func testEveryResolverAssetShipsAndEveryFallbackGlyphHasInk() {

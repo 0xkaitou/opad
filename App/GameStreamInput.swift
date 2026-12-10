@@ -124,23 +124,13 @@ import GameController
 
         return OPS1.GamepadState(
             buttons: buttons,
-            lt: quantizeTrigger(pad.leftTrigger.value),
-            rt: quantizeTrigger(pad.rightTrigger.value),
-            lx: quantizeAxis(pad.leftThumbstick.xAxis.value),
-            ly: quantizeAxis(pad.leftThumbstick.yAxis.value),
-            rx: quantizeAxis(pad.rightThumbstick.xAxis.value),
-            ry: quantizeAxis(pad.rightThumbstick.yAxis.value)
+            lt: GameStreamAxisMap.quantizeTrigger(pad.leftTrigger.value),
+            rt: GameStreamAxisMap.quantizeTrigger(pad.rightTrigger.value),
+            lx: GameStreamAxisMap.quantizeX(pad.leftThumbstick.xAxis.value),
+            ly: GameStreamAxisMap.quantizeY(pad.leftThumbstick.yAxis.value),
+            rx: GameStreamAxisMap.quantizeX(pad.rightThumbstick.xAxis.value),
+            ry: GameStreamAxisMap.quantizeY(pad.rightThumbstick.yAxis.value)
         )
-    }
-
-    private static func quantizeTrigger(_ value: Float) -> UInt8 {
-        let clamped = max(0, min(1, value))
-        return UInt8((clamped * 255.0).rounded())
-    }
-
-    private static func quantizeAxis(_ value: Float) -> Int16 {
-        let clamped = max(-1, min(1, value))
-        return Int16((clamped * 32767.0).rounded())
     }
 }
 

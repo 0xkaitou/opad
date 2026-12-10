@@ -65,7 +65,9 @@ enum AppIconResolver {
         "steam (120hz)": 0xF04D3,              // md-steam
         "heroic (120hz)": 0xF04E5,             // md-sword
         "remote desktop (120hz)": 0xF0379,     // md-monitor
-        "stream test pattern (120hz)": 0xF0EB5 // md-gamepad_square
+        "stream test pattern (120hz)": 0xF0EB5, // md-gamepad_square
+        "geforce now": 0xF061A,                // md-chip
+        "xbox cloud gaming": 0xF05B9           // md-microsoft_xbox
     ]
 
     /// Web-app host suffix → app name, so a running web-app window finds its icon from its URL.
@@ -76,11 +78,14 @@ enum AppIconResolver {
         ("netflix.com", "Netflix"), ("spotify.com", "Spotify"), ("whatsapp.com", "WhatsApp"), ("x.com", "X"),
         ("twitter.com", "X"), ("youtube.com", "YouTube"), ("zoom.us", "Zoom"), ("37signals.com", "Basecamp"),
         ("basecamp.com", "Basecamp"), ("qianwen.com", "Qwen"), ("amap.com", "Amap"), ("bilibili.com", "Bilibili"),
-        ("weibo.com", "Weibo")
+        ("weibo.com", "Weibo"), ("play.geforcenow.com", "GeForce NOW")
     ]
 
     /// Host suffix + path prefix → app name, for web apps served under a path of a shared host.
-    static let paths: [(String, String, String)] = [("google.com", "/maps", "Google Maps")]
+    static let paths: [(String, String, String)] = [
+        ("google.com", "/maps", "Google Maps"),
+        ("xbox.com", "/play", "Xbox Cloud Gaming")
+    ]
 
     /// Every PNG the resolver can return.
     static var bundledImageNames: Set<String> { Set(images.values) }

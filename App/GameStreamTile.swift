@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVKit
 
 /// Native 120 Hz direct-UDP game/desktop streaming tile (`opad-stream` / OPS1).
 /// Sharp 0px Omarchy geometry, full-bleed `AVSampleBufferDisplayLayer`, toggleable telemetry HUD,
@@ -15,6 +16,8 @@ struct GameStreamTile: View {
     @State private var directPortText: String = "\(OPS1.defaultPort)"
     @State private var selectedHostID: String = ""
     @State private var directFPS: Int = 120
+    @State private var directBitrate: Int = GameStreamBitrate.stored()
+    @State private var directResolution: GameStreamResolution = GameStreamResolution.stored()
     @State private var directTestPattern: Bool = false
     @State private var copiedInstall: Bool = false
     @State private var didAutoStart: Bool = false
@@ -132,13 +135,49 @@ struct GameStreamTile: View {
                     .fill(Color(theme.borderInactive).opacity(0.6))
                     .frame(width: 1, height: 12)
 
+                Button {
+                    session.cycleBitrate(using: wm, viewportSize: size)
+                } label: {
+                    Text(GameStreamBitrate.label(for: session.request.bitrateMbps))
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color(theme.accent))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(theme.surface))
+                        .overlay(Rectangle().strokeBorder(Color(theme.borderInactive), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cycle stream bitrate")
+                .accessibilityIdentifier("game-stream-bitrate-toggle")
+
+                Button {
+                    session.toggleResolution(using: wm, viewportSize: size)
+                } label: {
+                    Text((session.request.resolution ?? GameStreamResolution.stored()).label)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color(theme.fg))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(theme.surface))
+                        .overlay(Rectangle().strokeBorder(Color(theme.borderInactive), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Toggle stream resolution")
+                .accessibilityIdentifier("game-stream-resolution-toggle")
+
                 hudIconButton(
                     systemName: session.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                     label: session.isMuted ? "Unmute" : "Mute",
-                    active: session.isMuted
+                    active: !session.isMuted && session.stats.audioPacketsReceived > 0,
+                    tint: session.isMuted ? Color(theme.fgMuted) : (session.stats.audioPacketsReceived > 0 ? Color(theme.ok) : Color(theme.fg))
                 ) {
                     session.toggleMute()
                 }
+
+                GameStreamAudioRoutePicker(tint: theme.fg, activeTint: theme.accent)
+                    .frame(width: 18, height: 18)
+                    .accessibilityLabel("Audio Output")
+                    .accessibilityIdentifier("game-stream-audio-route-picker")
 
                 hudIconButton(
                     systemName: wm.desk.spaces[wm.desk.active].fullscreen == true
@@ -370,10 +409,24 @@ struct GameStreamTile: View {
                                 .overlay(Rectangle().strokeBorder(Color(theme.borderInactive), lineWidth: 1))
                         }
 
-                        HStack(spacing: 12) {
+                        HStack(spacing: 8) {
                             actionButton("120 fps", primary: directFPS == 120) { directFPS = 120 }
                             actionButton("60 fps", primary: directFPS == 60) { directFPS = 60 }
-                            actionButton(directTestPattern ? "Test Pattern: ON" : "Test Pattern: OFF", primary: directTestPattern) {
+                            ForEach(GameStreamBitrate.tiers, id: \.self) { tier in
+                                actionButton(GameStreamBitrate.label(for: tier), primary: directBitrate == tier) {
+                                    directBitrate = tier
+                                    GameStreamBitrate.save(tier)
+                                    session.request.bitrateMbps = tier
+                                }
+                            }
+                            ForEach(GameStreamResolution.allCases, id: \.self) { res in
+                                actionButton(res.label, primary: directResolution == res) {
+                                    directResolution = res
+                                    GameStreamResolution.save(res)
+                                    session.request.resolution = res
+                                }
+                            }
+                            actionButton(directTestPattern ? "Test: ON" : "Test: OFF", primary: directTestPattern) {
                                 directTestPattern.toggle()
                             }
                             Spacer(minLength: 0)
@@ -484,6 +537,8 @@ struct GameStreamTile: View {
             directPortText = "\(port)"
         }
         directFPS = session.request.fps
+        directBitrate = GameStreamBitrate.normalize(session.request.bitrateMbps)
+        directResolution = session.request.resolution ?? GameStreamResolution.stored()
         directTestPattern = session.request.testPattern
     }
 
@@ -502,10 +557,34 @@ struct GameStreamTile: View {
             host = raw
             port = UInt16(directPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? OPS1.defaultPort
         }
+        session.request.bitrateMbps = directBitrate
+        session.request.resolution = directResolution
+        GameStreamBitrate.save(directBitrate)
+        GameStreamResolution.save(directResolution)
         session.connectDirect(host: host, port: port, testPattern: directTestPattern, fps: directFPS)
     }
 
     private func publishContext() {
         wm.objectWillChange.send()
+    }
+}
+
+/// Compact 1-tap iPadOS audio output route switcher (iPad Speakers / AirPods / USB-C DualSense) on the HUD pill.
+private struct GameStreamAudioRoutePicker: UIViewRepresentable {
+    let tint: UIColor
+    let activeTint: UIColor
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = false
+        picker.tintColor = tint
+        picker.activeTintColor = activeTint
+        picker.backgroundColor = .clear
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tint
+        uiView.activeTintColor = activeTint
     }
 }

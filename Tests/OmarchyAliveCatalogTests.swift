@@ -3,16 +3,19 @@ import XCTest
 final class OmarchyAliveCatalogTests: XCTestCase {
     func testStockWebAppsBundleContainsExact19UpstreamHTTPSApps() {
         let bundled = StockWebApps.loadBundled(from: Bundle(for: Self.self))
-        XCTAssertEqual(bundled.count, 19)
+        XCTAssertEqual(bundled.count, 21)
         let expectedNames = [
             "ChatGPT", "DeepSeek", "Discord", "Google Contacts", "Google Maps",
             "Google Messages", "Google Photos", "HEY", "Netflix", "Spotify",
-            "WhatsApp", "X", "YouTube", "Zoom", "Basecamp", "Qwen", "Amap", "Bilibili", "Weibo"
+            "WhatsApp", "X", "YouTube", "Zoom", "Basecamp", "Qwen", "Amap", "Bilibili", "Weibo",
+            "GeForce NOW", "Xbox Cloud Gaming"
         ]
         XCTAssertEqual(bundled.map(\.name), expectedNames)
         XCTAssertTrue(bundled.allSatisfy { StockWebApps.isHTTPS($0.url) })
         XCTAssertEqual(bundled.first { $0.name == "HEY" }?.url, "https://app.hey.com")
         XCTAssertEqual(bundled.first { $0.name == "Zoom" }?.url, "https://zoom.us/signin")
+        XCTAssertEqual(bundled.first { $0.name == "GeForce NOW" }?.url, "https://play.geforcenow.com")
+        XCTAssertEqual(bundled.first { $0.name == "Xbox Cloud Gaming" }?.url, "https://www.xbox.com/play")
 
         // User override replaces by entry name; removals filter out.
         let custom = [
@@ -20,7 +23,7 @@ final class OmarchyAliveCatalogTests: XCTestCase {
             WebPreset(name: "Docs", url: "https://docs.example.org")
         ]
         let merged = StockWebApps.merged(stock: bundled, userApps: custom, removed: ["Weibo"])
-        XCTAssertEqual(merged.count, 19)
+        XCTAssertEqual(merged.count, 21)
         XCTAssertEqual(merged.first { $0.name == "ChatGPT" }?.url, "https://chat.openai.com")
         XCTAssertFalse(merged.contains { $0.name == "Weibo" })
         XCTAssertTrue(merged.contains { $0.name == "Docs" })

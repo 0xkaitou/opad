@@ -19,7 +19,10 @@ enum WebLayoutPolicy {
     /// Hosts that always get the desktop UA: Google sign-in, and web clients that refuse phones. A narrow tile with the
     /// iPhone UA sends web.whatsapp.com to its "use WhatsApp on your phone" page (/mobile/) instead of the chats;
     /// Google Messages for web and Discord's web client are desktop-only the same way.
-    static let desktopOnlyHosts = ["accounts.google.com", "web.whatsapp.com", "messages.google.com", "discord.com"]
+    static let desktopOnlyHosts = [
+        "accounts.google.com", "web.whatsapp.com", "messages.google.com", "discord.com",
+        "play.geforcenow.com", "xbox.com"
+    ]
 
     static func needsDesktopUA(host: String?) -> Bool {
         guard let host = host?.lowercased() else { return false }
@@ -630,4 +633,78 @@ enum BlankPageCheck {
     static let contentSelector = "canvas,img,video,svg,iframe,input,button,textarea,select,[contenteditable]:not([contenteditable=false])"
     static let script = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim().length;"
         + "var m=b.querySelectorAll('\(contentSelector)').length;return t+m;})()"
+}
+
+/// Narrow per-origin standalone PWA shim for cloud gaming web apps (GeForce NOW & Xbox Cloud Gaming) so iPadOS
+/// `WKWebView` bypasses the Safari "Add to Home Screen" gate while preserving WebRTC + Web Gamepad API.
+enum CloudGamingPWAShim {
+    static func matches(url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return false
+        }
+        return matches(host: url.host, path: url.path)
+    }
+
+    static func matches(host: String?, path: String?) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        if host == "play.geforcenow.com" {
+            return true
+        }
+        if host == "xbox.com" || host == "www.xbox.com" {
+            let segments = (path ?? "")
+                .lowercased()
+                .split(separator: "/")
+                .map(String.init)
+            // Matches `/play`, `/play/...`, `/en-us/play`, `/en-us/play/...`
+            if segments.first == "play" { return true }
+            if segments.count >= 2 && segments[1] == "play" { return true }
+        }
+        return false
+    }
+
+    /// Document-start page-world script: self-gates on origin/path so non-cloud-gaming sites are untouched.
+    static let script = """
+        (function() {
+          try {
+            var h = (location.hostname || '').toLowerCase();
+            var p = (location.pathname || '').toLowerCase();
+            var isGFN = (h === 'play.geforcenow.com');
+            var segs = p.split('/').filter(Boolean);
+            var isXboxPlay = (h === 'xbox.com' || h === 'www.xbox.com') && (segs[0] === 'play' || segs[1] === 'play');
+            if (!isGFN && !isXboxPlay) return;
+            try {
+              Object.defineProperty(navigator, 'standalone', {
+                get: function() { return true; },
+                configurable: true
+              });
+            } catch (_) {}
+            var origMatchMedia = window.matchMedia ? window.matchMedia.bind(window) : null;
+            if (origMatchMedia) {
+              window.matchMedia = function(query) {
+                if (typeof query === 'string' && /display-mode\\s*:\\s*standalone/i.test(query)) {
+                  var mql = origMatchMedia(query);
+                  try {
+                    return Object.create(mql, {
+                      matches: { value: true, enumerable: true },
+                      media: { value: query, enumerable: true }
+                    });
+                  } catch (_) {
+                    return {
+                      matches: true,
+                      media: query,
+                      onchange: null,
+                      addListener: function() {},
+                      removeListener: function() {},
+                      addEventListener: function() {},
+                      removeEventListener: function() {},
+                      dispatchEvent: function() { return false; }
+                    };
+                  }
+                }
+                return origMatchMedia(query);
+              };
+            }
+          } catch (_) {}
+        })();
+        """
 }
