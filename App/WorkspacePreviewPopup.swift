@@ -3,10 +3,12 @@ import UIKit
 
 /// Pure bridge from OPad's `Workspace` state into Rust `opad_core::workspace_preview`.
 enum WorkspacePreviewBuilder {
+    @MainActor
     static func buildLayout(
         workspace: Workspace,
         workspaceIndex: Int,
-        stageSize: CGSize
+        stageSize: CGSize,
+        wm: WindowManager? = nil
     ) -> WorkspacePreviewLayout {
         let safeStage = CGRect(
             origin: .zero,
@@ -53,7 +55,7 @@ enum WorkspacePreviewBuilder {
                 w: Double(rect.width),
                 h: Double(rect.height),
                 kind: tile.kind.rawValue,
-                title: displayTitle(for: tile),
+                title: displayTitle(for: tile, wm: wm),
                 iconKey: iconKey(for: tile),
                 focused: tile.id == workspace.focus,
                 minimized: minimizedIDs.contains(tile.id)
@@ -70,15 +72,29 @@ enum WorkspacePreviewBuilder {
         return computeWorkspacePreviewLayout(input: input)
     }
 
-    static func displayTitle(for tile: Tile) -> String {
+    @MainActor
+    static func displayTitle(for tile: Tile, wm: WindowManager? = nil) -> String {
         if tile.isPrivate { return "Private" }
+        if tile.kind == .web {
+            let surfaces = wm?.webSurfaces.object(forKey: tile.id as NSUUID)
+            let activeWeb = surfaces?.browserContainer?.activeWebView ?? surfaces?.web
+            let liveURL = activeWeb?.url?.absoluteString
+            let liveTitle = activeWeb?.title ?? wm?.tileContexts[tile.id]?.title
+            return WorkspacePreviewTitle.resolveWebTitle(
+                address: tile.address,
+                liveURL: liveURL,
+                livePageTitle: liveTitle,
+                explicitTitle: tile.tuiTitle,
+                isWebApp: tile.webApp == true,
+                isIncognito: tile.isIncognito,
+                configuredWebApps: wm?.config.webApps ?? [],
+                stockWebApps: StockWebApps.bundled
+            )
+        }
         if let tui = tile.tuiTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !tui.isEmpty {
             return tui
         }
         if let addr = tile.address?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
-            if tile.kind == .web, let host = URL(string: addr)?.host, !host.isEmpty {
-                return host.replacingOccurrences(of: "www.", with: "")
-            }
             return addr
         }
         switch tile.kind {
@@ -255,24 +271,29 @@ struct WorkspacePreviewOverlay: View {
                 let layout = WorkspacePreviewBuilder.buildLayout(
                     workspace: space,
                     workspaceIndex: wsIndex,
-                    stageSize: stageSize
+                    stageSize: stageSize,
+                    wm: wm
                 )
                 let hasPrivateTile = tiles.contains(where: { $0.isPrivate || $0.isIncognito })
                 let thumbnail = hasPrivateTile ? nil : snapshots.snapshot(for: wsIndex, expectedTileCount: tiles.count)
                 let barBottom = wm.barPosition == .bottom
-                let anchor = hover.anchorFrames[wsIndex]
-                    ?? CGRect(x: 44 + CGFloat(wsIndex) * CGFloat(BarWorkspaces.cell),
-                              y: barBottom ? size.height - ShellGeometry.waybarHeight : 0,
-                              width: CGFloat(BarWorkspaces.cell),
-                              height: ShellGeometry.waybarHeight)
+                let placement = WorkspacePreviewAnchor.resolve(
+                    recorded: hover.anchorFrames[wsIndex],
+                    workspaceIndex: wsIndex,
+                    stageSize: size,
+                    barBottom: barBottom,
+                    barHeight: ShellGeometry.waybarHeight,
+                    cellWidth: CGFloat(BarWorkspaces.cell),
+                    cellSpacing: CGFloat(BarWorkspaces.spacing)
+                )
                 let cardWidth = CGFloat(layout.cardWidth)
                 let originX = BarPanelLayout.originX(
-                    iconMidX: anchor.midX,
+                    iconMidX: placement.anchor.midX,
                     screenWidth: size.width,
                     width: cardWidth
                 )
                 let anchorUnitX = BarPanelLayout.scaleAnchorX(
-                    iconMidX: anchor.midX,
+                    iconMidX: placement.anchor.midX,
                     originX: originX,
                     width: cardWidth
                 )
@@ -288,8 +309,8 @@ struct WorkspacePreviewOverlay: View {
                     if inside { hover.pointerEnteredCard() } else { hover.pointerExitedCard() }
                 }
                 .padding(.leading, originX)
-                .padding(.top, barBottom ? 0 : anchor.maxY + 5)
-                .padding(.bottom, barBottom ? BarPanelLayout.bottomClearance(iconMinY: anchor.minY, screenHeight: size.height) : 0)
+                .padding(.top, placement.topPadding)
+                .padding(.bottom, placement.bottomPadding)
                 .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
                 .id("ws-preview-\(wsIndex)")
                 .transition(BarPanelTransition(anchor: UnitPoint(x: anchorUnitX, y: barBottom ? 1 : 0)))

@@ -21,6 +21,19 @@ struct BarInstantPressStyle: PrimitiveButtonStyle {
     private struct BodyView: View {
         let configuration: Configuration
         @State private var isPressed = false
+        @State private var releaseTask: Task<Void, Never>?
+        @State private var lastPressDownAt: TimeInterval = 0
+
+        private func triggerImmediate() {
+            lastPressDownAt = ProcessInfo.processInfo.systemUptime
+            isPressed = true
+            releaseTask?.cancel()
+            releaseTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(140))
+                if !Task.isCancelled { isPressed = false }
+            }
+            configuration.trigger()
+        }
 
         var body: some View {
             configuration.label
@@ -28,14 +41,21 @@ struct BarInstantPressStyle: PrimitiveButtonStyle {
                 .animation(StockMotion.barPress, value: isPressed)
                 .gesture(
                     BarPressDownRecognizer(
-                        onDown: {
-                            isPressed = true
-                            configuration.trigger()
-                        },
+                        onDown: triggerImmediate,
                         onUp: {
+                            releaseTask?.cancel()
                             isPressed = false
                         }
                     )
+                )
+                // Safety net: if SwiftUI's GestureGraph ever drops UIGestureRecognizerRepresentable on a
+                // dynamically inserted pill (e.g. workspaces 6–9), native TapGesture still delivers the click.
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if ProcessInfo.processInfo.systemUptime - lastPressDownAt > 0.35 {
+                            triggerImmediate()
+                        }
+                    }
                 )
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { configuration.trigger() }
@@ -44,6 +64,8 @@ struct BarInstantPressStyle: PrimitiveButtonStyle {
 }
 
 /// Recognizes single-touch / primary-button press-down immediately without delaying or blocking sibling gestures.
+/// Discrete recognition (`state = .recognized` in `touchesBegan`) guarantees UIKit resets `state = .possible` on the
+/// next runloop turn even if the triggered action mutates SwiftUI layout mid-press (e.g. adding/removing pills 6–9).
 struct BarPressDownRecognizer: UIGestureRecognizerRepresentable {
     let onDown: () -> Void
     let onUp: () -> Void
@@ -62,22 +84,27 @@ struct BarPressDownRecognizer: UIGestureRecognizerRepresentable {
             return buttonMask.isEmpty || buttonMask.contains(.primary)
         }
 
+        /// Counts only live touches (excluding `.ended` / `.cancelled` touches that can linger in `event.allTouches`
+        /// during rapid iPadOS trackpad clicks).
+        static func activeTouchCount(phases: [UITouch.Phase]) -> Int {
+            phases.filter { $0 != .ended && $0 != .cancelled }.count
+        }
+
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
             guard state == .possible else { return }
-            let total = event.allTouches?.count ?? touches.count
+            let liveAll = event.allTouches.map { Self.activeTouchCount(phases: $0.map(\.phase)) } ?? touches.count
+            let total = max(touches.count, liveAll)
             if Self.acceptsPrimaryPress(touchCount: touches.count, totalTouches: total, buttonMask: event.buttonMask) {
-                state = .began
+                // Discrete immediate recognition: fires on press-down AND auto-resets to `.possible` without waiting
+                // for a `touchesEnded` that SwiftUI view updates might drop.
+                state = .recognized
             } else {
                 state = .failed
             }
         }
 
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-            if state == .began || state == .changed { state = .ended }
-        }
-
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-            if state == .began || state == .changed { state = .cancelled }
+            if state == .possible { state = .cancelled }
         }
 
         override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
@@ -90,8 +117,8 @@ struct BarPressDownRecognizer: UIGestureRecognizerRepresentable {
 
     func handleUIGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
         switch recognizer.state {
-        case .began: onDown()
-        case .ended, .cancelled, .failed: onUp()
+        case .recognized: onDown()
+        case .cancelled, .failed: onUp()
         default: break
         }
     }

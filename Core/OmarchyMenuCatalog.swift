@@ -175,6 +175,7 @@ enum OmarchyMenuAction: Equatable {
     case openPrivateBrowser
     case openCalculator
     case openGUILauncher
+    case openLocalLinux
     case openGameStream(GameStreamPreset)
     case openTUI(name: String, command: String, host: String?)
     /// R24k w-L5: a configured `guiApps` preset, by name.
@@ -372,6 +373,7 @@ enum OmarchyMenuCatalog {
             OmarchyMenuItem(id: "apps.gamevibes", icon: "󰊴", label: "Game Vibes", description: "Offline three.js games", aliases: ["games", "vibes", "play", "three.js"], action: .openPanel(GameVibes.panel)),
             OmarchyMenuItem(id: "apps.calculator", icon: "󰃬", label: "Calculator", description: "Arithmetic with a history tape", aliases: ["calc", "math", "qalculate"], action: .openCalculator),
             OmarchyMenuItem(id: "apps.gui", icon: "󰍹", label: "Linux GUI app…", description: "Stream remote GUI app", aliases: ["gui", "remote", "x11", "wayland"], action: .openGUILauncher),
+            OmarchyMenuItem(id: "apps.locallinux", icon: BarGlyph.g(0xF0EC0), label: "Local Linux", description: "On-device localhost Linux (127.0.0.1)", aliases: ["local", "localhost", "127.0.0.1", "kernarium", "utm", "ish", "andarium", "termux", "linux"], action: .openLocalLinux),
             OmarchyMenuItem(id: "apps.steam", icon: BarGlyph.g(0xF04D3), label: "Steam (120Hz)", description: "Stream Steam over direct UDP", aliases: ["steam", "gaming", "game", "120hz", "stream"], action: .openGameStream(.steam)),
             OmarchyMenuItem(id: "apps.heroic", icon: BarGlyph.g(0xF04E5), label: "Heroic (120Hz)", description: "Stream Heroic Games over direct UDP", aliases: ["heroic", "epic", "gog", "gaming", "120hz"], action: .openGameStream(.heroic)),
             OmarchyMenuItem(id: "apps.remotedesktop120", icon: BarGlyph.g(0xF0379), label: "Remote Desktop (120Hz)", description: "Stream Linux desktop over direct UDP", aliases: ["desktop", "remote", "opad-stream", "ops1", "120hz", "udp"], action: .openGameStream(.desktop)),
@@ -565,6 +567,7 @@ enum OmarchyMenuCatalog {
             ]),
             OmarchyMenuItem(id: "setup.sendAgentPrompt", icon: "󰚩", label: "Send OPad Setup to Agent", description: "Claude Code / Codex / OpenCode",
                             aliases: ["agent", "claude", "codex", "opencode", "prompt", "onboarding", "setup"], action: .sendAgentSetupPrompt),
+            OmarchyMenuItem(id: "setup.localLinux", icon: BarGlyph.g(0xF0EC0), label: "Local Linux (127.0.0.1)", description: "Kernarium / UTM / iSH / Andarium", aliases: ["local", "localhost", "127.0.0.1", "kernarium", "utm", "ish", "andarium", "termux"], action: .openLocalLinux),
             OmarchyMenuItem(id: "setup.tuiChecklist", icon: "󰄬", label: "Setup Checklist (TUI)", description: "Permissions, keyboard & Guided Access", aliases: ["/setup", "/opad", "setup", "permissions", "checklist", "tui", "wizard"], action: .openSetupTUI),
             OmarchyMenuItem(id: "setup.again", icon: "󰑐", label: "Run setup again", aliases: ["onboarding"], action: .runSetupAgain)
         ]

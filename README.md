@@ -22,7 +22,7 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.2.2.ipa from the Releases page with
+   On Linux (no Xcode): tell me to install OPad-v0.2.3.ipa from the Releases page with
    AltStore or SideStore, then open OPad's Terminal, press Enter on "SSH Host & Agent"
    in the Setup TUI, and run the 1-line `scripts/pair.sh` command it shows on this computer.
 ```
@@ -33,7 +33,7 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.2.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
+| **AltStore / SideStore** | Download `OPad-v0.2.3.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
@@ -55,10 +55,11 @@ See the full [30-Second Pre-Flight Checklist](#30-second-pre-flight-checklist-be
 ## What you get
 
 - **All 24 stock Omarchy themes**, each `colors.toml` copied unchanged from upstream. Option–Ctrl–T previews them live across the whole desktop, and any other theme's `colors.toml` dropped into Files joins the list.
-- **The Omarchy 4.6 window model:** dwindle tiling, floating windows with titlebars, the scrolling layout and the dock with minimize and restore. The logic follows a written contract with test vectors: [docs/SHARED-WM-CONTRACT.md](docs/SHARED-WM-CONTRACT.md).
+- **The Omarchy 4.6 window model:** dwindle tiling, floating windows with titlebars, the scrolling layout, **Focus Follows Pointer** defaulted on (Hyprland `follow_mouse = 1` parity), Waybar **Workspace Hover Preview** with clean WebApp / tab / site names, and the dock with minimize and restore. The logic follows a written contract with test vectors: [docs/SHARED-WM-CONTRACT.md](docs/SHARED-WM-CONTRACT.md).
 - **A five-zone bar** laid out by `bar.layout` in `shell.json`, with apps registering their own indicators through `BarWidgetRegistry`, plus JSON `custom/*` widgets run over SSH.
 - **Omarchy 4.6 notification boxes:** a Web Notification shim for web tiles, terminal OSC 9, 777 and 99, a Copy button for 2FA codes, quiet rules and lifetimes, and a local `/v1/notify` endpoint.
-- **Files** at Folio parity: columns, list and grid, SFTP to your hosts, and Space to preview.
+- **Universal File Explorer (Folio):** unified multi-device sidebar (**This iPad** + paired SSH computers over SFTP with 1-tap cross-device transfers), columns/list/grid views, Space to preview, plus a **1-Toggle WebDAV Class 2** server (`:8490`) to mount your iPad straight from macOS Finder (`⌘K`), Linux (`dav://`), or Windows Explorer.
+- **Zero-Form Universal Clipboard:** pair once with `scripts/pair.sh --with-clipboard` and run the standalone MIT `tools/opad-clip/opad-clip` daemon on macOS, Linux, or Windows for seamless two-way clipboard sync.
 - **A Private Browser** that keeps nothing, next to a native WebKit browser that keeps your sign-ins, and a **Calculator**.
 - **Media and PDF Viewer** with Apple Pencil PDF signing, video trim to MP4, and a slide presenter for Notes (`---` between slides).
 - **Dictation**, on-device or through your own speech server, typed into the focused terminal.
@@ -66,11 +67,19 @@ See the full [30-Second Pre-Flight Checklist](#30-second-pre-flight-checklist-be
 - **Omarchy 4.6 keys with Option as SUPER:** Option–Return terminal, Option–Shift–B browser, Option–arrows focus, Option–1…9 workspaces, Option–Space Omarchy Menu, Option–A AppGrid, Option–K keybindings.
 - **Two-way Omarchy 4.6 Sync** over your existing SSH sign-in: pull your host's theme, `shell.json`, web apps, notes and games, push yours back, or export everything as one bundle. Nothing is ever written over; see [Two-Way Omarchy 4.6 Sync](#two-way-omarchy-46-sync).
 - **Agents bar (Omarchy 4.6).** When your host reports coding-agent usage in `~/.local/state/omarchy/agents/usage/`, the bar shows the fullest limit (warning at 75%, error at 90%). Tap it for today's tokens and prompts and each agent's limits with reset countdowns. It reads those files over your SSH session and sends nothing anywhere. Place it with `omarchy.agents` in `bar.layout`, or switch it off in Settings or Omarchy Menu › Style › Bar.
-- **OPad Stream (120Hz Direct-UDP HEVC):** stream Steam, Heroic, or a Linux desktop at up to 120 Hz directly into an OPad tile via hardware VideoToolbox decode, 48 kHz stereo PCM audio, and 120 Hz Bluetooth gamepad (`GCController`) + keyboard/mouse input.
+- **OPad Stream (120Hz Direct-UDP HEVC):** GeForce-NOW-style isolated Steam, Heroic, or Linux desktop streaming at up to 120 Hz directly into an OPad tile via hardware VideoToolbox decode, 48 kHz stereo PCM audio, and 120 Hz Bluetooth gamepad (`GCController`) + keyboard/mouse input (`tools/opad-stream-host`).
 - **Zero-dependency MIT host (`tools/opad-stream-host/opad-stream-host`):** install once into `~/.local/bin/opad-stream-host` on your Linux host and launch **Steam (120Hz)**, **Heroic (120Hz)**, **Remote Desktop (120Hz)**, or **Stream Test Pattern (120Hz)** straight from Omarchy Menu › Apps or AppGrid over your paired SSH host (or direct `host:port` UDP).
 - **Game Vibes:** the four stock Omarchy 4.6 games (Cards, Checkmate, Death Wish, Neon Swarm) ship in the app and play offline in your theme from AppGrid or Omarchy Menu › Apps › Game Vibes. Omarchy Sync carries `~/Games/vibes/` both ways: Pull brings your host's games, Push sends yours back, and a game changed on both sides is kept beside the original as `<name>-ipad` or `<name>-host`, never written over. The stock games and three.js are MIT licensed; see [THIRD_PARTY.md](THIRD_PARTY.md).
-- **Ad and tracker blocking (Shields)** in every web tile, on by default: community filter lists (EasyList, EasyPrivacy and others) are downloaded from their publishers and compiled on the iPad, popups and redirects are blocked, tracking parameters are stripped from links, and **Clear Website Data** wipes cookies and storage after a confirmation.
+- **Ad and tracker blocking (Shields)** in every web tile, on by default: community filter lists (EasyList, EasyPrivacy and others) are downloaded from their publishers and compiled on the iPad, popups and redirects are blocked (with per-site `popupAllowlist` and TikTok compatibility), tracking parameters are stripped from links, and **Clear Website Data** wipes cookies and storage after a confirmation.
 - **Agent-hackable:** the window manager is plain Swift in `Core/`, and the generic `tools/opad-ctl` drives the app through its local Control API on port 8491.
+
+## Local Linux on iPad (`127.0.0.1`)
+
+Run always-on local coding agents (`claude`, `codex`, `opencode`, `git`, `node`) directly on an iPad over 5G — without a remote server — by pairing OPad with an on-device Linux companion over localhost SSH (`127.0.0.1`):
+
+- **Supported companions:** **Kernarium** (Linux 6.18 UML, port `2222`, `10.0.2.2` SLiRP host), **UTM / QEMU** (`2222`, `10.0.2.2`), **iSH** (Alpine, `2222`, `127.0.0.1`), and **Andarium / Termux** (`8022`, `10.0.2.2`).
+- **1-Tap Localhost pairing:** Open **Local Linux** from **AppGrid** or **Omarchy Menu › Setup › Local Linux (127.0.0.1)**. OPad automatically probes `127.0.0.1` ports `2222`, `8022`, `2200`, and `22` for a live `sshd` banner and starts its ephemeral `:8492` pairing server.
+- **Zero-form bootstrap:** Copy the 1-line `scripts/local-linux-init.sh` command from the card and paste it inside Kernarium / UTM / iSH / Andarium — it installs & starts `sshd`, installs OPad's Ed25519 key into `~/.ssh/authorized_keys` (`0700`/`0600`), and prompts **Accept & Connect** in OPad (`scripts/pair.sh --local` also works standalone).
 
 ## Two-Way Omarchy 4.6 Sync
 
@@ -141,7 +150,7 @@ OPad sends a 16 kHz mono WAV as multipart `file=dictation.wav` with `response_fo
 
 The shell uses SwiftUI and UIKit. SwiftTerm 1.99.4 renders terminal cells, Citadel 0.9.2 provides SSH, WebKit hosts web content and PencilKit handles drawing. Rendering targets ProMotion on compatible hardware; frame rate and Pencil latency have to be measured on a physical iPad (Simulator screenshots show layout only).
 
-A fresh launch opens an empty desktop in a random dark stock theme, with a **Get Started** arrow rising above the Dock's Terminal (click it or press Option–Return). Opening Terminal launches OPad's interactive ANSI **Setup TUI** right inside the shell (reopen anytime with `/setup` or **Omarchy Menu › Setup**): a live permissions checklist for Face ID, Local Network, Photos, and Mic + Dictation, instant toggles for Backtick → Esc and Notes Autocorrect, **Zero-Form SSH Agent Pairing** via `scripts/pair.sh` (one command on Mac/Linux, one Enter press to confirm on iPad), and a live bottom prompt (`theme`, `ssh user@host`, `esc`, `keys`, `done`). A host seeded with `setup-mac.sh --seed-host` connects straight over SSH, and you can still edit hosts anytime with Option–comma.
+A fresh launch opens an empty desktop in a random dark stock theme, with a **Get Started** arrow rising above the Dock's Terminal (click it or press Option–Return). Opening Terminal launches OPad's interactive ANSI **Setup TUI** right inside the shell (reopen anytime with `/setup` or **Omarchy Menu › Setup**): a live permissions checklist for Face ID, Local Network, Photos, and Mic + Dictation, instant toggles for Backtick → Esc and Notes Autocorrect, **Zero-Form SSH Agent Pairing** via `scripts/pair.sh` (one command on Mac/Linux, one Enter press to confirm on iPad), a **Share iPad Files (WebDAV)** mount guide, a live **Theme** picker row, and a live bottom prompt (`theme`, `ssh user@host`, `esc`, `keys`, `done`). A host seeded with `setup-mac.sh --seed-host` connects straight over SSH, and you can still edit hosts anytime with Option–comma.
 
 ## Set up with an AI agent
 
@@ -235,7 +244,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.2.2.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.2.3.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh

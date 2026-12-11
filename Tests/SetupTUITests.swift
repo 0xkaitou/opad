@@ -582,4 +582,74 @@ final class SetupTUITests: XCTestCase {
         defaults.set(true, forKey: SetupPermissionAutoWalk.completedKey)
         XCTAssertFalse(SetupPermissionAutoWalk.shouldRun(defaults: defaults, environment: [:], isXCTest: false))
     }
+
+    func testLaunchThemeRowDisplaysActiveThemeAndUpdatesLive() {
+        XCTAssertEqual(SetupTUIItem.allCases.count, 12)
+        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .shareFiles, .guidedAccess, .theme])
+        XCTAssertEqual(SetupTUIItem.allCases.last, .theme)
+        XCTAssertEqual(SetupTUIItem.theme.title, "Theme")
+        XCTAssertEqual(SetupTUIItem.theme.description, "Pick from 24 Omarchy themes")
+
+        // Badge formatting uppercases and truncates >14 chars cleanly with ellipsis.
+        XCTAssertEqual(SetupTUIStatus.formattedThemeBadge("Tokyo Night"), "TOKYO NIGHT")
+        XCTAssertEqual(SetupTUIStatus.formattedThemeBadge("Catppuccin Latte"), "CATPPUCCIN LA…")
+        XCTAssertEqual(SetupTUIStatus.formattedThemeBadge("   "), "THEME")
+
+        var state = SetupTUIState(selectedIndex: SetupTUIItem.theme.rawValue, themeName: "Tokyo Night")
+        XCTAssertEqual(state.status.badge(for: .theme), .guide("TOKYO NIGHT"))
+
+        let firstPlain = SetupTUI.stripANSI(state.render(cols: 74, rows: 30))
+        XCTAssertTrue(firstPlain.contains("[→] Theme"), firstPlain)
+        XCTAssertTrue(firstPlain.contains("Pick from 24 Omarchy themes"), firstPlain)
+        XCTAssertTrue(firstPlain.contains("TOKYO NIGHT"), firstPlain)
+        // Compact height fits comfortably with bottom live prompt visible.
+        let renderedLines = firstPlain.split(separator: "\r\n", omittingEmptySubsequences: false)
+        XCTAssertLessThanOrEqual(renderedLines.count, 31, "Setup TUI should stay compact on iPad screens")
+        XCTAssertTrue(firstPlain.hasSuffix("~ > "), firstPlain)
+
+        // Pressing Enter on Theme row activates .theme (which opens OPad's Theme Picker).
+        XCTAssertEqual(state.handleInput(Data([0x0D])), .activate(.theme))
+
+        // Switching theme live updates both the Theme row badge and rendered output.
+        state.themeName = "Everforest"
+        XCTAssertEqual(state.status.badge(for: .theme), .guide("EVERFOREST"))
+        let updatedPlain = SetupTUI.stripANSI(state.render(cols: 74, rows: 30))
+        XCTAssertTrue(updatedPlain.contains("EVERFOREST"), updatedPlain)
+        XCTAssertFalse(updatedPlain.contains("TOKYO NIGHT"), updatedPlain)
+    }
+
+    func testShareIPadFilesWebDAVLaunchRowBadgesAndActivation() {
+        XCTAssertEqual(SetupTUIItem.shareFiles.title, "Share iPad Files")
+        XCTAssertEqual(SetupTUIItem.shareFiles.description, "Mount iPad via WebDAV (:8490)")
+
+        let off = SetupTUIStatus(fileServerActive: false)
+        XCTAssertEqual(off.badge(for: .shareFiles), .guide("WEBDAV"))
+
+        let live = SetupTUIStatus(fileServerActive: true)
+        XCTAssertEqual(live.badge(for: .shareFiles), .granted("LIVE"))
+
+        var state = SetupTUIState(selectedIndex: SetupTUIItem.shareFiles.rawValue, status: off)
+        XCTAssertEqual(state.handleInput(Data([0x0D])), .activate(.shareFiles))
+    }
+
+    func testUniversalClipboardRowInSetupTUIShowsSetupAndToggleStates() {
+        XCTAssertTrue(SetupTUIItem.Section.keyboard.items.contains(.universalClipboard))
+        XCTAssertEqual(SetupTUIItem.universalClipboard.title, "Universal Clipboard")
+        XCTAssertEqual(SetupTUIItem.universalClipboard.description, "Sync text & images (opad-clip)")
+
+        let unconfigured = SetupTUIStatus(universalClipboardConfigured: false, universalClipboardEnabled: false)
+        XCTAssertEqual(unconfigured.badge(for: .universalClipboard), .guide("SETUP"))
+
+        let disabled = SetupTUIStatus(universalClipboardConfigured: true, universalClipboardEnabled: false)
+        XCTAssertEqual(disabled.badge(for: .universalClipboard), .toggle(false))
+
+        let enabled = SetupTUIStatus(universalClipboardConfigured: true, universalClipboardEnabled: true)
+        XCTAssertEqual(enabled.badge(for: .universalClipboard), .toggle(true))
+
+        var state = SetupTUIState(selectedIndex: SetupTUIItem.universalClipboard.rawValue, status: enabled)
+        let plain = SetupTUI.stripANSI(state.render(cols: 74, rows: 30))
+        XCTAssertTrue(plain.contains("[✓] Universal Clipboard"), plain)
+        XCTAssertTrue(plain.contains("ON"), plain)
+        XCTAssertEqual(state.handleInput(Data([0x0D])), .activate(.universalClipboard))
+    }
 }

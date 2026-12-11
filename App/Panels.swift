@@ -27,6 +27,8 @@ struct ShellPanel: View {
         ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
         ("Clipboard history","⌥ ⌃ V","Clipboard"),("Plugin Store","","Plugin Store"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
         ("Replay notifications","⌥ ⇧ N","replay-notifications"),("Voice dictation","⌥ ⇧ X","voice-dictation"),
+        ("Push universal clipboard","⌥ ⇧ Y","clipboard-push"),
+        ("Pull universal clipboard","⌥ ⇧ U","clipboard-pull"),
         ("Share a folder over the file server…","","file-server-add-folder"),
         ("Connect to tailnet…","","tailnet-connect")
         ]
@@ -298,7 +300,7 @@ struct SettingsForm: View {
                 .accessibilityIdentifier("dictation-instant")
                 Text("On (default): no cold start when a dictation server is set, so first words are never clipped (iPadOS shows the orange dot). Off: the microphone opens only while you dictate and closes 18 s after.")
                     .foregroundStyle(Color(wm.theme.fgMuted))
-                Toggle("Focus follows pointer",isOn:Binding(get:{ wm.config.pointer?.followFocus ?? false },set:{ enabled in
+                Toggle("Focus follows pointer",isOn:Binding(get:{ PointerPreferences.effectiveFollowFocus(wm.config.pointer) },set:{ enabled in
                     wm.config.pointer = PointerPreferences(followFocus:enabled)
                     do { try wm.saveConfig() } catch { message = error.localizedDescription }
                 }))
@@ -326,6 +328,7 @@ struct SettingsForm: View {
                         .disabled(fontSize >= 24).accessibilityLabel("Larger terminal text")
                 }
             }
+            UniversalClipboardSettingsSection(wm: wm, sync: wm.clipboardSync)
             SettingsGroup("SSH hosts", theme: t) {
                 if !bonjour.hosts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -454,6 +457,7 @@ struct SettingsForm: View {
                     } catch { message = error.localizedDescription }
                 }.disabled(name.isEmpty || server.isEmpty || user.isEmpty)
             }
+            FileServerSettingsSection(wm: wm, server: wm.fileServer)
             TailscaleSettingsSection(wm: wm, bridge: wm.tailscale)
             OmarchySyncSettingsSection(wm: wm, sync: wm.omarchySync)
             SettingsGroup("Browser", theme: t) {
@@ -463,6 +467,7 @@ struct SettingsForm: View {
                 ))
                 Text("Blocks ads, trackers, cookie notices and popups with community filter lists, strips tracking parameters from links and removes YouTube ads. Turn Shields off for one site from the shield in the address bar. Local, tailnet and sign-in pages are never filtered.")
                     .foregroundStyle(Color(t.fgMuted))
+                PopupAllowlistSettings(theme: t)
                 FilterListSettings(theme: t)
                 WebMediaSettings(theme: t)
                 WebsiteDataSettings(theme: t)
@@ -616,5 +621,579 @@ private struct PaletteInput: UIViewRepresentable {
         context.coordinator.parent = self
         field.textColor = theme.fg; field.tintColor = theme.accent
         if field.text != text { field.text = text }
+    }
+}
+
+
+/// Sharp-0px Omarchy Settings section for OPad's built-in HTTP/WebDAV server (:8490).
+/// Lets any user mount this iPad from macOS Finder, Linux (Dolphin/Nautilus/Folio), or Windows Explorer with zero extra apps.
+struct FileServerSettingsSection: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject var server: FileServerController
+    @State private var feedback = ""
+
+    private var t: Theme { wm.theme }
+
+    var body: some View {
+        let guide = server.mountGuide
+        let enabled = server.config.isEnabled
+        SettingsGroup("Share iPad Files (WebDAV)", theme: t) {
+            HStack(spacing: 8) {
+                Rectangle()
+                    .fill(Color(server.isReady ? t.ok : t.fgMuted))
+                    .frame(width: 7, height: 7)
+                Text(server.isReady ? "LIVE on \(guide.host):\(String(guide.port))" : (enabled ? "Starting (\(server.statusText))" : "Off"))
+                    .font(StockAppearance.font(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(server.isReady ? t.ok : t.fgMuted))
+                Spacer()
+                Button("Mount Guide") {
+                    wm.panel = FileServerMountInfo.panelName
+                }
+                .accessibilityIdentifier("settings-webdav-mount-guide")
+            }
+
+            Toggle("Mount iPad from Computer (WebDAV)", isOn: Binding(
+                get: { enabled },
+                set: { on in
+                    do {
+                        try server.setEnabled(on, wm: wm)
+                        feedback = on ? "WebDAV server enabled on :\(server.config.listenPort)" : "WebDAV server stopped"
+                    } catch {
+                        feedback = error.localizedDescription
+                    }
+                }
+            ))
+            .accessibilityIdentifier("settings-webdav-toggle")
+
+            Text("Mount this iPad's Documents folder directly in macOS Finder, Linux, or Windows Explorer using HTTP Basic Auth (put the token in either Password or Username).")
+                .foregroundStyle(Color(t.fgMuted))
+
+            if enabled {
+                HStack(spacing: 8) {
+                    Text("Token: ••••••••••••")
+                        .font(StockAppearance.font(size: 11))
+                        .foregroundStyle(Color(t.fgMuted))
+                    Spacer()
+                    Button("Copy Token") {
+                        if let tok = server.config.token, !tok.isEmpty {
+                            AppPasteboard.board.string = tok
+                            feedback = "Copied WebDAV token to clipboard"
+                        }
+                    }
+                    .accessibilityIdentifier("settings-webdav-copy-token")
+                    Button("New Token") {
+                        do {
+                            try server.regenerateToken(wm: wm)
+                            feedback = "Generated a fresh local WebDAV token"
+                        } catch {
+                            feedback = error.localizedDescription
+                        }
+                    }
+                    .accessibilityIdentifier("settings-webdav-regen-token")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    mountCopyRow(label: "macOS Finder", command: guide.macOSCommand, copyValue: guide.httpURL)
+                    mountCopyRow(label: "Linux (Dolphin / Nautilus / Folio)", command: guide.linuxCommand, copyValue: guide.davURL)
+                    mountCopyRow(label: "Windows Explorer", command: guide.windowsCommand, copyValue: guide.httpURL)
+                }
+            }
+
+            if !feedback.isEmpty {
+                Text(feedback)
+                    .font(StockAppearance.font(size: 11))
+                    .foregroundStyle(Color(t.accent))
+            }
+        }
+    }
+
+    private func mountCopyRow(label: String, command: String, copyValue: String) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(StockAppearance.font(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(t.fgMuted))
+                Text(command)
+                    .font(StockAppearance.font(size: 11))
+                    .foregroundStyle(Color(t.fg))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Button("Copy") {
+                AppPasteboard.board.string = copyValue
+                feedback = "Copied \(label) URL"
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(t.bg))
+        .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+    }
+}
+
+/// Sharp-0px Omarchy overlay card for 1-toggle WebDAV mounting from macOS, Linux, or Windows.
+/// Accessible from `/setup` ("Share iPad Files") and Settings -> Share iPad Files (WebDAV).
+struct WebDAVMountSheet: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject var server: FileServerController
+    @State private var feedback = ""
+
+    init(wm: WindowManager) {
+        self.wm = wm
+        self._server = ObservedObject(wrappedValue: wm.fileServer)
+    }
+
+    private var t: Theme { wm.theme }
+
+    var body: some View {
+        let guide = server.mountGuide
+        let enabled = server.config.isEnabled
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .onTapGesture { wm.dismiss() }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("SHARE IPAD FILES · WEBDAV :\(String(server.config.listenPort))")
+                        .font(StockAppearance.font(size: 10, weight: .bold))
+                        .foregroundStyle(Color(t.accent))
+                    Spacer()
+                    Button {
+                        wm.dismiss()
+                    } label: {
+                        Text("Esc")
+                            .font(StockAppearance.font(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(t.fgMuted))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("webdav-sheet-close")
+                }
+
+                Text("Mount iPad from Any Computer")
+                    .font(StockAppearance.font(size: 15, weight: .bold))
+                    .foregroundStyle(Color(t.fg))
+
+                Text("Turn on OPad's built-in WebDAV server to browse and copy your iPad Documents folder straight from macOS Finder, Linux, or Windows Explorer — no extra apps or cloud required.")
+                    .font(StockAppearance.font(size: 11))
+                    .foregroundStyle(Color(t.fgMuted))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Rectangle()
+                        .fill(Color(server.isReady ? t.ok : t.fgMuted))
+                        .frame(width: 8, height: 8)
+                    Text(server.isReady ? "LIVE · \(guide.httpURL)" : (enabled ? "Starting (\(server.statusText))" : "Server Off"))
+                        .font(StockAppearance.font(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(server.isReady ? t.ok : t.fgMuted))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button {
+                        do {
+                            try server.setEnabled(!enabled, wm: wm)
+                            feedback = !enabled ? "WebDAV live on :\(server.config.listenPort)" : "WebDAV server stopped"
+                        } catch {
+                            feedback = error.localizedDescription
+                        }
+                    } label: {
+                        Text(enabled ? "Turn Off" : "Enable WebDAV")
+                            .font(StockAppearance.font(size: 11, weight: .bold))
+                            .foregroundStyle(Color(enabled ? t.fg : t.bg))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(enabled ? t.surface : t.accent))
+                            .overlay(Rectangle().strokeBorder(Color(enabled ? t.borderInactive : t.accent), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("webdav-sheet-toggle")
+                }
+                .padding(10)
+                .background(Color(t.surface))
+                .overlay(Rectangle().strokeBorder(Color(server.isReady ? t.ok : t.borderInactive), lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    osRow(os: "macOS Finder", detail: guide.macOSCommand, copyURL: guide.httpURL)
+                    osRow(os: "Linux (Dolphin / Nautilus / Folio)", detail: guide.linuxCommand, copyURL: guide.davURL)
+                    osRow(os: "Windows Explorer", detail: guide.windowsCommand, copyURL: guide.httpURL)
+                }
+
+                HStack(spacing: 8) {
+                    if enabled {
+                        Button {
+                            if let tok = server.config.token, !tok.isEmpty {
+                                AppPasteboard.board.string = tok
+                                feedback = "Copied token — paste into Password (or Username) when prompted"
+                            }
+                        } label: {
+                            Text("Copy Token")
+                                .font(StockAppearance.font(size: 11, weight: .semibold))
+                                .foregroundStyle(Color(t.bg))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(t.accent))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("webdav-sheet-copy-token")
+
+                        Button {
+                            do {
+                                try server.regenerateToken(wm: wm)
+                                feedback = "Generated a fresh local token"
+                            } catch {
+                                feedback = error.localizedDescription
+                            }
+                        } label: {
+                            Text("Regenerate Token")
+                                .font(StockAppearance.font(size: 11))
+                                .foregroundStyle(Color(t.fg))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("webdav-sheet-regen-token")
+                    }
+                    Spacer()
+                    Button {
+                        wm.dismiss()
+                    } label: {
+                        Text("Done (Esc)")
+                            .font(StockAppearance.font(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(t.fg))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("webdav-sheet-done")
+                }
+
+                if !feedback.isEmpty {
+                    Text(feedback)
+                        .font(StockAppearance.font(size: 11))
+                        .foregroundStyle(Color(t.accent))
+                }
+            }
+            .padding(18)
+            .frame(maxWidth: 560)
+            .background(Color(t.bg))
+            .overlay(Rectangle().strokeBorder(Color(t.accent), lineWidth: 2))
+            .padding(24)
+        }
+        .accessibilityIdentifier("webdav-mount-sheet")
+    }
+
+    private func osRow(os: String, detail: String, copyURL: String) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(os)
+                    .font(StockAppearance.font(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(t.fgMuted))
+                Text(detail)
+                    .font(StockAppearance.font(size: 11, weight: .medium))
+                    .foregroundStyle(Color(t.fg))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Button {
+                AppPasteboard.board.string = copyURL
+                feedback = "Copied \(os) URL"
+            } label: {
+                Text("Copy URL")
+                    .font(StockAppearance.font(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(t.accent))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .overlay(Rectangle().strokeBorder(Color(t.accent).opacity(0.6), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(t.surface))
+        .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+    }
+}
+
+private struct UniversalClipboardSettingsSection: View {
+    @ObservedObject var wm: WindowManager
+    @ObservedObject var sync: ClipboardSyncController
+    @State private var enabled = false
+    @State private var endpointURL = ""
+    @State private var token = ""
+    @State private var platform = "unix"
+    @State private var feedback = ""
+    @State private var loaded = false
+    @State private var showManual = false
+    @State private var pairingServer: AgentPairingServer?
+    @State private var pairingIP = ""
+    @State private var pairingPort: UInt16 = AgentPairing.defaultPort
+    @State private var pairingCode = ""
+    @State private var incomingPair: AgentPairing.ResolvedHost?
+
+    private var t: Theme { wm.theme }
+    private var isPairingActive: Bool { pairingServer != nil }
+
+    private var companionCommand: String {
+        if isPairingActive {
+            return platform == "windows"
+                ? AgentPairing.clipboardPairWindowsCommand(ip: pairingIP, port: pairingPort, code: pairingCode)
+                : AgentPairing.clipboardPairUnixCommand(ip: pairingIP, port: pairingPort, code: pairingCode)
+        }
+        return platform == "windows" ? UniversalClipboardCompanion.windowsCommand : UniversalClipboardCompanion.unixCommand
+    }
+
+    var body: some View {
+        SettingsGroup("Universal Clipboard", theme: t) {
+            Toggle("Enable Universal Clipboard", isOn: Binding(
+                get: { enabled },
+                set: { next in
+                    enabled = next
+                    if next && endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        feedback = "Tap Zero-Form Pair Clipboard below (or open Manual setup)."
+                        return
+                    }
+                    persist(showSaved: false)
+                }
+            ))
+            .accessibilityIdentifier("universal-clipboard-toggle")
+
+            HStack(spacing: 8) {
+                Button(isPairingActive ? "Stop Pairing" : "Zero-Form Pair Clipboard") {
+                    if isPairingActive {
+                        stopClipboardPairing()
+                        feedback = "Clipboard pairing stopped"
+                    } else {
+                        startClipboardPairing()
+                    }
+                }
+                .foregroundStyle(Color(isPairingActive ? t.err : t.accent))
+                .accessibilityIdentifier("universal-clipboard-zero-pair")
+
+                Button("Push now") {
+                    persist(showSaved: false)
+                    wm.clipboardSync.pushNow()
+                }
+                .disabled(!enabled && wm.config.clipboardSync?.isEnabled != true)
+                .accessibilityIdentifier("universal-clipboard-push")
+
+                Button("Pull now") {
+                    persist(showSaved: false)
+                    wm.clipboardSync.pullNow()
+                }
+                .disabled(!enabled && wm.config.clipboardSync?.isEnabled != true)
+                .accessibilityIdentifier("universal-clipboard-pull")
+            }
+
+            if isPairingActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("PAIRING CODE \(pairingCode) · LISTENING ON \(pairingIP):\(String(pairingPort))")
+                        .font(.system(.caption2, design: .monospaced).weight(.bold))
+                        .foregroundStyle(Color(t.accent))
+                    Text("Run the one-line command below on your Mac, Linux, or Windows computer — no URL or token typing needed.")
+                        .font(.caption)
+                        .foregroundStyle(Color(t.fgMuted))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let pending = incomingPair {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Incoming: \(AgentPairing.acceptPromptSummary(for: pending))")
+                                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                .foregroundStyle(Color(t.ok))
+                            HStack(spacing: 10) {
+                                Button("Accept") { acceptClipboardPairing(pending) }
+                                    .foregroundStyle(Color(t.ok))
+                                    .accessibilityIdentifier("universal-clipboard-pair-accept")
+                                Button("Decline") {
+                                    incomingPair = nil
+                                    feedback = "Declined pairing request — still listening."
+                                }
+                                .foregroundStyle(Color(t.err))
+                                .accessibilityIdentifier("universal-clipboard-pair-decline")
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(t.bg))
+                        .overlay(Rectangle().strokeBorder(Color(t.ok), lineWidth: 1))
+                    }
+                }
+                .padding(8)
+                .background(Color(t.surface))
+                .overlay(Rectangle().strokeBorder(Color(t.accent), lineWidth: 1))
+            }
+
+            SharpChoice(title: "Companion", theme: t,
+                        options: [("Mac / Linux", "unix"), ("Windows", "windows")],
+                        selection: $platform)
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(companionCommand)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(Color(t.fg))
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Copy") {
+                    UIPasteboard.general.string = companionCommand
+                    feedback = isPairingActive ? "Copied one-line pairing command" : "Copied companion command"
+                }
+                .accessibilityIdentifier("universal-clipboard-copy-command")
+            }
+            .padding(8)
+            .background(Color(t.surface))
+            .overlay(Rectangle().strokeBorder(Color(t.borderInactive), lineWidth: 1))
+
+            if let err = sync.lastError, !err.isEmpty {
+                Text(err).foregroundStyle(Color(t.err))
+                    .accessibilityIdentifier("universal-clipboard-status")
+            } else if let note = sync.lastSyncNote, !note.isEmpty {
+                Text(note).foregroundStyle(Color(t.ok))
+                    .accessibilityIdentifier("universal-clipboard-status")
+            } else if wm.config.clipboardSync?.isEnabled == true {
+                Text("Ready · \(wm.config.clipboardSync?.endpoint?.host ?? "paired") · ⌥⇧Y push · ⌥⇧U pull")
+                    .foregroundStyle(Color(t.fgMuted))
+                    .accessibilityIdentifier("universal-clipboard-status")
+            } else {
+                Text("Sync text and images with Mac, Linux, or Windows using the standalone opad-clip companion. Zero cloud required.")
+                    .foregroundStyle(Color(t.fgMuted))
+                    .accessibilityIdentifier("universal-clipboard-status")
+            }
+
+            if !feedback.isEmpty {
+                Text(feedback).foregroundStyle(Color(t.accent))
+            }
+
+            Button(showManual ? "Hide manual endpoint & token" : "Manual endpoint & token…") {
+                showManual.toggle()
+            }
+            .font(.caption)
+            .foregroundStyle(Color(t.fgMuted))
+            .accessibilityIdentifier("universal-clipboard-manual-toggle")
+
+            if showManual {
+                TextField("Endpoint URL (e.g. http://my-mac.local:8480)", text: $endpointURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("universal-clipboard-endpoint")
+                    .hardwareKeyboardQuiet()
+
+                SecureField("Bearer token (optional — opad-clip saves one)", text: $token)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("universal-clipboard-token")
+                    .hardwareKeyboardQuiet()
+
+                Button("Save manual settings") { persist(showSaved: true) }
+                    .foregroundStyle(Color(t.accent))
+                    .accessibilityIdentifier("universal-clipboard-save")
+            }
+        }
+        .onAppear {
+            guard !loaded else { return }
+            let cfg = wm.config.clipboardSync ?? ClipboardSyncConfig()
+            enabled = cfg.enabled == true
+            endpointURL = cfg.endpointURL ?? ""
+            token = cfg.token ?? ""
+            loaded = true
+        }
+        .onDisappear {
+            stopClipboardPairing()
+        }
+    }
+
+    private func startClipboardPairing() {
+        stopClipboardPairing()
+        let server = AgentPairingServer()
+        pairingServer = server
+        pairingIP = server.session.displayIP
+        pairingPort = server.session.listenPort
+        pairingCode = server.session.code
+        incomingPair = nil
+        feedback = "Listening on \(pairingIP):\(String(pairingPort)) — run the command on your computer."
+        server.onPortReady = { boundPort in
+            pairingPort = boundPort
+        }
+        server.onRequest = { resolved in
+            guard resolved.clipboard != nil else {
+                feedback = "Received SSH-only request without clipboard — pair via /setup or pass --with-clipboard."
+                return
+            }
+            incomingPair = resolved
+            feedback = "Incoming clipboard pairing — tap Accept to enable!"
+        }
+        server.onTimeout = {
+            pairingServer = nil
+            incomingPair = nil
+            feedback = "Clipboard pairing timed out (5 min) — tap Zero-Form Pair Clipboard to retry."
+        }
+        server.start()
+    }
+
+    private func acceptClipboardPairing(_ resolved: AgentPairing.ResolvedHost) {
+        guard let clip = resolved.clipboard else { return }
+        var updated = wm.config.clipboardSync ?? ClipboardSyncConfig()
+        updated.enabled = true
+        updated.endpointURL = clip.url
+        updated.token = clip.token
+        wm.config.clipboardSync = updated
+        do {
+            try wm.saveConfig()
+            enabled = true
+            endpointURL = clip.url
+            token = clip.token ?? ""
+            stopClipboardPairing()
+            feedback = AgentPairing.pairedConfirmationSummary(for: resolved)
+        } catch {
+            feedback = error.localizedDescription
+        }
+    }
+
+    private func stopClipboardPairing() {
+        pairingServer?.stop()
+        pairingServer = nil
+        incomingPair = nil
+    }
+
+    private func persist(showSaved: Bool) {
+        let rawEndpoint = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String?
+        if rawEndpoint.isEmpty {
+            normalized = nil
+            if enabled {
+                feedback = "Enter an http:// or https:// endpoint URL first."
+                return
+            }
+        } else {
+            guard let valid = UniversalClipboardCompanion.normalizedEndpoint(rawEndpoint) else {
+                feedback = "Invalid endpoint URL — use http://host:8480 or https://host."
+                return
+            }
+            normalized = valid
+            endpointURL = valid
+        }
+
+        var updated = wm.config.clipboardSync ?? ClipboardSyncConfig()
+        updated.enabled = enabled ? true : false
+        updated.endpointURL = normalized
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.token = trimmedToken.isEmpty ? nil : trimmedToken
+        wm.config.clipboardSync = updated
+        do {
+            try wm.saveConfig()
+            if showSaved {
+                feedback = updated.isEnabled ? "Universal Clipboard saved" : "Settings saved (disabled)"
+            } else {
+                feedback = ""
+            }
+        } catch {
+            feedback = error.localizedDescription
+        }
     }
 }

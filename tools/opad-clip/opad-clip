@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+"""opad-clip: standalone MIT universal clipboard companion daemon for OPad.
+
+Zero external dependencies (Python 3 standard library only). Speaks OPad's
+ClipboardSync HTTP protocol on LAN or Tailscale:
+
+  GET  /v1/clip/latest                 204 when empty, else raw body + X-Clip-{Kind,At,From}
+  POST /v1/clip?kind=text|image&at=MS  writes text (UTF-8) or PNG image to the local OS clipboard
+  GET  /v1/devices                     JSON device list for peer discovery
+  GET  /v1/health                      liveness check (no auth, no clip data)
+
+Bridges the native clipboard automatically on:
+  - macOS (pbcopy / pbpaste + osascript PNG)
+  - Linux Wayland (wl-copy / wl-paste)
+  - Linux X11 (xclip / xsel)
+  - Windows (PowerShell System.Windows.Forms.Clipboard / clip)
+
+MIT License — Copyright (c) OPad Contributors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import platform
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence, Tuple
+
+MAX_CLIP_BYTES = 16 * 1024 * 1024
+DEFAULT_PORT = 8480
+DEFAULT_POLL_SECONDS = 0.75
+DEFAULT_TOKEN_PATH = Path.home() / ".config" / "opad-clip" / "token"
+
+
+def clip_digest(kind: str, data: bytes) -> str:
+    """Matches ClipSyncState.digest in Core/ClipboardSync.swift: SHA-256(kind + NUL + data)."""
+    h = hashlib.sha256()
+    h.update(kind.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(data)
+    return h.hexdigest()
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@dataclass(frozen=True)
+class ClipEntry:
+    kind: str  # "text" or "image"
+    data: bytes
+    at: int
+    source: str
+    digest: str
+
+
+class ClipboardBackend:
+    """Abstract native OS clipboard bridge."""
+
+    name = "abstract"
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        raise NotImplementedError
+
+    def write(self, kind: str, data: bytes) -> None:
+        raise NotImplementedError
+
+
+class MemoryClipboardBackend(ClipboardBackend):
+    """In-memory clipboard backend (for tests and --memory-only mode)."""
+
+    name = "memory"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._item: Optional[Tuple[str, bytes]] = None
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        with self._lock:
+            return self._item
+
+    def write(self, kind: str, data: bytes) -> None:
+        with self._lock:
+            self._item = (kind, bytes(data))
+
+
+class FileClipboardBackend(ClipboardBackend):
+    """Sandboxed file-backed clipboard for isolated E2E testing (never touches the OS pasteboard)."""
+
+    name = "file"
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+        self._lock = threading.Lock()
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        with self._lock:
+            if not self._path.is_file():
+                return None
+            try:
+                obj = json.loads(self._path.read_text(encoding="utf-8"))
+                kind = obj.get("kind")
+                raw = base64.b64decode(obj.get("data_b64", ""))
+                if kind in ("text", "image") and raw:
+                    return (kind, raw)
+            except Exception:
+                return None
+            return None
+
+    def write(self, kind: str, data: bytes) -> None:
+        if kind not in ("text", "image"):
+            raise ValueError(f"unsupported kind: {kind}")
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            payload = {"kind": kind, "data_b64": base64.b64encode(bytes(data)).decode("ascii")}
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, self._path)
+
+
+class MacOSClipboardBackend(ClipboardBackend):
+    """macOS pasteboard via pbcopy/pbpaste + osascript for PNG images."""
+
+    name = "macos"
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        info = subprocess.run(
+            ["osascript", "-e", "clipboard info"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if info.returncode == 0 and ("PNGf" in info.stdout or "TIFF picture" in info.stdout):
+            with tempfile.TemporaryDirectory(prefix="opad-clip-") as tmp:
+                out_path = os.path.join(tmp, "clip.png")
+                escaped = out_path.replace("\\", "\\\\").replace("\"", "\\\"")
+                script = (
+                    f"set outFile to open for access (POSIX file \"{escaped}\") with write permission\n"
+                    "try\n"
+                    "  set imgData to the clipboard as «class PNGf»\n"
+                    "  write imgData to outFile\n"
+                    "  close access outFile\n"
+                    "on error errMsg\n"
+                    "  close access outFile\n"
+                    "  error errMsg\n"
+                    "end try"
+                )
+                res = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+                if res.returncode == 0 and os.path.isfile(out_path):
+                    png = Path(out_path).read_bytes()
+                    if png:
+                        return ("image", png)
+
+        res = subprocess.run(["pbpaste"], capture_output=True, timeout=3)
+        if res.returncode == 0 and res.stdout:
+            return ("text", res.stdout)
+        return None
+
+    def write(self, kind: str, data: bytes) -> None:
+        if kind == "text":
+            subprocess.run(["pbcopy"], input=data, check=True, timeout=3)
+            return
+        if kind == "image":
+            with tempfile.TemporaryDirectory(prefix="opad-clip-") as tmp:
+                in_path = os.path.join(tmp, "clip.png")
+                Path(in_path).write_bytes(data)
+                escaped = in_path.replace("\\", "\\\\").replace("\"", "\\\"")
+                script = f"set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)"
+                subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=5)
+                return
+        raise ValueError(f"unsupported kind: {kind}")
+
+
+class WaylandClipboardBackend(ClipboardBackend):
+    """Linux Wayland clipboard via wl-paste / wl-copy."""
+
+    name = "wayland"
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        types_res = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=3)
+        types = set(types_res.stdout.splitlines()) if types_res.returncode == 0 else set()
+        if "image/png" in types:
+            img = subprocess.run(["wl-paste", "--no-newline", "--type", "image/png"], capture_output=True, timeout=5)
+            if img.returncode == 0 and img.stdout:
+                return ("image", img.stdout)
+        txt = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"], capture_output=True, timeout=3)
+        if txt.returncode != 0 or not txt.stdout:
+            txt = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=3)
+        if txt.returncode == 0 and txt.stdout:
+            return ("text", txt.stdout)
+        return None
+
+    def write(self, kind: str, data: bytes) -> None:
+        mime = "image/png" if kind == "image" else "text/plain;charset=utf-8"
+        subprocess.run(["wl-copy", "--type", mime], input=data, check=True, timeout=5)
+
+
+class X11ClipboardBackend(ClipboardBackend):
+    """Linux X11 clipboard via xclip (with xsel text fallback)."""
+
+    name = "x11"
+
+    def __init__(self, use_xclip: bool = True) -> None:
+        self._use_xclip = use_xclip
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        if self._use_xclip:
+            targets = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if targets.returncode == 0 and "image/png" in targets.stdout.splitlines():
+                img = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                if img.returncode == 0 and img.stdout:
+                    return ("image", img.stdout)
+            txt = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, timeout=3)
+            if txt.returncode == 0 and txt.stdout:
+                return ("text", txt.stdout)
+            return None
+
+        txt = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, timeout=3)
+        if txt.returncode == 0 and txt.stdout:
+            return ("text", txt.stdout)
+        return None
+
+    def write(self, kind: str, data: bytes) -> None:
+        if self._use_xclip:
+            target = "image/png" if kind == "image" else "text/plain"
+            subprocess.run(["xclip", "-selection", "clipboard", "-t", target, "-i"], input=data, check=True, timeout=5)
+            return
+        if kind != "text":
+            raise RuntimeError("xsel supports text only; install xclip for PNG image sync")
+        subprocess.run(["xsel", "--clipboard", "--input"], input=data, check=True, timeout=5)
+
+
+class WindowsClipboardBackend(ClipboardBackend):
+    """Windows clipboard via PowerShell System.Windows.Forms.Clipboard / clip."""
+
+    name = "windows"
+
+    def __init__(self) -> None:
+        self._pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+
+    def read(self) -> Optional[Tuple[str, bytes]]:
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { "
+            "  $img = [System.Windows.Forms.Clipboard]::GetImage(); "
+            "  $ms = New-Object System.IO.MemoryStream; "
+            "  $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); "
+            "  [Console]::Out.Write(\"IMAGE:\" + [Convert]::ToBase64String($ms.ToArray())); "
+            "} elseif ([System.Windows.Forms.Clipboard]::ContainsText()) { "
+            "  $bytes = [System.Text.Encoding]::UTF8.GetBytes([System.Windows.Forms.Clipboard]::GetText()); "
+            "  [Console]::Out.Write(\"TEXT:\" + [Convert]::ToBase64String($bytes)); "
+            "}"
+        )
+        res = subprocess.run(
+            [self._pwsh, "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        if res.stdout.startswith("IMAGE:"):
+            return ("image", base64.b64decode(res.stdout[6:]))
+        if res.stdout.startswith("TEXT:"):
+            return ("text", base64.b64decode(res.stdout[5:]))
+        return None
+
+    def write(self, kind: str, data: bytes) -> None:
+        if kind == "text":
+            clip_exe = shutil.which("clip")
+            if clip_exe:
+                subprocess.run([clip_exe], input=data.decode("utf-8", errors="replace").encode("utf-16le"), check=True, timeout=3)
+                return
+            b64 = base64.b64encode(data).decode("ascii")
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                f"$s = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\"{b64}\")); "
+                "[System.Windows.Forms.Clipboard]::SetText($s)"
+            )
+            subprocess.run([self._pwsh, "-NoProfile", "-STA", "-Command", script], check=True, capture_output=True, timeout=5)
+            return
+        if kind == "image":
+            with tempfile.TemporaryDirectory(prefix="opad-clip-") as tmp:
+                in_path = os.path.join(tmp, "clip.png")
+                Path(in_path).write_bytes(data)
+                escaped = in_path.replace("'", "''")
+                script = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "Add-Type -AssemblyName System.Drawing; "
+                    f"$img = [System.Drawing.Image]::FromFile('{escaped}'); "
+                    "[System.Windows.Forms.Clipboard]::SetImage($img); "
+                    "$img.Dispose()"
+                )
+                subprocess.run([self._pwsh, "-NoProfile", "-STA", "-Command", script], check=True, capture_output=True, timeout=5)
+                return
+        raise ValueError(f"unsupported kind: {kind}")
+
+
+def detect_backend(memory_only: bool = False, backend: str = "auto", file_path: Optional[Path] = None) -> ClipboardBackend:
+    if memory_only or backend == "memory":
+        return MemoryClipboardBackend()
+    if backend == "file":
+        if file_path is None:
+            raise ValueError("--file PATH is required when --backend file is selected")
+        return FileClipboardBackend(file_path)
+    sys_name = platform.system()
+    if sys_name == "Darwin" and shutil.which("pbcopy") and shutil.which("pbpaste"):
+        return MacOSClipboardBackend()
+    if sys_name == "Windows" or sys.platform == "win32":
+        return WindowsClipboardBackend()
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy") and shutil.which("wl-paste"):
+        return WaylandClipboardBackend()
+    if shutil.which("xclip"):
+        return X11ClipboardBackend(use_xclip=True)
+    if shutil.which("xsel"):
+        return X11ClipboardBackend(use_xclip=False)
+    if shutil.which("wl-copy") and shutil.which("wl-paste"):
+        return WaylandClipboardBackend()
+    raise RuntimeError(
+        "No supported OS clipboard tool found. Install wl-clipboard (Wayland), xclip/xsel (X11), "
+        "or pass --memory-only for headless testing."
+    )
+
+
+class ClipStore:
+    """Thread-safe clipboard state with SHA-256 loop prevention."""
+
+    def __init__(self, backend: ClipboardBackend, device_name: str) -> None:
+        self._backend = backend
+        self._device_name = device_name
+        self._lock = threading.Lock()
+        self._latest: Optional[ClipEntry] = None
+
+    def sync_from_local(self) -> Optional[ClipEntry]:
+        """Reads the native OS clipboard; updates latest only if content changed."""
+        try:
+            raw = self._backend.read()
+        except Exception:
+            return self.latest()
+        if raw is None:
+            return self.latest()
+        kind, data = raw
+        if not data or len(data) > MAX_CLIP_BYTES:
+            return self.latest()
+        digest = clip_digest(kind, data)
+        with self._lock:
+            if self._latest is not None and self._latest.digest == digest:
+                return self._latest
+            entry = ClipEntry(kind=kind, data=data, at=now_ms(), source=self._device_name, digest=digest)
+            self._latest = entry
+            return entry
+
+    def accept_remote(self, kind: str, data: bytes, at: Optional[int], source: Optional[str]) -> ClipEntry:
+        """Applies a clip received via POST /v1/clip to the native OS clipboard."""
+        digest = clip_digest(kind, data)
+        ts = at if (at is not None and at > 0) else now_ms()
+        origin = (source or "").strip() or "opad"
+        with self._lock:
+            if self._latest is not None and self._latest.digest == digest:
+                return self._latest
+            self._backend.write(kind, data)
+            entry = ClipEntry(kind=kind, data=data, at=ts, source=origin, digest=digest)
+            self._latest = entry
+            return entry
+
+    def latest(self) -> Optional[ClipEntry]:
+        with self._lock:
+            return self._latest
+
+
+def load_or_create_token(token_arg: Optional[str], token_file: Path, no_auth: bool) -> Tuple[Optional[str], bool]:
+    """Resolves bearer token. Returns (token_or_none, newly_generated)."""
+    if no_auth:
+        return (None, False)
+    if token_arg:
+        return (token_arg.strip(), False)
+    env_token = os.environ.get("OPAD_CLIP_TOKEN", "").strip()
+    if env_token:
+        return (env_token, False)
+    if token_file.is_file():
+        existing = token_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return (existing, False)
+    generated = secrets.token_urlsafe(24)
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(token_file.parent, 0o700)
+        except OSError:
+            pass
+        fd = os.open(str(token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (generated + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(token_file, 0o600)
+    else:
+        token_file.write_text(generated + "\n", encoding="utf-8")
+    return (generated, True)
+
+
+def detect_lan_address() -> str:
+    """Best-effort local LAN IP for display & /v1/devices."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def parse_peer_spec(raw: str) -> dict:
+    item = raw.strip()
+    if "://" in item:
+        parsed = urllib.parse.urlparse(item)
+        host = parsed.hostname or item
+        port = parsed.port or DEFAULT_PORT
+        return {"name": host, "address": host, "port": port, "self": False}
+    if ":" in item and not item.startswith("["):
+        host, port_s = item.rsplit(":", 1)
+        try:
+            return {"name": host, "address": host, "port": int(port_s), "self": False}
+        except ValueError:
+            pass
+    return {"name": item, "address": item, "port": DEFAULT_PORT, "self": False}
+
+
+class OPadClipServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        store: ClipStore,
+        token: Optional[str],
+        device_name: str,
+        advertised_host: str,
+        peers: Sequence[str] = (),
+        quiet: bool = False,
+    ) -> None:
+        self.store = store
+        self.token = token
+        self.device_name = device_name
+        self.advertised_host = advertised_host
+        self.peer_entries = [parse_peer_spec(p) for p in peers if p.strip()]
+        self.quiet = quiet
+        super().__init__(server_address, OPadClipHandler)
+
+
+class OPadClipHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        # Never log tokens or clipboard contents; optionally silence in tests/quiet mode.
+        if getattr(self.server, "quiet", False):
+            return
+        sys.stderr.write(f"[opad-clip] {self.address_string()} {fmt % args}\n")
+
+    def _authorized(self) -> bool:
+        expected = self.server.token  # type: ignore[attr-defined]
+        if expected is None:
+            return True
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return False
+        presented = header[7:].strip()
+        return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_empty(self, code: int) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/v1/health":
+            self._send_json(200, {"ok": True, "service": "opad-clip"})
+            return
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if parsed.path == "/v1/clip/latest":
+            entry = self.server.store.sync_from_local()  # type: ignore[attr-defined]
+            if entry is None:
+                self._send_empty(204)
+                return
+            ctype = "image/png" if entry.kind == "image" else "text/plain; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(entry.data)))
+            self.send_header("X-Clip-Kind", entry.kind)
+            self.send_header("X-Clip-At", str(entry.at))
+            self.send_header("X-Clip-From", entry.source)
+            self.end_headers()
+            self.wfile.write(entry.data)
+            return
+        if parsed.path == "/v1/devices":
+            port = self.server.server_address[1]
+            devices = [
+                {
+                    "name": self.server.device_name,  # type: ignore[attr-defined]
+                    "address": self.server.advertised_host,  # type: ignore[attr-defined]
+                    "port": port,
+                    "self": True,
+                }
+            ] + list(self.server.peer_entries)  # type: ignore[attr-defined]
+            self._send_json(200, {"devices": devices})
+            return
+        self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if parsed.path != "/v1/clip":
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        qs = urllib.parse.parse_qs(parsed.query)
+        kind = (qs.get("kind", [""])[0] or "").strip().lower()
+        if kind not in ("text", "image"):
+            self._send_json(400, {"error": "invalid_kind"})
+            return
+
+        at_val: Optional[int] = None
+        if "at" in qs and qs["at"]:
+            try:
+                at_val = int(qs["at"][0])
+            except ValueError:
+                at_val = None
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if length <= 0:
+            self._send_json(400, {"error": "empty_body"})
+            return
+        if length > MAX_CLIP_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+
+        data = self.rfile.read(length)
+        if not data:
+            self._send_json(400, {"error": "empty_body"})
+            return
+
+        source = self.headers.get("X-Clip-From")
+        try:
+            entry = self.server.store.accept_remote(kind=kind, data=data, at=at_val, source=source)  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._send_json(500, {"error": f"clipboard_write_failed: {exc.__class__.__name__}"})
+            return
+
+        self._send_json(200, {"ok": True, "kind": entry.kind, "bytes": len(entry.data), "at": entry.at})
+
+
+class ClipboardWatcher(threading.Thread):
+    """Periodically mirrors local OS clipboard changes into ClipStore."""
+
+    def __init__(self, store: ClipStore, interval: float = DEFAULT_POLL_SECONDS) -> None:
+        super().__init__(daemon=True)
+        self._store = store
+        self._interval = max(0.1, interval)
+        self._stop = threading.Event()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            self._store.sync_from_local()
+            self._stop.wait(self._interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+
+
+def _is_tailscale_ipv4(host: str) -> bool:
+    parts = host.strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        octets = [int(p) for p in parts]
+    except ValueError:
+        return False
+    return octets[0] == 100 and 64 <= octets[1] <= 127 and all(0 <= o <= 255 for o in octets)
+
+
+def detect_tailscale_address() -> Optional[str]:
+    if not shutil.which("tailscale"):
+        return None
+    try:
+        res = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                cand = line.strip()
+                if _is_tailscale_ipv4(cand):
+                    return cand
+    except Exception:
+        pass
+    return None
+
+
+def normalize_pair_target(raw_target: str) -> str:
+    target = raw_target.strip()
+    for prefix in ("http://", "https://"):
+        if target.lower().startswith(prefix):
+            target = target[len(prefix):]
+    target = target.rstrip("/")
+    if not target or any(ch in target for ch in (" ", "\t", "\r", "\n", "/")):
+        raise ValueError("invalid pairing target (expected <ipad-ip>:<port>)")
+    if ":" not in target:
+        target = f"{target}:8492"
+    return target
+
+
+def send_pair_request(
+    target: str,
+    code: str,
+    device_name: str,
+    clip_url: str,
+    token: Optional[str],
+    timeout: float = 10.0,
+) -> dict:
+    """POSTs a clipboard-only Zero-Form pairing payload to OPad's ephemeral :8492/pair endpoint.
+
+    Never prints or raises the bearer token.
+    """
+    clean_code = code.strip()
+    if not re.fullmatch(r"\d{6}", clean_code):
+        raise ValueError("pairing code must be 6 digits")
+    clean_target = normalize_pair_target(target)
+    clip_obj = {"url": clip_url}
+    if token:
+        clip_obj["token"] = token
+    payload = {
+        "code": clean_code,
+        "name": device_name,
+        "clipboard": clip_obj,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://{clean_target}/pair",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(raw) if raw else {"ok": True}
+            except json.JSONDecodeError:
+                return {"ok": True}
+    except urllib.error.HTTPError as exc:
+        err_msg = f"HTTP {exc.code}"
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(err_body)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                err_msg = f"HTTP {exc.code}: {parsed['error']}"
+        except Exception:
+            pass
+        raise RuntimeError(f"OPad rejected pairing request ({err_msg})") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach OPad at http://{clean_target}/pair ({exc.reason})") from None
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="opad-clip",
+        description="Standalone MIT Universal Clipboard companion daemon for OPad.",
+    )
+    p.add_argument("--bind", default="0.0.0.0", help="Address to bind (default: 0.0.0.0)")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP port (default: {DEFAULT_PORT})")
+    p.add_argument("--token", default=None, help="Bearer token (or set $OPAD_CLIP_TOKEN)")
+    p.add_argument(
+        "--token-file",
+        type=Path,
+        default=DEFAULT_TOKEN_PATH,
+        help=f"Path to persistent auto-generated token (default: {DEFAULT_TOKEN_PATH})",
+    )
+    p.add_argument("--no-auth", action="store_true", help="Disable bearer token auth (trusted LAN/tailnet only)")
+    p.add_argument("--name", default=socket.gethostname(), help="Device name reported in X-Clip-From and /v1/devices")
+    p.add_argument("--advertise", default=None, help="Host/IP advertised in /v1/devices (default: auto-detected LAN IP)")
+    p.add_argument("--peer", action="append", default=[], help="Extra clipboard peer host[:port] returned in /v1/devices")
+    p.add_argument("--poll", type=float, default=DEFAULT_POLL_SECONDS, help="Local clipboard poll interval in seconds")
+    p.add_argument("--memory-only", action="store_true", help="Use in-memory clipboard instead of OS clipboard")
+    p.add_argument("--backend", choices=["auto", "memory", "file"], default="auto", help="Clipboard backend (default: auto)")
+    p.add_argument("--file", type=Path, default=None, help="JSON state file for --backend file (isolated E2E testing)")
+    p.add_argument("--pair", default=None, metavar="IPAD_IP:PORT", help="Send Zero-Form Universal Clipboard pairing request to OPad")
+    p.add_argument("--code", default=None, metavar="6DIGIT", help="6-digit pairing code shown on OPad (used with --pair)")
+    p.add_argument("--pair-only", action="store_true", help="Send --pair request and exit without starting the HTTP daemon")
+    p.add_argument("--quiet", action="store_true", help="Suppress HTTP request log lines")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.pair and not args.code:
+        print("error: --code <6-digit> is required with --pair", file=sys.stderr)
+        return 2
+
+    token, newly_created = load_or_create_token(args.token, args.token_file, args.no_auth)
+
+    advertised = args.advertise
+    if not advertised:
+        if args.pair:
+            try:
+                target_host = normalize_pair_target(args.pair).split(":", 1)[0]
+                if _is_tailscale_ipv4(target_host):
+                    advertised = detect_tailscale_address()
+            except ValueError:
+                pass
+        if not advertised:
+            advertised = detect_lan_address()
+
+    if args.pair and args.pair_only:
+        clip_url = f"http://{advertised}:{args.port}"
+        try:
+            send_pair_request(
+                target=args.pair,
+                code=args.code,
+                device_name=args.name,
+                clip_url=clip_url,
+                token=token,
+            )
+        except (ValueError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print("✓ Sent Universal Clipboard pairing request to OPad — confirm on your iPad!")
+        return 0
+
+    backend = detect_backend(memory_only=args.memory_only, backend=args.backend, file_path=args.file)
+    store = ClipStore(backend=backend, device_name=args.name)
+    store.sync_from_local()
+
+    server = OPadClipServer(
+        (args.bind, args.port),
+        store=store,
+        token=token,
+        device_name=args.name,
+        advertised_host=advertised,
+        peers=args.peer,
+        quiet=args.quiet,
+    )
+    watcher = ClipboardWatcher(store=store, interval=args.poll)
+    watcher.start()
+
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        watcher.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sig)
+
+    actual_port = server.server_address[1]
+    clip_url = f"http://{advertised}:{actual_port}"
+    print(f"opad-clip listening on {clip_url} (backend: {backend.name}, device: {args.name})")
+    if args.pair:
+        try:
+            send_pair_request(
+                target=args.pair,
+                code=args.code,
+                device_name=args.name,
+                clip_url=clip_url,
+                token=token,
+            )
+        except (ValueError, RuntimeError) as exc:
+            watcher.stop()
+            server.server_close()
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print("✓ Sent Universal Clipboard pairing request to OPad — confirm on your iPad!")
+    else:
+        if args.no_auth:
+            print("auth: disabled (--no-auth)")
+        elif newly_created and token is not None:
+            print(f"auth: generated bearer token (saved to {args.token_file} with mode 0600)")
+            print(f"token: {token}")
+        elif args.token or os.environ.get("OPAD_CLIP_TOKEN"):
+            print("auth: bearer token configured via CLI/env")
+        else:
+            print(f"auth: using saved bearer token from {args.token_file}")
+        print("In OPad: Settings (Option+,) -> Universal Clipboard -> Zero-Form Pair Clipboard (or enter endpoint + token).")
+    sys.stdout.flush()
+
+    try:
+        server.serve_forever()
+    finally:
+        watcher.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -140,7 +140,9 @@ enum KeybindingsCatalog {
                   category: .captureDelight, keywords: "screenshot capture window full scroll record mode picker", leader: leader),
             entry(forAction: "cycle-wallpaper", title: "Cycle wallpaper", category: .captureDelight, keywords: "background wallpaper theme image", leader: leader),
             entry(forAction: "toggle-bar", title: "Show or hide the bar", category: .displaySystem, keywords: "bar waybar menu bar hide show toggle", leader: leader),
-            entry(forAction: "Clipboard", title: "Clipboard history", category: .captureDelight, keywords: "pasteboard history osc52 yank", leader: leader)
+            entry(forAction: "Clipboard", title: "Clipboard history", category: .captureDelight, keywords: "pasteboard history osc52 yank", leader: leader),
+            entry(forAction: "clipboard-push", title: "Push universal clipboard", category: .captureDelight, keywords: "universal clipboard sync send share devices", leader: leader),
+            entry(forAction: "clipboard-pull", title: "Pull universal clipboard", category: .captureDelight, keywords: "universal clipboard sync receive fetch devices", leader: leader)
         ]
         list += [
             entry(forAction: "toggle-dnd", title: "Toggle Do Not Disturb", category: .captureDelight, keywords: "dnd notifications mute silent", leader: leader),
@@ -288,6 +290,8 @@ enum KeybindingsCatalog {
         case "capture-host-record": return "Toggle host recording"
         case "cycle-wallpaper": return "Cycle wallpaper"
         case "toggle-bar": return "Show or hide the bar"
+        case "clipboard-push": return "Push universal clipboard"
+        case "clipboard-pull": return "Pull universal clipboard"
         case "toggle-dnd": return "Toggle Do Not Disturb"
         case "replay-notifications": return "Replay notifications"
         case "voice-dictation": return "Voice dictation"

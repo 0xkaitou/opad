@@ -85,6 +85,8 @@ struct BindingKey {
             .init(code:.keyboardN,input:"n",action:"replay-notifications",flags:[.alternate,.shift]),
             .init(code:.keyboardX,input:"x",action:"voice-dictation",flags:[.alternate,.shift])
         ]
+        keys.append(.init(code:.keyboardY,input:"y",action:"clipboard-push",flags:[.alternate,.shift]))
+        keys.append(.init(code:.keyboardU,input:"u",action:"clipboard-pull",flags:[.alternate,.shift]))
         // Omarchy 4.6 arrows: SUPER focus, SUPER+SHIFT swap, SUPER+CTRL resize, SUPER+CTRL+SHIFT fine resize.
         let arrows: [(UIKeyboardHIDUsage,String,Direction)] = [
             (.keyboardLeftArrow,UIKeyCommand.inputLeftArrow,.left), (.keyboardDownArrow,UIKeyCommand.inputDownArrow,.down),

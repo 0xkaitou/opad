@@ -17,8 +17,33 @@ final class FileServerTests: XCTestCase {
         XCTAssertEqual(router.handle(req("GET", "/", auth: false)).status, 401)
         XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": "Bearer nope"], auth: false)).status, 401)
         XCTAssertEqual(FileServerRouter(roots: [], token: "").handle(req("GET", "/")).status, 401, "empty token never authorizes")
-        let basic = "Basic " + Data("u:secret".utf8).base64EncodedString()
-        XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": basic], auth: false)).status, 200)
+        let basicPass = "Basic " + Data("u:secret".utf8).base64EncodedString()
+        XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": basicPass], auth: false)).status, 200)
+        // macOS Finder / Linux dav:// / Windows Explorer may pass the token in either Username or Password.
+        let basicUserEmptyPass = "Basic " + Data("secret:".utf8).base64EncodedString()
+        XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": basicUserEmptyPass], auth: false)).status, 200)
+        let basicUserAnyPass = "Basic " + Data("secret:ignored".utf8).base64EncodedString()
+        XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": basicUserAnyPass], auth: false)).status, 200)
+        let basicWrong = "Basic " + Data("wrong:nope".utf8).base64EncodedString()
+        XCTAssertEqual(router.handle(req("GET", "/", headers: ["authorization": basicWrong], auth: false)).status, 401)
+    }
+
+    func testMountInfoURLsAndTokenGeneration() {
+        let guide = FileServerMountInfo.mountGuide(ip: "192.168.1.42", port: 8490, rootName: "Documents")
+        XCTAssertEqual(guide.httpURL, "http://192.168.1.42:8490/Documents")
+        XCTAssertEqual(guide.davURL, "dav://192.168.1.42:8490/Documents")
+        XCTAssertEqual(guide.macOSCommand, "⌘K → http://192.168.1.42:8490/Documents")
+        XCTAssertEqual(guide.linuxCommand, "dav://192.168.1.42:8490/Documents")
+        XCTAssertEqual(guide.windowsCommand, "Map Network Drive → http://192.168.1.42:8490/Documents")
+
+        let fallback = FileServerMountInfo.mountGuide(ip: "   ", port: 9000, rootName: "/Notes/")
+        XCTAssertEqual(fallback.httpURL, "http://<ipad-ip>:9000/Notes")
+        XCTAssertEqual(fallback.davURL, "dav://<ipad-ip>:9000/Notes")
+
+        let t1 = FileServerMountInfo.generateToken()
+        let t2 = FileServerMountInfo.generateToken()
+        XCTAssertEqual(t1.count, 24)
+        XCTAssertNotEqual(t1, t2)
     }
     func testPutGetDeleteMkcolRange() throws {
         XCTAssertEqual(router.handle(req("MKCOL", "/Documents/notes")).status, 201)
@@ -59,5 +84,48 @@ final class FileServerTests: XCTestCase {
         XCTAssertEqual(r.method, "PUT"); XCTAssertEqual(r.body, Data("hello".utf8)); XCTAssertEqual(used, raw.count + 2)
         XCTAssertEqual(r.headers["authorization"], "Bearer t")
         guard case .invalid = HTTPRequest.parse(Data("garbage\r\n\r\n".utf8)) else { return XCTFail("invalid") }
+    }
+
+    func testWebDAVClass2OptionsLockProppatchMoveCopyAndChunkedPut() {
+        let opt = router.handle(req("OPTIONS", "/Documents"))
+        XCTAssertEqual(opt.status, 200)
+        XCTAssertEqual(opt.headers["DAV"], "1, 2")
+        XCTAssertTrue(opt.headers["Allow"]?.contains("LOCK") == true)
+        XCTAssertTrue(opt.headers["Allow"]?.contains("MOVE") == true)
+
+        // LOCK on non-existent file creates 0-byte placeholder (RFC 4918 / macOS mount_webdav)
+        let locked = router.handle(req("LOCK", "/Documents/finder.txt"))
+        XCTAssertEqual(locked.status, 201)
+        XCTAssertTrue(locked.headers["Lock-Token"]?.hasPrefix("<opaquelocktoken:") == true)
+        XCTAssertTrue(String(data: locked.body, encoding: .utf8)?.contains("<D:activelock>") == true)
+
+        // Chunked PUT parsing (macOS mount_webdav uses Transfer-Encoding: chunked)
+        let chunkedRaw = Data(
+            "PUT /Documents/finder.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".utf8
+        )
+        guard case let .request(parsed, _) = HTTPRequest.parse(chunkedRaw) else {
+            return XCTFail("Expected chunked request to parse")
+        }
+        XCTAssertEqual(String(data: parsed.body, encoding: .utf8), "hello world")
+        XCTAssertEqual(router.handle(parsed).status, 204)
+
+        // PROPPATCH & UNLOCK
+        XCTAssertEqual(router.handle(req("PROPPATCH", "/Documents/finder.txt")).status, 207)
+        XCTAssertEqual(router.handle(req("UNLOCK", "/Documents/finder.txt")).status, 204)
+
+        // PROPFIND includes creationdate, etag, contenttype
+        let pf = router.handle(req("PROPFIND", "/Documents/finder.txt", headers: ["depth": "0"]))
+        XCTAssertEqual(pf.status, 207)
+        let xml = String(data: pf.body, encoding: .utf8) ?? ""
+        XCTAssertTrue(xml.contains("<D:creationdate>"))
+        XCTAssertTrue(xml.contains("<D:getetag>"))
+        XCTAssertTrue(xml.contains("<D:getcontenttype>text/plain"))
+
+        // COPY + MOVE with Overwrite check
+        XCTAssertEqual(router.handle(req("COPY", "/Documents/finder.txt", headers: ["destination": "http://127.0.0.1:8490/Documents/copy.txt"])).status, 201)
+        XCTAssertEqual(router.handle(req("MOVE", "/Documents/copy.txt", headers: ["destination": "/Documents/finder.txt", "overwrite": "F"])).status, 412)
+        XCTAssertEqual(router.handle(req("MOVE", "/Documents/copy.txt", headers: ["destination": "/Documents/moved.txt"])).status, 201)
+        XCTAssertEqual(String(data: router.handle(req("GET", "/Documents/moved.txt")).body, encoding: .utf8), "hello world")
+        XCTAssertEqual(router.handle(req("GET", "/Documents/copy.txt")).status, 404)
     }
 }

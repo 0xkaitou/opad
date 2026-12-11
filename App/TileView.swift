@@ -10,6 +10,7 @@ struct TileView: View {
     let header: Bool
     /// R22g N-P0: the tile is on screen (its placement is visible); a hidden or off-screen terminal stops drawing Metal.
     var shown = true
+    var zOrder: Double = 0
     @StateObject private var surfaces = TileSurfaces()
     @State private var urlText = ""
     @State private var consoleOpen = false
@@ -200,9 +201,14 @@ struct TileView: View {
             if current && tile.kind == .pencil { exportCanvas() }
         }
         .background {
-            PointerEntry(active: wm.config.pointer?.followFocus == true && wm.panel == nil &&
-                         wm.desk.scratchpad?.visible != true && workspaceIndex == wm.desk.active &&
-                         (!wm.desk.current.monocle || current)) {
+            PointerEntry(
+                tileID: tile.id,
+                active: PointerPreferences.effectiveFollowFocus(wm.config.pointer) && wm.panel == nil &&
+                        wm.desk.scratchpad?.visible != true && workspaceIndex == wm.desk.active &&
+                        (!wm.desk.current.monocle || current),
+                zOrder: zOrder,
+                isFocused: { wm.currentTile?.id == tile.id }
+            ) {
                 if !wm.dividerDragging { focus() }
             }
         }
@@ -1027,25 +1033,39 @@ private struct CloseTileTap: UIGestureRecognizerRepresentable {
     }
 }
 
-/// A noninteractive marker supplies the tile's live bounds, including layout changes.
+/// A noninteractive marker supplies the tile's live bounds, stacking order, and live focus state.
 private struct PointerEntry: UIViewRepresentable {
+    let tileID: UUID
     let active: Bool
+    let zOrder: Double
+    let isFocused: () -> Bool
     let entered: () -> Void
 
     func makeUIView(context: Context) -> Marker {
         let view = Marker()
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = false
+        view.tileID = tileID
+        view.active = active
+        view.zOrder = zOrder
+        view.isTileFocused = isFocused
+        view.entered = entered
         return view
     }
 
     func updateUIView(_ view: Marker, context: Context) {
+        view.tileID = tileID
         view.active = active
+        view.zOrder = zOrder
+        view.isTileFocused = isFocused
         view.entered = entered
     }
 
     final class Marker: UIView {
+        var tileID = UUID()
         var active = false
+        var zOrder: Double = 0
+        var isTileFocused: (() -> Bool)?
         var entered: (() -> Void)?
 
         override func didMoveToWindow() {
@@ -1061,10 +1081,10 @@ private struct PointerEntry: UIViewRepresentable {
 }
 
 /// WebKit and PencilKit own their hit-test views. Observe their common window and
-/// translate cursor positions into the mounted tile regions without claiming input.
+/// translate cursor positions into the frontmost mounted tile region without claiming input.
 private final class TilePointerObserver: UIHoverGestureRecognizer, UIGestureRecognizerDelegate {
     let regions = NSHashTable<PointerEntry.Marker>.weakObjects()
-    private weak var previous: PointerEntry.Marker?
+    private var policyState = PointerFocusPolicy.State()
 
     static func existing(in window: UIWindow) -> TilePointerObserver? {
         window.gestureRecognizers?.compactMap { $0 as? TilePointerObserver }.first
@@ -1085,13 +1105,27 @@ private final class TilePointerObserver: UIHoverGestureRecognizer, UIGestureReco
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
 
     @objc private func moved() {
-        guard state == .began || state == .changed else { previous = nil; return }
-        let target = regions.allObjects.first { region in
-            region.active && region.window === view && region.bounds.contains(location(in: region))
+        guard state == .began || state == .changed, let hostView = view else {
+            policyState.reset()
+            return
         }
-        guard target !== previous else { return }
-        previous = target
-        target?.entered?()
+        let windowPoint = location(in: hostView)
+        var markerByID: [UUID: PointerEntry.Marker] = [:]
+        var candidates: [PointerFocusPolicy.Candidate] = []
+        for region in regions.allObjects {
+            guard region.active,
+                  region.window === hostView,
+                  region.bounds.contains(location(in: region)) else { continue }
+            markerByID[region.tileID] = region
+            candidates.append(PointerFocusPolicy.Candidate(
+                id: region.tileID,
+                zOrder: region.zOrder,
+                isFocused: region.isTileFocused?() ?? false
+            ))
+        }
+        if let targetID = PointerFocusPolicy.evaluate(candidates: candidates, at: windowPoint, state: &policyState) {
+            markerByID[targetID]?.entered?()
+        }
     }
 }
 

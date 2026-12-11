@@ -145,4 +145,176 @@ final class WorkspacePreviewTests: XCTestCase {
         XCTAssertTrue(box.x.isFinite && box.y.isFinite && box.width.isFinite && box.height.isFinite)
         XCTAssertTrue(box.title.hasSuffix("…"))
     }
+
+    func testWebTitleMatchesConfiguredTailnetWebAppByOriginAndPort() {
+        let configured = [
+            WebPreset(name: "Desk", url: "http://100.64.0.10:5875"),
+            WebPreset(name: "Canvas", url: "http://100.64.0.10:8080")
+        ]
+
+        // Tailnet IP:port URL matched to configured WebApp returns clean app name, never raw IP/URL.
+        let desk = WorkspacePreviewTitle.resolveWebTitle(
+            address: "http://100.64.0.10:5875/board/alpha?tab=1",
+            livePageTitle: "http://100.64.0.10:5875/board/alpha",
+            isWebApp: true,
+            configuredWebApps: configured,
+            stockWebApps: []
+        )
+        XCTAssertEqual(desk, "Desk")
+
+        // Distinct port on the same Tailnet host resolves to its own WebApp.
+        let canvas = WorkspacePreviewTitle.resolveWebTitle(
+            address: "http://100.64.0.10:8080/a/demo",
+            isWebApp: true,
+            configuredWebApps: configured,
+            stockWebApps: []
+        )
+        XCTAssertEqual(canvas, "Canvas")
+    }
+
+    func testWebTitleMatchesStockWebAppURL() {
+        let stock = [
+            WebPreset(name: "YouTube", url: "https://youtube.com/"),
+            WebPreset(name: "GeForce NOW", url: "https://play.geforcenow.com"),
+            WebPreset(name: "Xbox Cloud Gaming", url: "https://www.xbox.com/play")
+        ]
+
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                configuredWebApps: [],
+                stockWebApps: stock
+            ),
+            "YouTube"
+        )
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "https://play.geforcenow.com/mall/#/",
+                configuredWebApps: [],
+                stockWebApps: stock
+            ),
+            "GeForce NOW"
+        )
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "https://www.xbox.com/play/games",
+                configuredWebApps: [],
+                stockWebApps: stock
+            ),
+            "Xbox Cloud Gaming"
+        )
+    }
+
+    func testWebTitleUsesLiveBrowserTabTitleWhenCleanAndRejectsRawURLs() {
+        let titled = WorkspacePreviewTitle.resolveWebTitle(
+            address: "https://github.com/0xkaitou/opad",
+            livePageTitle: "0xkaitou/opad: Omarchy for iPadOS",
+            configuredWebApps: [],
+            stockWebApps: []
+        )
+        XCTAssertEqual(titled, "0xkaitou/opad: Omarchy for iPadOS")
+
+        // Raw URL string or bare IP as live page title is ignored in favor of clean host / fallback.
+        let rawURLTitle = WorkspacePreviewTitle.resolveWebTitle(
+            address: "https://www.github.com/0xkaitou/opad?tab=readme",
+            livePageTitle: "https://www.github.com/0xkaitou/opad",
+            configuredWebApps: [],
+            stockWebApps: []
+        )
+        XCTAssertEqual(rawURLTitle, "github.com")
+    }
+
+    func testWebTitleFallsBackToCleanDomainWithoutTitleAndNeverShowsBareIP() {
+        // Regular browser tab without page title yet -> clean host without scheme, www., path, query, or :port.
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "https://www.github.com:443/foo/bar?x=1",
+                configuredWebApps: [],
+                stockWebApps: []
+            ),
+            "github.com"
+        )
+
+        // Unmatched bare IPv4/IPv6 with no WebApp match and no page title -> clean fallback, never raw IP.
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "http://100.64.12.34:9000/status",
+                isWebApp: true,
+                configuredWebApps: [],
+                stockWebApps: []
+            ),
+            "Web App"
+        )
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "http://192.168.1.42:8080/app",
+                isWebApp: false,
+                configuredWebApps: [],
+                stockWebApps: []
+            ),
+            "Browser"
+        )
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "http://[::1]:3000/",
+                isWebApp: false,
+                configuredWebApps: [],
+                stockWebApps: []
+            ),
+            "Browser"
+        )
+        XCTAssertEqual(
+            WorkspacePreviewTitle.resolveWebTitle(
+                address: "https://github.com/private",
+                livePageTitle: "Secret Page",
+                isIncognito: true,
+                configuredWebApps: [],
+                stockWebApps: []
+            ),
+            "Private Web"
+        )
+    }
+
+    func testWorkspacePreviewAnchorNeverOverlapsWaybarEvenWhenZeroOrStale() {
+        let barHeight: CGFloat = 26
+        let stage = CGSize(width: 1194, height: 834)
+
+        // Newly added workspace 6 reporting CGRect.zero MUST clamp below Waybar and use valid slot X.
+        let zeroTop = WorkspacePreviewAnchor.resolve(
+            recorded: .zero,
+            workspaceIndex: 5,
+            stageSize: stage,
+            barBottom: false,
+            barHeight: barHeight,
+            cellWidth: 22,
+            cellSpacing: 4
+        )
+        XCTAssertGreaterThanOrEqual(zeroTop.topPadding, barHeight + WorkspacePreviewAnchor.barGap)
+        XCTAssertGreaterThan(zeroTop.anchor.midX, 100)
+
+        // Partial/stale small height rect still clamps below the Waybar strip.
+        let tinyTop = WorkspacePreviewAnchor.resolve(
+            recorded: CGRect(x: 180, y: 0, width: 22, height: 8),
+            workspaceIndex: 6,
+            stageSize: stage,
+            barBottom: false,
+            barHeight: barHeight,
+            cellWidth: 22,
+            cellSpacing: 4
+        )
+        XCTAssertGreaterThanOrEqual(tinyTop.topPadding, barHeight + WorkspacePreviewAnchor.barGap)
+
+        // Bottom bar mode also clamps above the bottom Waybar strip when anchor is .zero.
+        let zeroBottom = WorkspacePreviewAnchor.resolve(
+            recorded: .zero,
+            workspaceIndex: 5,
+            stageSize: stage,
+            barBottom: true,
+            barHeight: barHeight,
+            cellWidth: 22,
+            cellSpacing: 4
+        )
+        XCTAssertGreaterThanOrEqual(zeroBottom.bottomPadding, barHeight + WorkspacePreviewAnchor.barGap)
+        XCTAssertEqual(zeroBottom.topPadding, 0)
+    }
 }

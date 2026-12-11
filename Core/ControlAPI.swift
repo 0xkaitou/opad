@@ -111,10 +111,12 @@ struct ControlRouter: Sendable {
             if let refused = admit(req, .drive) { return refused }
             return .json(404, ["error": "not found"])
         }
-        // Keyless read access covers only the read methods: anything else on a read route needs drive access.
-        if let refused = admit(req, route.methods.contains(req.method) ? route.access : .drive) { return refused }
+        // Keyless read access covers only read-scoped methods: anything else needs drive access.
+        if let refused = admit(req, route.access(for: req.method)) { return refused }
         guard route.methods.contains(req.method) else { return .json(405, ["error": "method not allowed"]) }
         switch route {
+        case .capabilities:
+            return .json(200, ControlCapabilities.json)
         case .state:
             guard let snapshot = await state?() else { return .json(503, ["ok": false, "error": "state unavailable"]) }
             return .json(200, snapshot.json)
@@ -138,7 +140,7 @@ struct ControlRouter: Sendable {
             case .failure(let e): return .json(400, ["ok": false, "error": "\(e)"])
             }
         default:
-            switch ControlAction.parse(route, query: req.query, body: req.body) {
+            switch ControlAction.parse(route, method: req.method, query: req.query, body: req.body) {
             case .failure(let bad): return .json(400, ["ok": false, "error": bad.message])
             case .success(let action):
                 guard let drive else { return .json(503, ["ok": false, "error": "unavailable"]) }

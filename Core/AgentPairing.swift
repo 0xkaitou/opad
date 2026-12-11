@@ -36,22 +36,97 @@ enum AgentPairing {
         var displayIP: String { localAddresses.preferredDisplayIP }
     }
 
-    struct Request: Codable, Equatable, Sendable {
-        var code: String
-        var name: String
-        var hostname: String
-        var lanIp: String?
-        var tailscaleIp: String?
-        var username: String
-        var port: Int?
+    struct Clipboard: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        var url: String
+        var token: String?
+
+        var displayHost: String {
+            guard let parsed = URL(string: url), let host = parsed.host, !host.isEmpty else {
+                return url
+            }
+            if let port = parsed.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+
+        var description: String {
+            let tokenState = (token?.isEmpty == false) ? "set" : "none"
+            return "Clipboard(url: \(url), token: <\(tokenState)>)"
+        }
+
+        var debugDescription: String { description }
     }
 
-    struct ResolvedHost: Equatable, Sendable {
+    struct Request: Codable, Equatable, Sendable {
+        var code: String
+        var name: String?
+        var hostname: String?
+        var lanIp: String?
+        var tailscaleIp: String?
+        var username: String?
+        var port: Int?
+        var clipboard: Clipboard?
+
+        init(
+            code: String,
+            name: String? = nil,
+            hostname: String? = nil,
+            lanIp: String? = nil,
+            tailscaleIp: String? = nil,
+            username: String? = nil,
+            port: Int? = nil,
+            clipboard: Clipboard? = nil
+        ) {
+            self.code = code
+            self.name = name
+            self.hostname = hostname
+            self.lanIp = lanIp
+            self.tailscaleIp = tailscaleIp
+            self.username = username
+            self.port = port
+            self.clipboard = clipboard
+        }
+    }
+
+    struct ResolvedHost: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
         var name: String
         var hostname: String
         var username: String
         var port: Int
         var viaTailscale: Bool
+        var clipboard: Clipboard?
+
+        init(
+            name: String,
+            hostname: String,
+            username: String,
+            port: Int,
+            viaTailscale: Bool,
+            clipboard: Clipboard? = nil
+        ) {
+            self.name = name
+            self.hostname = hostname
+            self.username = username
+            self.port = port
+            self.viaTailscale = viaTailscale
+            self.clipboard = clipboard
+        }
+
+        /// True when the peer paired Universal Clipboard standalone without an SSH host.
+        var isClipboardOnly: Bool {
+            username.isEmpty && hostname.isEmpty && clipboard != nil
+        }
+
+        var description: String {
+            if isClipboardOnly {
+                return "ResolvedHost(clipboardOnly: \(name), clipboard: \(clipboard?.description ?? "none"))"
+            }
+            let clipPart = clipboard.map { ", clipboard: \($0.description)" } ?? ""
+            return "ResolvedHost(\(username)@\(hostname):\(port) name=\(name) viaTS=\(viaTailscale)\(clipPart))"
+        }
+
+        var debugDescription: String { description }
     }
 
     enum ValidationError: Error, Equatable, Sendable {
@@ -61,6 +136,7 @@ enum AgentPairing {
         case invalidHostname
         case invalidName
         case invalidPort
+        case invalidClipboardURL
 
         var httpStatus: Int {
             switch self {
@@ -77,6 +153,7 @@ enum AgentPairing {
             case .invalidHostname: return "invalid hostname or IP"
             case .invalidName: return "invalid host name"
             case .invalidPort: return "port must be between 1 and 65535"
+            case .invalidClipboardURL: return "invalid clipboard endpoint URL (must be http:// or https://)"
             }
         }
     }
@@ -154,6 +231,7 @@ enum AgentPairing {
     }
 
     /// Strict validation + smart Tailscale-vs-LAN address selection.
+    /// Supports SSH-only, SSH + Universal Clipboard, and Clipboard-only pairing payloads.
     static func validateAndResolve(
         request: Request,
         expectedCode: String,
@@ -163,7 +241,56 @@ enum AgentPairing {
         guard !expectedCode.isEmpty, request.code == expectedCode else {
             return .failure(.invalidCode)
         }
-        guard let username = sanitizeUsername(request.username) else {
+
+        var validatedClipboard: Clipboard? = nil
+        if let rawClip = request.clipboard {
+            let trimmedURL = rawClip.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedURL.isEmpty,
+                  !containsControlOrWhitespace(trimmedURL),
+                  let normalizedURL = UniversalClipboardCompanion.normalizedEndpoint(trimmedURL) else {
+                return .failure(.invalidClipboardURL)
+            }
+            var cleanToken: String? = nil
+            if let rawTok = rawClip.token {
+                let trimmedTok = rawTok.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTok.isEmpty {
+                    guard !containsControlOrWhitespace(trimmedTok), trimmedTok.count <= 512 else {
+                        return .failure(.invalidClipboardURL)
+                    }
+                    cleanToken = trimmedTok
+                }
+            }
+            validatedClipboard = Clipboard(url: normalizedURL, token: cleanToken)
+        }
+
+        let trimmedUser = (request.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = (request.hostname ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLan = (request.lanIp ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTS = (request.tailscaleIp ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Clipboard-only pairing: no SSH fields supplied, valid clipboard endpoint present.
+        if trimmedUser.isEmpty && trimmedHost.isEmpty && trimmedLan.isEmpty && trimmedTS.isEmpty,
+           let clip = validatedClipboard {
+            let trimmedName = (request.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanName: String
+            if trimmedName.isEmpty {
+                cleanName = clip.displayHost
+            } else if let validName = sanitizeDisplayName(trimmedName) {
+                cleanName = validName
+            } else {
+                return .failure(.invalidName)
+            }
+            return .success(ResolvedHost(
+                name: cleanName,
+                hostname: "",
+                username: "",
+                port: 22,
+                viaTailscale: false,
+                clipboard: clip
+            ))
+        }
+
+        guard let username = sanitizeUsername(request.username ?? "") else {
             return .failure(.invalidUsername)
         }
         let port = request.port ?? 22
@@ -172,26 +299,33 @@ enum AgentPairing {
         }
 
         let cleanTS = sanitizeOptionalHost(request.tailscaleIp)
-        if request.tailscaleIp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false && cleanTS == nil {
+        if !trimmedTS.isEmpty && cleanTS == nil {
             return .failure(.invalidHostname)
         }
         let cleanLAN = sanitizeOptionalHost(request.lanIp)
-        if request.lanIp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false && cleanLAN == nil {
+        if !trimmedLan.isEmpty && cleanLAN == nil {
             return .failure(.invalidHostname)
         }
-        let cleanHost = sanitizeHost(request.hostname)
+        let cleanHost = sanitizeHost(request.hostname ?? "")
 
-        // Smart address picker: if request came over 100.x OR iPad has a 100.x Tailscale interface and tailscaleIp is provided,
-        // prefer tailscaleIp so SSH works away from home; otherwise fall back to lanIp / hostname.
+        // Localhost companion pairing (Kernarium / UTM / iSH / Andarium):
+        // Explicit 127.0.0.1 / localhost (or SLiRP 10.0.2.* NAT guest paired with localhost) always resolves
+        // to 127.0.0.1:<port> with viaTailscale = false and defaults to "Local Linux".
+        let requestedLocalhost = (cleanHost.map(LocalLinuxCompanion.isLocalhostAddress) ?? false)
+            || (cleanLAN.map(LocalLinuxCompanion.isLocalhostAddress) ?? false)
+
         let peerOnTailscale = peerIP.map(isTailscaleIPv4) ?? false
         let ipadOnTailscale = ipadAddresses.tailscaleIP != nil
         let chosenAddress: String
         let viaTailscale: Bool
 
-        if (peerOnTailscale || ipadOnTailscale), let ts = cleanTS {
+        if requestedLocalhost {
+            chosenAddress = "127.0.0.1"
+            viaTailscale = false
+        } else if (peerOnTailscale || ipadOnTailscale), let ts = cleanTS {
             chosenAddress = ts
             viaTailscale = true
-        } else if let lan = cleanLAN {
+        } else if let lan = cleanLAN, !LocalLinuxCompanion.isSlirpGuestIP(lan) {
             chosenAddress = lan
             viaTailscale = isTailscaleIPv4(lan)
         } else if let host = cleanHost {
@@ -200,14 +334,17 @@ enum AgentPairing {
         } else if let ts = cleanTS {
             chosenAddress = ts
             viaTailscale = true
+        } else if let lan = cleanLAN {
+            chosenAddress = lan
+            viaTailscale = false
         } else {
             return .failure(.invalidHostname)
         }
 
         let cleanName: String
-        let trimmedName = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = (request.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedName.isEmpty {
-            cleanName = chosenAddress
+            cleanName = requestedLocalhost ? "Local Linux" : chosenAddress
         } else if let validName = sanitizeDisplayName(trimmedName) {
             cleanName = validName
         } else {
@@ -219,20 +356,54 @@ enum AgentPairing {
             hostname: chosenAddress,
             username: username,
             port: port,
-            viaTailscale: viaTailscale
+            viaTailscale: viaTailscale,
+            clipboard: validatedClipboard
         ))
     }
 
-    static func curlCommand(ip: String, port: UInt16, code: String) -> String {
-        "curl -fsSL \(scriptURL) | bash -s -- \(ip):\(port) \(code)"
+    static func curlCommand(ip: String, port: UInt16, code: String, withClipboard: Bool = true) -> String {
+        if withClipboard {
+            return "curl -fsSL \(scriptURL) | bash -s -- --with-clipboard \(ip):\(port) \(code)"
+        }
+        return "curl -fsSL \(scriptURL) | bash -s -- \(ip):\(port) \(code)"
+    }
+
+    static func clipboardPairUnixCommand(ip: String, port: UInt16, code: String) -> String {
+        "curl -fsSL \(UniversalClipboardCompanion.scriptURL) | python3 - --pair \(ip):\(port) --code \(code)"
+    }
+
+    static func clipboardPairWindowsCommand(ip: String, port: UInt16, code: String) -> String {
+        "irm \(UniversalClipboardCompanion.scriptURL) | python - --pair \(ip):\(port) --code \(code)"
     }
 
     static func agentPrompt(ip: String, port: UInt16, code: String) -> String {
-        "Pair my computer with OPad at \(ip):\(port) using code \(code) (run scripts/pair.sh from \(repoURL))"
+        "Pair my computer with OPad at \(ip):\(port) using code \(code) (run scripts/pair.sh --with-clipboard from \(repoURL))"
     }
 
-    static func clipboardText(ip: String, port: UInt16, code: String) -> String {
-        "\(agentPrompt(ip: ip, port: port, code: code))\n\(curlCommand(ip: ip, port: port, code: code))"
+    static func clipboardText(ip: String, port: UInt16, code: String, withClipboard: Bool = true) -> String {
+        "\(agentPrompt(ip: ip, port: port, code: code))\n\(curlCommand(ip: ip, port: port, code: code, withClipboard: withClipboard))"
+    }
+
+    /// Safe human summary for Accept? [Y/n] prompts — never includes bearer tokens.
+    static func acceptPromptSummary(for resolved: ResolvedHost) -> String {
+        if resolved.isClipboardOnly {
+            let host = resolved.clipboard?.displayHost ?? resolved.name
+            return "Universal Clipboard (\(host))"
+        }
+        let clipSuffix = resolved.clipboard != nil ? " + Clipboard" : ""
+        return "\(resolved.username)@\(resolved.name) (\(resolved.hostname))\(clipSuffix)"
+    }
+
+    /// Safe human summary for post-accept confirmation logs — never includes bearer tokens.
+    static func pairedConfirmationSummary(for resolved: ResolvedHost) -> String {
+        if resolved.isClipboardOnly {
+            let host = resolved.clipboard?.displayHost ?? resolved.name
+            return "[✓] PAIRED: Universal Clipboard (\(host))"
+        }
+        if resolved.clipboard != nil {
+            return "[✓] PAIRED: \(resolved.username)@\(resolved.name) (+ Clipboard)"
+        }
+        return "[✓] PAIRED: \(resolved.username)@\(resolved.name) (Ed25519 key installed)"
     }
 
     /// Pure HTTP handler for `GET /pubkey?code=` and `POST /pair`.
@@ -329,3 +500,5 @@ enum AgentPairing {
         return hasControl ? nil : raw
     }
 }
+
+typealias AgentPairingClipboard = AgentPairing.Clipboard

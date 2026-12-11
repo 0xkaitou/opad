@@ -1,20 +1,44 @@
 #!/usr/bin/env python3
-"""opad-ctl: drive OPad's local HTTP control API from a shell. Python 3 standard library only.
+"""opad-ctl: drive OPad's local HTTP control API (v1 & v2) from a shell. Python 3 standard library only.
 
-The target is http://127.0.0.1:8491 unless OPAD_URL or --host says otherwise (--host takes a host, host:port
-or a full URL). A bearer token comes from --token or OPAD_TOKEN; without one the device must allow keyless
-access for this peer (control.allowMeshReadOnly for state and screenshots, control.allowMeshDrive for the rest).
+The target is resolved in order: --host, $OPAD_URL, ~/.config/opad-ctl/config.json ("host"), or
+http://127.0.0.1:8491 (--host takes a host, host:port or a full URL). A bearer token comes from
+--token, $OPAD_TOKEN, or config.json ("token"); without one the device must allow keyless access for
+this peer (control.allowMeshReadOnly for read routes, control.allowMeshDrive for drive routes).
 
+  opad-ctl what                           compact orientation (workspace, focus, panel, theme, lock)
+  opad-ctl capabilities                   machine-readable v2 routes, settings, actions, and keys
   opad-ctl state                          the shell as JSON (workspaces, windows, hosts, apps, bar, dock)
+  opad-ctl settings [KEY=VAL ...]         read all 29 settings or atomically patch live settings
+  opad-ctl themes                         list themes and active wallpaper index
+  opad-ctl theme NAME                     switch active theme by id, slug, or name
+  opad-ctl wallpaper [next|INDEX]         cycle wallpaper or pick wallpaper index
+  opad-ctl action NAME                    run an allowlisted WM, panel, or sync action
   opad-ctl screenshot [-o FILE] [--workspace N] [--format png|jpeg] [--max-width N]
   opad-ctl content [ID]                   a tile's text, terminal lines, files or note (default: focused tile)
-  opad-ctl workspace N
-  opad-ctl open KIND [--url U] [--private] [--name NAME] [--host-name HOST] [--path P] [--workspace N]
+  opad-ctl workspace N                    switch to workspace 1..9 (alias: ws)
+  opad-ctl open KIND [--url U] [--private] [--name NAME] [--host-name HOST] [--path P]
+                     [--app APP] [--slug SLUG] [--workspace N]
+                                          KIND: browser webapp terminal files notes calc calculator viewer
+                                                gameStream localLinux sketch gameVibes settings
   opad-ctl focus ID
   opad-ctl close [ID]
   opad-ctl float [ID] [--on|--off]        no flag toggles
+  opad-ctl move [ID] --workspace N        move focused or target tile to workspace 1..9
+  opad-ctl fullscreen [ID] [--on|--off]   set or toggle fullscreen on tile workspace
+  opad-ctl resize [ID] DELTA              resize tile split/frame (clamped -0.4..0.4)
+  opad-ctl term send TEXT [--id ID] [--no-newline]
+  opad-ctl term key KEY [--id ID]         enter esc tab backspace space up down left right ctrl-{c,d,l,z,a,e,u,w}
+  opad-ctl term reconnect [--id ID]
   opad-ctl web ACTION [--id ID] [--url U] [--selector S] [--text T] [--value V]
-                                          ACTION: navigate back forward reload click fill read
+                      [--direction up|down|top|bottom] [--pixels N] [--key KEY]
+                                          ACTION: navigate back forward reload click fill read elements scroll press
+  opad-ctl batch JSON_OR_FILE [--continue] [--delay MS]
+                                          run up to 20 drive steps in one on-device chain
+  opad-ctl go NAME [--continue] [--delay MS]
+                                          execute a saved route from routes.json via /v1/batch
+  opad-ctl route list|show|save|rm ...    manage saved routes in ~/.config/opad-ctl/routes.json
+  opad-ctl config show|set ...            manage default host/token in ~/.config/opad-ctl/config.json
   opad-ctl reload-config
   opad-ctl toast TEXT [--duration SECONDS]
   opad-ctl bar-widget OP ID [--glyph G] [--text T] [--tint TINT] [--hidden|--visible] [--tooltip T]
@@ -36,9 +60,90 @@ import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:8491"
 
+BOOL_SETTINGS = {
+    "stayAwake", "animations", "showTileHeaders", "hostStats", "agentsPill", "doNotDisturb",
+    "graveAsEscape", "instantDictation", "focusFollowsPointer", "passOptionArrows",
+    "allowRemoteClipboardWrite", "persistClipboard", "gpuTerminal", "predictiveEcho",
+    "bellNotifications", "cleanupUploads", "adBlock", "lockBiometric", "lockOnScreensaverWake",
+}
+INT_SETTINGS = {
+    "screensaverIdleSeconds", "wallpaperIndex", "terminalFontSize",
+    "lockIdleSeconds", "gameStreamBitrateMbps",
+}
+STR_SETTINGS = {
+    "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution",
+}
+LIST_SETTINGS = {
+    "popupAllowlist",
+}
+OPEN_KIND_ALIASES = {
+    "browser": "browser",
+    "web": "browser",
+    "webapp": "webapp",
+    "terminal": "terminal",
+    "files": "files",
+    "notes": "notes",
+    "calc": "calc",
+    "calculator": "calculator",
+    "viewer": "viewer",
+    "gameStream": "gameStream",
+    "gamestream": "gameStream",
+    "game-stream": "gameStream",
+    "stream": "gameStream",
+    "localLinux": "localLinux",
+    "locallinux": "localLinux",
+    "local-linux": "localLinux",
+    "sketch": "sketch",
+    "pencil": "sketch",
+    "gameVibes": "gameVibes",
+    "gamevibes": "gameVibes",
+    "game-vibes": "gameVibes",
+    "settings": "settings",
+}
+
+
+def config_dir():
+    return os.environ.get("OPAD_CTL_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "opad-ctl")
+
+
+def config_path():
+    return os.path.join(config_dir(), "config.json")
+
+
+def routes_path():
+    return os.path.join(config_dir(), "routes.json")
+
+
+def load_json_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json_file(path, data, mode=0o644):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
+        f.write("\n")
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def load_config():
+    return load_json_file(config_path())
+
 
 def base_url(host):
-    raw = (host or os.environ.get("OPAD_URL") or DEFAULT_URL).strip()
+    cfg_host = load_config().get("host") if not host and not os.environ.get("OPAD_URL") else None
+    raw = (host or os.environ.get("OPAD_URL") or cfg_host or DEFAULT_URL).strip()
     if "://" not in raw:
         raw = "http://" + raw
     split = urllib.parse.urlsplit(raw)
@@ -50,7 +155,8 @@ def base_url(host):
 
 def target(args):
     """The base URL, or a clean exit 2 for one urllib cannot use (a space, a bad port) instead of a traceback."""
-    raw = args.host or os.environ.get("OPAD_URL") or DEFAULT_URL
+    cfg_host = load_config().get("host") if not args.host and not os.environ.get("OPAD_URL") else None
+    raw = args.host or os.environ.get("OPAD_URL") or cfg_host or DEFAULT_URL
     try:
         url = base_url(args.host)
         split = urllib.parse.urlsplit(url)
@@ -62,6 +168,10 @@ def target(args):
         sys.exit(2)
 
 
+def resolve_token(args):
+    return args.token or os.environ.get("OPAD_TOKEN") or load_config().get("token")
+
+
 def request(args, method, path, body=None, query=None, raw=False):
     base = target(args)
     url = base + path
@@ -69,7 +179,7 @@ def request(args, method, path, body=None, query=None, raw=False):
         url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
     data = None
     headers = {"Accept": "application/json"}
-    token = args.token or os.environ.get("OPAD_TOKEN")
+    token = resolve_token(args)
     if token:
         headers["Authorization"] = "Bearer " + token
     if body is not None:
@@ -99,34 +209,176 @@ def show(status, body):
     return 0 if 200 <= status < 300 else 1
 
 
-def main(argv=None):
+def parse_setting_pair(pair):
+    if "=" not in pair:
+        raise ValueError("expected KEY=VAL, got %r" % pair)
+    key, raw = pair.split("=", 1)
+    key = key.strip()
+    if not key:
+        raise ValueError("empty setting key in %r" % pair)
+    low = raw.strip().lower()
+    if key in BOOL_SETTINGS:
+        if low in ("true", "1", "yes", "on"):
+            return key, True
+        if low in ("false", "0", "no", "off"):
+            return key, False
+        raise ValueError("%s must be true or false (got %r)" % (key, raw))
+    if key in INT_SETTINGS:
+        try:
+            if low in ("true", "false"):
+                raise ValueError
+            return key, int(raw.strip(), 10)
+        except ValueError:
+            raise ValueError("%s must be an integer (got %r)" % (key, raw))
+    if key in STR_SETTINGS:
+        return key, raw
+    if key in LIST_SETTINGS:
+        stripped = raw.strip()
+        if not stripped:
+            return key, []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as err:
+                raise ValueError("%s must be a JSON array or comma-separated domains: %s" % (key, err))
+            if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+                raise ValueError("%s must be an array of domain strings" % key)
+            return key, [x.strip() for x in parsed if x.strip()]
+        return key, [x.strip() for x in stripped.split(",") if x.strip()]
+    # Unknown key: coerce JSON primitives so server returns canonical validation errors
+    if low == "true":
+        return key, True
+    if low == "false":
+        return key, False
+    try:
+        return key, int(raw.strip(), 10)
+    except ValueError:
+        return key, raw
+
+
+def load_batch_spec(spec_str):
+    raw = spec_str.strip()
+    if raw == "-":
+        text = sys.stdin.read()
+    elif raw.startswith("[") or raw.startswith("{"):
+        text = raw
+    else:
+        try:
+            with open(spec_str, "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError as err:
+            raise ValueError("cannot read batch file %r: %s" % (spec_str, err))
+    try:
+        parsed = json.loads(text)
+    except ValueError as err:
+        raise ValueError("invalid batch JSON: %s" % err)
+    if isinstance(parsed, list):
+        return {"steps": parsed}
+    if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
+        return dict(parsed)
+    raise ValueError("batch payload must be a JSON array of steps or an object with a 'steps' array")
+
+
+def build_parser():
     p = argparse.ArgumentParser(prog="opad-ctl", description="Drive OPad's control API.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[-1])
-    p.add_argument("--host", help="host, host:port or URL (default $OPAD_URL or %s)" % DEFAULT_URL)
-    p.add_argument("--token", help="bearer token (default $OPAD_TOKEN)")
+    p.add_argument("--host", help="host, host:port or URL (default $OPAD_URL, config.json, or %s)" % DEFAULT_URL)
+    p.add_argument("--token", help="bearer token (default $OPAD_TOKEN or config.json)")
     p.add_argument("--timeout", type=float, default=20)
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    # Read / Orientation
+    sub.add_parser("what")
+    sub.add_parser("capabilities")
     sub.add_parser("state")
+    s = sub.add_parser("settings")
+    s.add_argument("pairs", nargs="*", metavar="KEY=VAL", help="optional KEY=VAL settings to patch")
+    sub.add_parser("themes")
+    s = sub.add_parser("theme")
+    s.add_argument("name", help="theme id, slug, or display name")
+    s = sub.add_parser("wallpaper")
+    s.add_argument("target", nargs="?", default="next", help="'next' (default) or non-negative wallpaper index")
+    s = sub.add_parser("action")
+    s.add_argument("name", help="allowlisted Control API v2 action name")
+
+    # Screen & content
     s = sub.add_parser("screenshot")
     s.add_argument("-o", "--output", default="opad-screen.png")
-    s.add_argument("--workspace", type=int)
+    s.add_argument("--workspace", "--ws", dest="workspace", type=int)
     s.add_argument("--format", choices=["png", "jpeg"])
     s.add_argument("--max-width", type=int)
     s = sub.add_parser("content"); s.add_argument("id", nargs="?")
-    s = sub.add_parser("workspace"); s.add_argument("n", type=int)
+
+    # Workspaces & Tiles
+    s = sub.add_parser("workspace", aliases=["ws"]); s.add_argument("n", type=int)
     s = sub.add_parser("open")
-    s.add_argument("kind", choices=["browser", "webapp", "terminal", "files", "notes", "calc", "calculator", "viewer"])
+    s.add_argument("kind", choices=list(OPEN_KIND_ALIASES.keys()))
     s.add_argument("--url"); s.add_argument("--private", action="store_true"); s.add_argument("--name")
-    s.add_argument("--host-name", dest="host_name", help="terminal host from the config"); s.add_argument("--path")
-    s.add_argument("--workspace", type=int)
+    s.add_argument("--host-name", dest="host_name", help="host name/id from the config"); s.add_argument("--path")
+    s.add_argument("--app", choices=["steam", "heroic", "desktop", "test-pattern"], help="gameStream app preset")
+    s.add_argument("--slug", help="gameVibes game slug")
+    s.add_argument("--workspace", "--ws", dest="workspace", type=int)
     s = sub.add_parser("focus"); s.add_argument("id")
     s = sub.add_parser("close"); s.add_argument("id", nargs="?")
     s = sub.add_parser("float"); s.add_argument("id", nargs="?")
     g = s.add_mutually_exclusive_group(); g.add_argument("--on", action="store_true"); g.add_argument("--off", action="store_true")
+    s = sub.add_parser("move")
+    s.add_argument("id", nargs="?")
+    s.add_argument("--workspace", "--ws", dest="workspace", type=int, required=True)
+    s = sub.add_parser("fullscreen")
+    s.add_argument("id", nargs="?")
+    g = s.add_mutually_exclusive_group(); g.add_argument("--on", action="store_true"); g.add_argument("--off", action="store_true")
+    s = sub.add_parser("resize")
+    s.add_argument("args", nargs="+", metavar="[ID] DELTA", help="optional tile id followed by numeric delta")
+
+    # Terminal driving
+    s = sub.add_parser("term")
+    tsub = s.add_subparsers(dest="term_cmd", required=True)
+    ts = tsub.add_parser("send")
+    ts.add_argument("text")
+    ts.add_argument("--id")
+    ts.add_argument("--no-newline", action="store_true")
+    tk = tsub.add_parser("key")
+    tk.add_argument("key")
+    tk.add_argument("--id")
+    tr = tsub.add_parser("reconnect")
+    tr.add_argument("--id")
+
+    # Web driving
     s = sub.add_parser("web")
-    s.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read"])
+    s.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read", "elements", "scroll", "press"])
     s.add_argument("--id"); s.add_argument("--url"); s.add_argument("--selector"); s.add_argument("--text"); s.add_argument("--value")
+    s.add_argument("--direction", choices=["up", "down", "top", "bottom"])
+    s.add_argument("--pixels", type=int)
+    s.add_argument("--key")
+
+    # T2 Batch & T3 Routes & Config
+    s = sub.add_parser("batch")
+    s.add_argument("spec", help="JSON array/object, file path, or '-' for stdin")
+    s.add_argument("--continue", dest="cont", action="store_true", help="keep executing remaining steps on error")
+    s.add_argument("--delay", type=int, default=None, help="delay in ms between steps (0..2000)")
+
+    s = sub.add_parser("go")
+    s.add_argument("name", help="saved route name")
+    s.add_argument("--continue", dest="cont", action="store_true", help="keep executing remaining steps on error")
+    s.add_argument("--delay", type=int, default=None, help="delay in ms between steps (0..2000)")
+
+    s = sub.add_parser("route")
+    rsub = s.add_subparsers(dest="route_cmd", required=True)
+    rsub.add_parser("list")
+    rs = rsub.add_parser("show"); rs.add_argument("name")
+    rsv = rsub.add_parser("save"); rsv.add_argument("name"); rsv.add_argument("spec")
+    rrm = rsub.add_parser("rm"); rrm.add_argument("name")
+
+    s = sub.add_parser("config")
+    csub = s.add_subparsers(dest="config_cmd", required=True)
+    csub.add_parser("show")
+    cs = csub.add_parser("set")
+    cs.add_argument("--host", dest="cfg_host")
+    cs.add_argument("--token", dest="cfg_token")
+    cs.add_argument("--clear-token", action="store_true")
+
+    # Existing shell helpers
     sub.add_parser("reload-config")
     s = sub.add_parser("toast"); s.add_argument("text"); s.add_argument("--duration", type=float)
     s = sub.add_parser("bar-widget")
@@ -138,11 +390,50 @@ def main(argv=None):
     s.add_argument("--app"); s.add_argument("--urgency", choices=["low", "normal", "critical"])
     s.add_argument("--sticky", action="store_true"); s.add_argument("--transient", action="store_true")
     s.add_argument("--timeout", type=int); s.add_argument("--replaces"); s.add_argument("--group"); s.add_argument("--glyph")
+    return p
+
+
+def main(argv=None):
+    p = build_parser()
     args = p.parse_args(argv)
 
     c = args.cmd
+    if c == "what":
+        return show(*request(args, "GET", "/v1/what"))
+    if c == "capabilities":
+        return show(*request(args, "GET", "/v1/capabilities"))
     if c == "state":
         return show(*request(args, "GET", "/v1/state"))
+    if c == "settings":
+        if not args.pairs:
+            return show(*request(args, "GET", "/v1/settings"))
+        body = {}
+        try:
+            for pair in args.pairs:
+                k, v = parse_setting_pair(pair)
+                body[k] = v
+        except ValueError as err:
+            sys.stderr.write("opad-ctl: %s\n" % err)
+            return 2
+        return show(*request(args, "POST", "/v1/settings", body))
+    if c == "themes":
+        return show(*request(args, "GET", "/v1/themes"))
+    if c == "theme":
+        return show(*request(args, "POST", "/v1/settings", {"theme": args.name}))
+    if c == "wallpaper":
+        val = args.target.strip()
+        if val.lower() == "next":
+            return show(*request(args, "POST", "/v1/action", {"action": "cycle-wallpaper"}))
+        try:
+            idx = int(val, 10)
+            if idx < 0:
+                raise ValueError
+        except ValueError:
+            sys.stderr.write("opad-ctl: wallpaper target must be 'next' or a non-negative integer\n")
+            return 2
+        return show(*request(args, "POST", "/v1/settings", {"wallpaperIndex": idx}))
+    if c == "action":
+        return show(*request(args, "POST", "/v1/action", {"action": args.name}))
     if c == "screenshot":
         status, body = request(args, "GET", "/v1/screenshot", raw=True,
                                query={"workspace": args.workspace, "format": args.format, "max_width": args.max_width})
@@ -154,12 +445,14 @@ def main(argv=None):
         return 0
     if c == "content":
         return show(*request(args, "GET", "/v1/tile/content", query={"id": args.id}))
-    if c == "workspace":
+    if c in ("workspace", "ws"):
         return show(*request(args, "POST", "/v1/workspace", {"workspace": args.n}))
     if c == "open":
+        kind = OPEN_KIND_ALIASES[args.kind]
         return show(*request(args, "POST", "/v1/tile/open", {
-            "kind": args.kind, "url": args.url, "private": True if args.private else None, "name": args.name,
-            "host": args.host_name, "path": args.path, "workspace": args.workspace}))
+            "kind": kind, "url": args.url, "private": True if args.private else None, "name": args.name,
+            "host": args.host_name, "path": args.path, "app": args.app, "slug": args.slug,
+            "workspace": args.workspace}))
     if c == "focus":
         return show(*request(args, "POST", "/v1/tile/focus", {"id": args.id}))
     if c == "close":
@@ -171,10 +464,111 @@ def main(argv=None):
         else:
             body["toggleFloat"] = True
         return show(*request(args, "POST", "/v1/tile/layout", body))
+    if c == "move":
+        return show(*request(args, "POST", "/v1/tile/move", {"id": args.id, "workspace": args.workspace}))
+    if c == "fullscreen":
+        body = {"id": args.id}
+        if args.on or args.off:
+            body["fullscreen"] = bool(args.on)
+        else:
+            body["toggle"] = True
+        return show(*request(args, "POST", "/v1/tile/fullscreen", body))
+    if c == "resize":
+        if len(args.args) == 1:
+            tile_id, raw_delta = None, args.args[0]
+        elif len(args.args) == 2:
+            tile_id, raw_delta = args.args[0], args.args[1]
+        else:
+            sys.stderr.write("opad-ctl: resize expects [ID] DELTA\n")
+            return 2
+        try:
+            delta = float(raw_delta)
+        except ValueError:
+            sys.stderr.write("opad-ctl: resize delta must be a number (got %r)\n" % raw_delta)
+            return 2
+        return show(*request(args, "POST", "/v1/tile/resize", {"id": tile_id, "delta": delta}))
+    if c == "term":
+        if args.term_cmd == "send":
+            return show(*request(args, "POST", "/v1/terminal/input", {
+                "id": args.id, "text": args.text, "newline": not args.no_newline}))
+        if args.term_cmd == "key":
+            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "key": args.key}))
+        if args.term_cmd == "reconnect":
+            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "reconnect": True}))
     if c == "web":
         return show(*request(args, "POST", "/v1/web", {
             "action": args.action, "id": args.id, "url": args.url, "selector": args.selector,
-            "text": args.text, "value": args.value}))
+            "text": args.text, "value": args.value, "direction": args.direction,
+            "pixels": args.pixels, "key": args.key}))
+    if c == "batch":
+        try:
+            payload = load_batch_spec(args.spec)
+        except ValueError as err:
+            sys.stderr.write("opad-ctl: %s\n" % err)
+            return 2
+        if args.cont:
+            payload["stopOnError"] = False
+        elif "stopOnError" not in payload:
+            payload["stopOnError"] = True
+        if args.delay is not None:
+            payload["delayMs"] = args.delay
+        return show(*request(args, "POST", "/v1/batch", payload))
+    if c == "go":
+        routes = load_json_file(routes_path())
+        if args.name not in routes:
+            return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
+        entry = routes[args.name]
+        payload = {"steps": entry} if isinstance(entry, list) else dict(entry)
+        if args.cont:
+            payload["stopOnError"] = False
+        elif "stopOnError" not in payload:
+            payload["stopOnError"] = True
+        if args.delay is not None:
+            payload["delayMs"] = args.delay
+        return show(*request(args, "POST", "/v1/batch", payload))
+    if c == "route":
+        path = routes_path()
+        routes = load_json_file(path)
+        if args.route_cmd == "list":
+            summary = {k: len(v["steps"] if isinstance(v, dict) else v) for k, v in sorted(routes.items())}
+            return show(200, {"ok": True, "routes": sorted(routes.keys()), "counts": summary, "path": path})
+        if args.route_cmd == "show":
+            if args.name not in routes:
+                return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
+            return show(200, {"ok": True, "name": args.name, "steps": routes[args.name]})
+        if args.route_cmd == "save":
+            try:
+                spec = load_batch_spec(args.spec)
+            except ValueError as err:
+                sys.stderr.write("opad-ctl: %s\n" % err)
+                return 2
+            if not spec["steps"]:
+                sys.stderr.write("opad-ctl: route steps must not be empty\n")
+                return 2
+            routes[args.name] = spec["steps"]
+            save_json_file(path, routes)
+            return show(200, {"ok": True, "saved": args.name, "steps": len(spec["steps"]), "path": path})
+        if args.route_cmd == "rm":
+            if args.name not in routes:
+                return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
+            del routes[args.name]
+            save_json_file(path, routes)
+            return show(200, {"ok": True, "removed": args.name})
+    if c == "config":
+        path = config_path()
+        cfg = load_config()
+        if args.config_cmd == "show":
+            masked = {"host": cfg.get("host") or DEFAULT_URL, "hasToken": bool(cfg.get("token")), "path": path}
+            return show(200, {"ok": True, "config": masked})
+        if args.config_cmd == "set":
+            if args.cfg_host:
+                cfg["host"] = args.cfg_host.strip()
+            if args.cfg_token:
+                cfg["token"] = args.cfg_token
+            if args.clear_token:
+                cfg.pop("token", None)
+            save_json_file(path, cfg, mode=0o600)
+            return show(200, {"ok": True, "host": cfg.get("host") or DEFAULT_URL, "hasToken": bool(cfg.get("token")), "path": path})
     if c == "reload-config":
         return show(*request(args, "POST", "/v1/config/reload", {}))
     if c == "toast":

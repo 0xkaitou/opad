@@ -1976,7 +1976,11 @@ struct BrowserTile: UIViewRepresentable {
                 if action.targetFrame?.isMainFrame != false,
                    let opener = blankPopupOpeners.removeValue(forKey: ObjectIdentifier(web)),
                    ContentBlockerRules.isEnabled(),
-                   case .block(let reason) = BrowserShield.blankPopupTarget(url: url, opener: opener) {
+                   case .block(let reason) = BrowserShield.blankPopupTarget(
+                       url: url, opener: opener,
+                       allowedHosts: ShieldsSettings.popupAllowlist(),
+                       openerExempt: !ShieldsSettings.isOn(for: opener?.host)
+                   ) {
                     decisionHandler(.cancel)
                     shieldBlocked(reason, url)
                     if reason == .scriptedPopup { parent.surfaces.chrome.blockedPopup = url }
@@ -2040,7 +2044,9 @@ struct BrowserTile: UIViewRepresentable {
                 let linkActivated = action.navigationType == .linkActivated
                 if case .block(let reason) = BrowserShield.popup(url: action.request.url, opener: web.url,
                                                                  userGesture: linkActivated || recentGesture,
-                                                                 linkActivated: linkActivated) {
+                                                                 linkActivated: linkActivated,
+                                                                 allowedHosts: ShieldsSettings.popupAllowlist(),
+                                                                 openerExempt: !ShieldsSettings.isOn(for: web.url?.host)) {
                     shieldBlocked(reason, action.request.url)
                     if reason == .scriptedPopup, let url = action.request.url { parent.surfaces.chrome.blockedPopup = url }
                     return nil

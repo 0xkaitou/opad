@@ -526,6 +526,75 @@ enum WebsiteDataCleaner {
     }
 }
 
+/// Settings › Browser: custom domains allowed to open popups / new tiles on user click.
+struct PopupAllowlistSettings: View {
+    let theme: Theme
+    @State private var hosts: [String] = ShieldsSettings.popupAllowlist()
+    @State private var draft = ""
+    @State private var error = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Link & popup allowlist")
+                .font(StockAppearance.font(size: 12, weight: .semibold))
+                .foregroundStyle(Color(theme.fg))
+            Text("Built-in allowed: " + BrowserShield.defaultAllowedPopupHosts.joined(separator: ", ") + " · Local, tailnet and sign-in hosts are always allowed.")
+                .font(StockAppearance.font(size: 10))
+                .foregroundStyle(Color(theme.fgMuted))
+            HStack(spacing: 6) {
+                TextField("example.com", text: $draft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .hardwareKeyboardQuiet()
+                    .accessibilityIdentifier("settings-popup-allowlist-input")
+                Button("Add") { addDraft() }
+                    .frame(minHeight: 24)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("settings-popup-allowlist-add")
+            }
+            if !error.isEmpty {
+                Text(error)
+                    .font(StockAppearance.font(size: 10))
+                    .foregroundStyle(Color(theme.err))
+            }
+            if hosts.isEmpty {
+                Text("No custom allowed domains yet. Add a domain here or via opad-ctl settings popupAllowlist=...")
+                    .font(StockAppearance.font(size: 10))
+                    .foregroundStyle(Color(theme.fgMuted))
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(hosts, id: \.self) { host in
+                        HStack {
+                            Text(host)
+                                .font(StockAppearance.font(size: 11))
+                                .foregroundStyle(Color(theme.fg))
+                            Spacer()
+                            Button("Remove") {
+                                hosts = ShieldsSettings.removePopupAllowedHost(host)
+                            }
+                            .font(StockAppearance.font(size: 11))
+                            .accessibilityIdentifier("settings-popup-allowlist-remove-\(host)")
+                        }
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ShieldsSettings.popupAllowlistDidChange)) { _ in
+            hosts = ShieldsSettings.popupAllowlist()
+        }
+    }
+
+    private func addDraft() {
+        if let updated = ShieldsSettings.addPopupAllowedHost(draft) {
+            hosts = updated
+            draft = ""
+            error = ""
+        } else {
+            error = "Enter a valid domain name (e.g. instagram.com)"
+        }
+    }
+}
+
 /// Settings › Browser: filter-list status, a manual update, and where each list comes from.
 struct FilterListSettings: View {
     @ObservedObject var updater = FilterListUpdater.shared

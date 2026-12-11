@@ -8,8 +8,21 @@ import WebKit
 @MainActor extension ControlController {
     func drive(_ action: ControlAction) async -> ControlReply {
         guard let wm else { return .fail(503, "unavailable") }
+        // Read-only metadata endpoints work while locked and never count as idle-resetting activity.
+        switch action {
+        case .getSettings: return .ok(["settings": Self.settingsSnapshot(wm: wm)])
+        case .themes: return Self.themesReply(wm: wm)
+        case .what: return .ok(Self.whatSnapshot(wm: wm))
+        default: break
+        }
         if wm.lock.isLocked { return .fail(423, "locked") }
-        if case .toast = action {} else if case .tileContent = action {} else if case .barWidget = action {} else if case .notify = action {} else { _ = wm.screensaver.recordActivity() }
+        let passive: Bool
+        switch action {
+        case .toast, .tileContent, .barWidget, .notify: passive = true
+        case .shellAction(let a): passive = !a.countsAsActivity
+        default: passive = false
+        }
+        if !passive { _ = wm.screensaver.recordActivity() }
         switch action {
         case .tileContent(let id): return await Self.content(wm: wm, id: id)
         case .workspace(let n):
@@ -64,6 +77,26 @@ import WebKit
                 if let entry { body["visible"] = entry.visible; body["zone"] = entry.zone?.rawValue ?? "indicators" }
                 return .ok(body)
             }
+        case .getSettings:
+            return .ok(["settings": Self.settingsSnapshot(wm: wm)])
+        case .patchSettings(let patch):
+            return Self.patchSettings(wm: wm, patch: patch)
+        case .themes:
+            return Self.themesReply(wm: wm)
+        case .shellAction(let shellAction):
+            return Self.performShellAction(wm: wm, action: shellAction)
+        case let .tileMove(id, workspace):
+            return Self.tileMove(wm: wm, id: id, workspace: workspace)
+        case let .tileFullscreen(id, fullscreen, toggle):
+            return Self.tileFullscreen(wm: wm, id: id, fullscreen: fullscreen, toggle: toggle)
+        case let .tileResize(id, delta):
+            return Self.tileResize(wm: wm, id: id, delta: delta)
+        case .terminalInput(let input):
+            return Self.terminalInput(wm: wm, input: input)
+        case .batch(let request):
+            return await runBatch(request)
+        case .what:
+            return .ok(Self.whatSnapshot(wm: wm))
         }
     }
 
@@ -105,6 +138,7 @@ import WebKit
 
     static func open(wm: WindowManager, _ spec: ControlAction.Open) -> ControlReply {
         if let w = spec.workspace { switchWorkspace(wm, to: w - 1) }
+        if let extended = openExtended(wm: wm, spec) { return extended }
         let docs = wm.documents.path
         var id: UUID?
         switch spec.kind {
@@ -143,6 +177,8 @@ import WebKit
             guard let p = spec.path, let resolved = ControlFilesPath.resolve(p, documents: docs) else { return .fail(400, "path must be inside Documents") }
             guard FileManager.default.fileExists(atPath: resolved) else { return .fail(404, "no file at \(p)") }
             id = wm.openViewer(path: resolved)
+        case .gameStream, .localLinux, .sketch, .gameVibes, .settings:
+            break
         }
         guard let id, let tile = ShellSight.current(wm: wm, id) else { return .fail(409, wm.notice.isEmpty ? "no room for a new tile" : wm.notice) }
         let space = wm.desk.spaces.firstIndex { $0.root?.tiles.contains { $0.id == id } == true }
@@ -264,6 +300,27 @@ import WebKit
             let capped = ControlText.capped(page["text"] as? String ?? "")
             out["title"] = page["title"] as? String ?? ""
             out["text"] = capped.text; out["truncated"] = capped.truncated
+            return .ok(out)
+        case .scroll:
+            guard let dir = action.direction else { return .fail(400, "direction is required") }
+            let px = action.pixels ?? 500
+            guard let result = await pageScript(web, ControlWebScript.scroll(direction: dir, pixels: px)) else { return .fail(504, "the page did not answer") }
+            out["direction"] = dir.rawValue
+            if let y = result["scrollY"] { out["scrollY"] = y }
+        case .press:
+            guard let key = action.key else { return .fail(400, "key is required") }
+            guard let result = await pageScript(web, ControlWebScript.press(key: key)) else { return .fail(504, "the page did not answer") }
+            guard result["ok"] as? Bool == true else { return .fail(422, result["error"] as? String ?? "could not dispatch key") }
+            out["key"] = key.rawValue
+            if let tag = result["tag"] { out["tag"] = tag }
+        case .elements:
+            if tile.isIncognito { return .fail(403, "incognito window") }
+            guard let result = await pageScript(web, ControlWebScript.elements) else { return .fail(504, "the page did not answer") }
+            let list = result["elements"] as? [[String: Any]] ?? []
+            out["url"] = web.url?.absoluteString ?? NSNull()
+            out["title"] = result["title"] as? String ?? ""
+            out["elements"] = list
+            out["count"] = list.count
             return .ok(out)
         }
         if !tile.isIncognito, action.verb != .navigate, let url = web.url?.absoluteString { out["url"] = url }

@@ -161,9 +161,21 @@ struct FilesTile: View {
                     let keyed = files.focus == .sidebar && files.sidebarIndex == index
                     HStack(spacing: 8) {
                         NerdIcon(entry.glyph, size: 13).frame(width: 16)
-                            .foregroundStyle(Color(here ? theme.accent : theme.fgMuted))
+                            .foregroundStyle(Color(here ? theme.accent : (entry.isConnected ? theme.ok : theme.fgMuted)))
                         Text(entry.title).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        if let badge = entry.badge {
+                            HStack(spacing: 4) {
+                                if entry.isConnected {
+                                    Rectangle()
+                                        .fill(Color(theme.ok))
+                                        .frame(width: 5, height: 5)
+                                }
+                                Text(badge)
+                                    .font(StockAppearance.font(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color(entry.isConnected ? theme.ok : theme.fgMuted))
+                            }
+                        }
                     }
                     .padding(.horizontal, 10).frame(height: 24)
                     .background(here ? Color(theme.accent).opacity(0.16) : .clear)
@@ -179,6 +191,32 @@ struct FilesTile: View {
                         if case .place(.trash) = entry.target { Button("Empty Trash", role: .destructive) { files.emptyTrash() } }
                     }
                     .accessibilityIdentifier("files-sidebar-\(entry.title)")
+                }
+                if files.hosts.isEmpty {
+                    Text(UniversalFilesSidebar.Section.devices.rawValue.uppercased())
+                        .font(StockAppearance.font(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(theme.fgMuted))
+                        .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(UniversalFilesSidebar.devicesEmptyHint)
+                            .font(StockAppearance.font(size: 10))
+                            .foregroundStyle(Color(theme.fgMuted))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            wm.run("setup-tui")
+                        } label: {
+                            Text("Open /setup")
+                                .font(StockAppearance.font(size: 10, weight: .semibold))
+                                .foregroundStyle(Color(theme.accent))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .overlay(Rectangle().strokeBorder(Color(theme.accent).opacity(0.6), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("files-sidebar-open-setup")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
                 }
             }
         }
@@ -382,8 +420,18 @@ struct FilesRowGestures: ViewModifier {
             .onTapGesture { if let tap { tap() } else { files.select(index, item.path) } }
             .contextMenu {
                 ForEach(files.actions(for: item, in: index)) { action in
-                    Button(files.title(action, for: item, in: index), role: action == .delete ? .destructive : nil) {
-                        files.perform(action, on: item, in: index)
+                    if action == .sendToDevice && files.hosts.count > 1 {
+                        Menu("Send to Device") {
+                            ForEach(files.hosts) { host in
+                                Button(host.name) {
+                                    files.sendToDevice(item, from: index, hostID: host.id)
+                                }
+                            }
+                        }
+                    } else {
+                        Button(files.title(action, for: item, in: index), role: action == .delete ? .destructive : nil) {
+                            files.perform(action, on: item, in: index)
+                        }
                     }
                 }
             }

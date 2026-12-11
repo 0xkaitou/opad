@@ -40,12 +40,66 @@ struct HTTPRequest: Equatable, Sendable {
             guard let colon = line.firstIndex(of: ":") else { return .invalid }
             headers[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
+        let bodyStart = end.upperBound
+        if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+            switch decodeChunked(buffer, from: bodyStart) {
+            case .need: return .need
+            case .invalid: return .invalid
+            case let .done(body, nextIndex):
+                return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body), consumed: nextIndex)
+            }
+        }
         let length = headers["content-length"].flatMap { Int($0) } ?? 0
         guard length >= 0, length <= maxBody else { return .invalid }
-        let bodyStart = end.upperBound
         guard buffer.count - bodyStart >= length else { return .need }
         let body = buffer.subdata(in: bodyStart..<(bodyStart + length))
         return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body), consumed: bodyStart + length)
+    }
+
+    private enum ChunkParse { case need, invalid, done(Data, Int) }
+
+    /// RFC 9112 chunked transfer decoding (used by macOS mount_webdav on PUT requests).
+    private static func decodeChunked(_ buffer: Data, from start: Int) -> ChunkParse {
+        let crlf = Data("\r\n".utf8)
+        var cursor = start
+        var out = Data()
+        while true {
+            guard let lineEnd = buffer.range(of: crlf, in: cursor..<buffer.endIndex) else { return .need }
+            guard let sizeLine = String(data: buffer[cursor..<lineEnd.lowerBound], encoding: .utf8) else { return .invalid }
+            let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !hexPart.isEmpty, let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else { return .invalid }
+            cursor = lineEnd.upperBound
+            if chunkSize == 0 {
+                // Consume optional trailer lines until empty line (CRLF).
+                while true {
+                    guard let trailerEnd = buffer.range(of: crlf, in: cursor..<buffer.endIndex) else { return .need }
+                    if trailerEnd.lowerBound == cursor {
+                        return .done(out, trailerEnd.upperBound)
+                    }
+                    cursor = trailerEnd.upperBound
+                }
+            }
+            guard out.count + chunkSize <= maxBody else { return .invalid }
+            guard buffer.endIndex - cursor >= chunkSize + 2 else { return .need }
+            out.append(buffer[cursor..<(cursor + chunkSize)])
+            let afterChunk = cursor + chunkSize
+            guard buffer[afterChunk] == 0x0d, buffer[afterChunk + 1] == 0x0a else { return .invalid }
+            cursor = afterChunk + 2
+        }
+    }
+
+    /// True once complete headers have arrived carrying `Expect: 100-continue`.
+    static func expectsContinue(_ buffer: Data) -> Bool {
+        guard let end = buffer.range(of: Data("\r\n\r\n".utf8)),
+              let head = String(data: buffer[..<end.lowerBound], encoding: .utf8) else { return false }
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "expect" {
+                return line[line.index(after: colon)...].lowercased().contains("100-continue")
+            }
+        }
+        return false
     }
 }
 
@@ -54,7 +108,7 @@ struct HTTPResponse: Equatable, Sendable {
     var headers: [String: String] = [:]
     var body: Data = Data()
     static let reasons = [200: "OK", 201: "Created", 204: "No Content", 206: "Partial Content", 207: "Multi-Status", 400: "Bad Request",
-                          401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+                          401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 412: "Precondition Failed",
                           416: "Range Not Satisfiable", 423: "Locked", 500: "Internal Server Error", 503: "Service Unavailable", 507: "Insufficient Storage"]
     func serialized(head: Bool = false) -> Data {
         var h = headers
@@ -86,7 +140,9 @@ struct FileServerRouter {
         if value == "Bearer " + token { return true }
         if value.hasPrefix("Basic "), let raw = Data(base64Encoded: String(value.dropFirst(6))),
            let text = String(data: raw, encoding: .utf8), let colon = text.firstIndex(of: ":") {
-            return String(text[text.index(after: colon)...]) == token
+            let user = String(text[..<colon])
+            let pass = String(text[text.index(after: colon)...])
+            return pass == token || user == token
         }
         return false
     }
@@ -111,7 +167,11 @@ struct FileServerRouter {
         }
         let path = request.path
         if request.method == "OPTIONS" {
-            return HTTPResponse(status: 200, headers: ["DAV": "1", "Allow": "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND"])
+            return HTTPResponse(status: 200, headers: [
+                "DAV": "1, 2",
+                "MS-Author-Via": "DAV",
+                "Allow": "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK"
+            ])
         }
         if path == "/" || path.isEmpty {
             switch request.method {
@@ -151,6 +211,16 @@ struct FileServerRouter {
         case "PROPFIND":
             guard exists else { return .json(404, ["error": "not found"]) }
             return propfind(request, rootListing: false, url: target.url, href: path)
+        case "PROPPATCH":
+            guard exists else { return .json(404, ["error": "not found"]) }
+            return proppatch(href: path)
+        case "LOCK":
+            return lock(request, target: target, exists: exists, isDir: isDir.boolValue, href: path)
+        case "UNLOCK":
+            return HTTPResponse(status: 204)
+        case "MOVE", "COPY":
+            guard exists else { return .json(404, ["error": "not found"]) }
+            return moveOrCopy(request, source: target, isMove: request.method == "MOVE")
         default:
             return .json(405, ["error": "method not allowed"])
         }
@@ -190,14 +260,28 @@ struct FileServerRouter {
     }
 
     private func propfind(_ request: HTTPRequest, rootListing: Bool, url: URL?, href: String) -> HTTPResponse {
+        let httpDate = DateFormatter()
+        httpDate.locale = Locale(identifier: "en_US_POSIX")
+        httpDate.timeZone = TimeZone(identifier: "GMT")
+        httpDate.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let isoDate = ISO8601DateFormatter()
+        isoDate.formatOptions = [.withInternetDateTime]
+
         func entry(_ href: String, _ isDir: Bool, _ size: Int, _ date: Date) -> String {
             let escaped = href.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "/").union(.urlPathAllowed)) ?? href
-            let http = DateFormatter(); http.locale = Locale(identifier: "en_US_POSIX"); http.timeZone = TimeZone(identifier: "GMT")
-            http.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+            let name = href.split(separator: "/").last.map(String.init) ?? "/"
+            let ext = (name as NSString).pathExtension
+            let etag = "\"\(Int(date.timeIntervalSince1970))-\(size)\""
+            let fileProps = isDir
+                ? "<D:resourcetype><D:collection/></D:resourcetype>"
+                : "<D:resourcetype/><D:getcontentlength>\(size)</D:getcontentlength><D:getcontenttype>\(Self.xml(Self.mime(ext)))</D:getcontenttype>"
             return "<D:response><D:href>\(escaped)</D:href><D:propstat><D:prop>"
-                + "<D:displayname>\(Self.xml(href.split(separator: "/").last.map(String.init) ?? "/"))</D:displayname>"
-                + (isDir ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/><D:getcontentlength>\(size)</D:getcontentlength>")
-                + "<D:getlastmodified>\(http.string(from: date))</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                + "<D:displayname>\(Self.xml(name))</D:displayname>"
+                + fileProps
+                + "<D:creationdate>\(isoDate.string(from: date))</D:creationdate>"
+                + "<D:getlastmodified>\(httpDate.string(from: date))</D:getlastmodified>"
+                + "<D:getetag>\(etag)</D:getetag>"
+                + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         }
         var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
         let depth1 = request.headers["depth"] != "0"
@@ -217,6 +301,80 @@ struct FileServerRouter {
         }
         xml += "</D:multistatus>"
         return HTTPResponse(status: 207, headers: ["Content-Type": "application/xml; charset=utf-8"], body: Data(xml.utf8))
+    }
+
+    private func proppatch(href: String) -> HTTPResponse {
+        let escaped = href.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "/").union(.urlPathAllowed)) ?? href
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
+            + "<D:response><D:href>\(escaped)</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            + "</D:multistatus>"
+        return HTTPResponse(status: 207, headers: ["Content-Type": "application/xml; charset=utf-8"], body: Data(xml.utf8))
+    }
+
+    private func lock(_ request: HTTPRequest, target: (root: URL, url: URL, parts: [String]), exists: Bool, isDir: Bool, href: String) -> HTTPResponse {
+        var created = false
+        if !exists {
+            let parent = target.url.deletingLastPathComponent()
+            var pd: ObjCBool = false
+            guard fm.fileExists(atPath: parent.path, isDirectory: &pd), pd.boolValue else {
+                return .json(409, ["error": "parent folder missing"])
+            }
+            guard (try? Data().write(to: target.url, options: .atomic)) != nil else {
+                return .json(507, ["error": "create failed"])
+            }
+            created = true
+        }
+        let token = "opaquelocktoken:" + UUID().uuidString.lowercased()
+        let depth = request.headers["depth"] ?? "0"
+        let escaped = href.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "/").union(.urlPathAllowed)) ?? href
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+            + "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
+            + "<D:depth>\(Self.xml(depth))</D:depth><D:timeout>Second-600</D:timeout>"
+            + "<D:locktoken><D:href>\(token)</D:href></D:locktoken>"
+            + "<D:lockroot><D:href>\(escaped)</D:href></D:lockroot>"
+            + "</D:activelock></D:lockdiscovery></D:prop>"
+        return HTTPResponse(
+            status: created ? 201 : 200,
+            headers: ["Content-Type": "application/xml; charset=utf-8", "Lock-Token": "<\(token)>"],
+            body: Data(xml.utf8)
+        )
+    }
+
+    private func moveOrCopy(_ request: HTTPRequest, source: (root: URL, url: URL, parts: [String]), isMove: Bool) -> HTTPResponse {
+        if isMove && source.parts.count <= 1 { return .json(403, ["error": "cannot move a root"]) }
+        guard let rawDest = request.headers["destination"]?.trimmingCharacters(in: .whitespaces), !rawDest.isEmpty else {
+            return .json(400, ["error": "Destination header required"])
+        }
+        let destPath: String
+        if let u = URL(string: rawDest), u.scheme != nil {
+            destPath = u.path
+        } else {
+            destPath = rawDest.removingPercentEncoding ?? rawDest
+        }
+        guard let dest = resolve(destPath), dest.parts.count > 1 else {
+            return .json(403, ["error": "invalid destination"])
+        }
+        let parent = dest.url.deletingLastPathComponent()
+        var pd: ObjCBool = false
+        guard fm.fileExists(atPath: parent.path, isDirectory: &pd), pd.boolValue else {
+            return .json(409, ["error": "destination parent missing"])
+        }
+        let destExists = fm.fileExists(atPath: dest.url.path)
+        let overwrite = (request.headers["overwrite"]?.uppercased() ?? "T") != "F"
+        if destExists && !overwrite {
+            return HTTPResponse(status: 412)
+        }
+        do {
+            if destExists { try fm.removeItem(at: dest.url) }
+            if isMove {
+                try fm.moveItem(at: source.url, to: dest.url)
+            } else {
+                try fm.copyItem(at: source.url, to: dest.url)
+            }
+            return HTTPResponse(status: destExists ? 204 : 201)
+        } catch {
+            return .json(500, ["error": isMove ? "move failed" : "copy failed"])
+        }
     }
 
     static func xml(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;") }
@@ -243,5 +401,47 @@ enum UserIconWrite {
     static func applies(parts: [String]) -> Bool {
         parts.count == 3 && parts[0] == "Documents" && parts[1] == "icons" && parts[2].lowercased().hasSuffix(".png")
             && UserAppIcons.sanitized(parts[2]) == parts[2]
+    }
+}
+
+
+/// Pure mount URL & token helper for OPad's built-in HTTP/WebDAV server (:8490).
+/// Generates native OS mount commands (macOS Finder, Linux Dolphin/Nautilus/Folio, Windows Explorer)
+/// without any third-party apps or cloud relay.
+enum FileServerMountInfo {
+    static let panelName = "setup-webdav-mount"
+    static let defaultPort: UInt16 = 8490
+    static let defaultRoot = "Documents"
+
+    struct MountGuide: Equatable, Sendable {
+        let host: String
+        let port: UInt16
+        let rootName: String
+
+        var httpURL: String { "http://\(host):\(port)/\(rootName)" }
+        var davURL: String { "dav://\(host):\(port)/\(rootName)" }
+        var macOSCommand: String { "⌘K → \(httpURL)" }
+        var linuxCommand: String { davURL }
+        var windowsCommand: String { "Map Network Drive → \(httpURL)" }
+    }
+
+    static func mountGuide(
+        ip: String?,
+        port: UInt16 = defaultPort,
+        rootName: String = defaultRoot
+    ) -> MountGuide {
+        let cleanHost = ip?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedHost = cleanHost.isEmpty ? "<ipad-ip>" : cleanHost
+        let cleanRoot = rootName.trimmingCharacters(in: CharacterSet(charactersIn: "/ ").union(.whitespacesAndNewlines))
+        let resolvedRoot = cleanRoot.isEmpty ? defaultRoot : cleanRoot
+        return MountGuide(host: resolvedHost, port: port, rootName: resolvedRoot)
+    }
+
+    /// Generates a URL-safe alphanumeric local WebDAV token (never logged).
+    static func generateToken(length: Int = 24) -> String {
+        let alphabet = Array("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        var rng = SystemRandomNumberGenerator()
+        let count = max(12, length)
+        return String((0..<count).map { _ in alphabet[Int.random(in: 0..<alphabet.count, using: &rng)] })
     }
 }

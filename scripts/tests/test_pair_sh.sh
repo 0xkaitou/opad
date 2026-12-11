@@ -136,4 +136,71 @@ if HOME="$BAD_HOME" bash "$SCRIPT" "127.0.0.1:${PORT}" "000000" >/dev/null 2>&1;
 fi
 [ ! -f "$BAD_HOME/.ssh/authorized_keys" ] || { echo "FAIL: wrong code should not create authorized_keys" >&2; exit 1; }
 
-echo "PASS: scripts/tests/test_pair_sh.sh (fetch, 0700/0600 perms, idempotency, JSON POST, 403 rejection)"
+# 4. --local mode sends hostname=127.0.0.1, name="Local Linux", port=2222 (default) & strips NAT IPs
+LOCAL_HOME="$TMP_DIR/local-home"
+mkdir -p "$LOCAL_HOME"
+HOME="$LOCAL_HOME" OPAD_PAIR_LAN_IP="10.0.2.15" OPAD_PAIR_TAILSCALE_IP="" bash "$SCRIPT" --local "127.0.0.1:${PORT}" "$CODE" >/dev/null
+python3 - "$POST_FILE" "$CODE" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["code"] == sys.argv[2], data
+assert data["name"] == "Local Linux", data
+assert data["hostname"] == "127.0.0.1", data
+assert data["port"] == 2222, data
+assert "lanIp" not in data, data
+assert "tailscaleIp" not in data, data
+PY
+
+# 5. --local 8022 (Andarium/Termux custom port)
+HOME="$LOCAL_HOME" bash "$SCRIPT" --local 8022 "127.0.0.1:${PORT}" "$CODE" >/dev/null
+python3 - "$POST_FILE" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["hostname"] == "127.0.0.1", data
+assert data["port"] == 8022, data
+assert data["name"] == "Local Linux", data
+PY
+
+# 6. Auto-detect SLiRP 10.0.2.15 guest NAT IP without passing --local
+HOME="$LOCAL_HOME" OPAD_PAIR_LAN_IP="10.0.2.15" OPAD_PAIR_TAILSCALE_IP="" bash "$SCRIPT" "127.0.0.1:${PORT}" "$CODE" >/dev/null
+python3 - "$POST_FILE" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["hostname"] == "127.0.0.1", data
+assert data["port"] == 2222, data
+assert data["name"] == "Local Linux", data
+assert "lanIp" not in data, data
+PY
+
+# 7. --with-clipboard installs opad-clip, creates 0600 token silently, and posts clipboard payload without echoing token
+CLIP_HOME="$TMP_DIR/clip-home"
+mkdir -p "$CLIP_HOME"
+OUT_CLIP="$(HOME="$CLIP_HOME" OPAD_PAIR_LAN_IP="192.168.1.44" OPAD_PAIR_TAILSCALE_IP="100.88.12.34" OPAD_PAIR_CLIP_NO_DAEMON=1 bash "$SCRIPT" --with-clipboard "127.0.0.1:${PORT}" "$CODE" 2>&1)"
+echo "$OUT_CLIP" | grep -Fq "✓ Sent pairing request (+ Universal Clipboard) to OPad — press Enter on your iPad to confirm!"
+TOK_FILE="$CLIP_HOME/.config/opad-clip/token"
+[ -s "$TOK_FILE" ] || { echo "FAIL: opad-clip token file not created" >&2; exit 1; }
+[ "$(get_mode "$TOK_FILE")" = "600" ] || { echo "FAIL: token file mode is $(get_mode "$TOK_FILE"), expected 600" >&2; exit 1; }
+[ -x "$CLIP_HOME/.local/bin/opad-clip" ] || { echo "FAIL: ~/.local/bin/opad-clip not installed" >&2; exit 1; }
+TOK_VAL="$(tr -d '\r\n' < "$TOK_FILE")"
+if printf '%s' "$OUT_CLIP" | grep -Fq -- "$TOK_VAL"; then
+  echo "FAIL: bearer token leaked into pair.sh output!" >&2
+  exit 1
+fi
+python3 - "$POST_FILE" "$TOK_VAL" <<'INNER_PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+clip = data.get("clipboard")
+assert isinstance(clip, dict), data
+assert clip["url"] == "http://192.168.1.44:8480", clip
+assert clip["token"] == sys.argv[2], "token mismatch"
+INNER_PY
+
+# 8. --no-clipboard omits clipboard object cleanly
+HOME="$CLIP_HOME" OPAD_PAIR_LAN_IP="192.168.1.44" OPAD_PAIR_CLIP_NO_DAEMON=1 bash "$SCRIPT" --with-clipboard --no-clipboard "127.0.0.1:${PORT}" "$CODE" >/dev/null
+python3 - "$POST_FILE" <<'INNER_PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "clipboard" not in data, data
+INNER_PY
+
+echo "PASS: scripts/tests/test_pair_sh.sh (fetch, 0700/0600 perms, idempotency, JSON POST, 403 rejection, --local, SLiRP auto-detect, --with-clipboard, --no-clipboard)"

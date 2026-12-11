@@ -33,7 +33,7 @@ struct FilesPaneState {
 
 /// The right-click / long-press / Alt+Enter actions.
 enum FileAction: String, CaseIterable, Identifiable {
-    case open, openInWindow, openInNotes, openInTerminal, rename, duplicate, pin, share, delete, restore
+    case open, openInWindow, openInNotes, openInTerminal, downloadToIPad, sendToDevice, rename, duplicate, pin, share, delete, restore
     var id: String { rawValue }
 }
 
@@ -51,13 +51,33 @@ struct FilePreviewState: Identifiable {
 
 struct MountedFolder: Identifiable, Equatable { let name: String; let path: String; var id: String { path } }
 
-/// The sidebar: Places, Pinned, Folders (picked in the Files app, shared with the file server) and Machines.
+/// The unified Universal File Explorer sidebar: This iPad, Pinned, and Devices (paired SSH / Local Linux over SFTP).
 struct FilesSidebarEntry: Identifiable, Equatable {
     enum Target: Equatable { case place(FilePlace), host(String), addFolder }
     let section: String
     let title: String
     let glyph: String
     let target: Target
+    let badge: String?
+    let isConnected: Bool
+    let isLocalLinux: Bool
+    init(
+        section: String,
+        title: String,
+        glyph: String,
+        target: Target,
+        badge: String? = nil,
+        isConnected: Bool = false,
+        isLocalLinux: Bool = false
+    ) {
+        self.section = section
+        self.title = title
+        self.glyph = glyph
+        self.target = target
+        self.badge = badge
+        self.isConnected = isConnected
+        self.isLocalLinux = isLocalLinux
+    }
     var id: String { section + "/" + title + "/" + String(describing: target) }
 }
 
@@ -89,6 +109,7 @@ struct FilesSidebarEntry: Identifiable, Equatable {
     @Published var pins: [FileLocation]
     @Published var showHidden = false
     @Published var mounted: [MountedFolder] = []
+    @Published var connectingHosts: Set<String> = []
     @Published var hosts: [Host] = []
     /// Bumped when the key catcher should take the keyboard back (a field or overlay closed).
     @Published var keyToken = 0
@@ -140,30 +161,70 @@ struct FilesSidebarEntry: Identifiable, Equatable {
     var sharedPath: String { documents.appendingPathComponent("Shared").path }
     var notesPath: String { NotesStore.directory(in: documents).path }
 
+    private func connectedHostIDs() -> Set<String> {
+        var ids = Set<String>()
+        for (id, backend) in remotes where backend.isConnected {
+            ids.insert(id)
+        }
+        if let wm {
+            for space in [wm.remote, wm.displays?.peer(of: wm)?.remote].compactMap({ $0 }) {
+                for session in space.sessions.values where session.connected {
+                    if let id = session.host?.id { ids.insert(id) }
+                }
+            }
+        }
+        return ids
+    }
+
     var sidebar: [FilesSidebarEntry] {
-        let docs = documents.path
-        var out: [FilesSidebarEntry] = [
-            .init(section: "Places", title: "Documents", glyph: BarGlyph.g(0xF0770), target: .place(.folder(FileLocation(root: docs)))),
-            .init(section: "Places", title: "Shared", glyph: BarGlyph.g(0xF024B), target: .place(.folder(FileLocation(root: docs, path: sharedPath)))),
-            .init(section: "Places", title: "Notes", glyph: BarGlyph.g(0xF082E), target: .place(.folder(FileLocation(root: docs, path: notesPath)))),
-            .init(section: "Places", title: "Photos", glyph: BarGlyph.g(0xF02E9), target: .place(.folder(PhotosVirtualPath.defaultLocation()))),
-            .init(section: "Places", title: "Recents", glyph: BarGlyph.g(0xF02DA), target: .place(.recents)),
-            .init(section: "Places", title: "Trash", glyph: BarGlyph.g(0xF0A7A), target: .place(.trash)),
-        ]
-        for pin in pins {
-            let host = pin.host.flatMap { id in hosts.first { $0.id == id }?.name }
-            out.append(.init(section: "Pinned", title: host.map { "\(pin.name) · \($0)" } ?? pin.name, glyph: BarGlyph.g(0xF0403),
-                             target: .place(.folder(pin))))
+        let modelItems = UniversalFilesSidebar.build(
+            documentsPath: documents.path,
+            notesPath: notesPath,
+            sharedPath: sharedPath,
+            mountedFolders: mounted.map { ($0.name, $0.path) },
+            pins: pins,
+            hosts: hosts,
+            connectedHostIDs: connectedHostIDs(),
+            connectingHostIDs: connectingHosts
+        )
+        return modelItems.map { item in
+            let glyph: String
+            let target: FilesSidebarEntry.Target
+            switch item.target {
+            case .place(let place):
+                target = .place(place)
+                switch item.section {
+                case .pinned:
+                    glyph = BarGlyph.g(0xF0403)
+                case .thisIPad:
+                    switch item.title {
+                    case "Documents": glyph = BarGlyph.g(0xF0770)
+                    case "Notes":     glyph = BarGlyph.g(0xF082E)
+                    case "Photos":    glyph = BarGlyph.g(0xF02E9)
+                    case "Recents":   glyph = BarGlyph.g(0xF02DA)
+                    case "Trash":     glyph = BarGlyph.g(0xF0A7A)
+                    default:          glyph = BarGlyph.g(0xF024B)
+                    }
+                case .devices:
+                    glyph = BarGlyph.server
+                }
+            case .addFolder:
+                target = .addFolder
+                glyph = BarGlyph.g(0xF0415)
+            case .host(let id):
+                target = .host(id)
+                glyph = item.isLocalLinux ? BarGlyph.g(0xF018D) : BarGlyph.server
+            }
+            return FilesSidebarEntry(
+                section: item.section.rawValue,
+                title: item.title,
+                glyph: glyph,
+                target: target,
+                badge: item.badge,
+                isConnected: item.isConnected,
+                isLocalLinux: item.isLocalLinux
+            )
         }
-        for folder in mounted {
-            out.append(.init(section: "Folders", title: folder.name, glyph: BarGlyph.g(0xF024B),
-                             target: .place(.folder(FileLocation(root: folder.path)))))
-        }
-        out.append(.init(section: "Folders", title: "Add Folder", glyph: BarGlyph.g(0xF0415), target: .addFolder))
-        for host in hosts {
-            out.append(.init(section: "Machines", title: host.name, glyph: BarGlyph.g(0xF048B), target: .host(host.id)))
-        }
-        return out
     }
 
     func backend(_ location: FileLocation?) -> FilesBackend {
@@ -326,8 +387,10 @@ struct FilesSidebarEntry: Identifiable, Equatable {
             }
         case .host(let id):
             guard let remote = backend(FileLocation(host: id, root: "/")) as? SFTPFilesBackend else { return }
+            connectingHosts.insert(id)
             status = "Connecting to \(remote.host.name)…"
             Task {
+                defer { connectingHosts.remove(id) }
                 do {
                     let home = try await remote.connect()
                     status = ""
@@ -584,7 +647,13 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         // Return on an image, video, audio file or PDF opens it in a Viewer window: the menu names it so.
         var out: [FileAction] = [!item.isDirectory && ViewerMedia.opensInViewer(item.name) ? .openInWindow : .open]
         if !item.isDirectory, FilePreviewKind.of(item.name) == .text || FilePreviewKind.opensInNotes(item.name) { out.append(.openInNotes) }
-        if panes[i].location?.isRemote == true { out.append(.openInTerminal) }
+        let isRemoteSFTP = panes[i].location?.isRemote == true && !PhotosVirtualPath.isPhotos(panes[i].location)
+        if isRemoteSFTP {
+            out.append(.openInTerminal)
+            out.append(.downloadToIPad)
+        } else if !hosts.isEmpty, place != .recents, panes[i].location != nil {
+            out.append(.sendToDevice)
+        }
         if place != .recents { out += [.rename, .duplicate] }
         if item.isDirectory, place != .recents { out.append(.pin) }
         out += [.share, .delete]
@@ -597,6 +666,10 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         case .openInWindow: return "Open in Window"
         case .openInNotes: return "Open in Notes"
         case .openInTerminal: return "Open in Terminal"
+        case .downloadToIPad: return "Download to iPad"
+        case .sendToDevice:
+            if let host = preferredUploadHost(from: i) { return "Send to \(host.name)" }
+            return "Send to Device"
         case .rename: return "Rename"
         case .duplicate: return "Duplicate"
         case .pin: return pins.contains(pinTarget(item, in: i) ?? documentsLocation) ? "Unpin" : "Pin"
@@ -619,6 +692,11 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         case .openInWindow: openInWindow(item, in: i)
         case .openInNotes: openInNotes(item, in: i)
         case .openInTerminal: openInTerminal(item, in: i)
+        case .downloadToIPad: downloadToIPad(item, from: i)
+        case .sendToDevice:
+            if let host = preferredUploadHost(from: i) {
+                sendToDevice(item, from: i, hostID: host.id)
+            }
         case .rename: startRename(item)
         case .duplicate: duplicate(item, in: i)
         case .pin: togglePin(item, in: i)
@@ -687,6 +765,77 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         pins = PinnedFolders.toggle(target, in: pins)
         PinnedFolders.save(pins, defaults)
         status = had ? "Unpinned “\(target.name)”" : "Pinned “\(target.name)”"
+    }
+
+
+    // MARK: - Cross-Device Transfers (This iPad <-> Paired SSH Devices)
+
+    private func otherPaneLocation(excluding i: Int) -> FileLocation? {
+        for idx in panes.indices where idx != i {
+            if let loc = panes[idx].location { return loc }
+        }
+        return nil
+    }
+
+    func preferredUploadHost(from i: Int) -> Host? {
+        if let otherHostID = otherPaneLocation(excluding: i)?.host,
+           let matched = hosts.first(where: { $0.id == otherHostID }) {
+            return matched
+        }
+        return hosts.first
+    }
+
+    func downloadToIPad(_ item: FileItem, from i: Int) {
+        guard panes.indices.contains(i), let sourceLoc = panes[i].location, sourceLoc.isRemote else { return }
+        let destDir = UniversalFilesTransferPlan.localDownloadDirectory(
+            documentsPath: documents.path,
+            otherPaneLocation: otherPaneLocation(excluding: i)
+        )
+        let destLabel = friendlyPath(destDir, host: nil)
+        status = "Downloading “\(item.name)” to \(destLabel)…"
+        Task {
+            do {
+                let made = try await FilesTransfer.paste([item], from: backend(sourceLoc), to: local, into: destDir, move: false)
+                let saved = made.last.map(FilePath.name) ?? item.name
+                status = "Downloaded “\(saved)” to \(destLabel)"
+                for idx in panes.indices where panes[idx].location?.isRemote == false { reload(idx) }
+            } catch {
+                status = "Download failed: \(Self.message(error))"
+            }
+        }
+    }
+
+    func sendToDevice(_ item: FileItem, from i: Int, hostID: String) {
+        guard panes.indices.contains(i),
+              let sourceLoc = panes[i].location,
+              let remote = backend(FileLocation(host: hostID, root: "/")) as? SFTPFilesBackend else { return }
+        let hostName = remote.host.name
+        let otherLoc = otherPaneLocation(excluding: i)
+        status = "Sending “\(item.name)” to \(hostName)…"
+        Task {
+            do {
+                let home = try await remote.connect()
+                let plan = UniversalFilesTransferPlan.remoteUploadDirectory(
+                    hostID: hostID,
+                    otherPaneLocation: otherLoc,
+                    remoteHome: home
+                )
+                var targetDir = plan.directory
+                if plan.createIfMissing {
+                    if (try? await remote.list(targetDir, hidden: true)) == nil {
+                        if (try? await remote.makeFolder(targetDir)) == nil {
+                            targetDir = home
+                        }
+                    }
+                }
+                let made = try await FilesTransfer.paste([item], from: backend(sourceLoc), to: remote, into: targetDir, move: false)
+                let saved = made.last.map(FilePath.name) ?? item.name
+                status = "Sent “\(saved)” to \(hostName):\(FilePath.name(targetDir))"
+                for idx in panes.indices where panes[idx].location?.host == hostID { reload(idx) }
+            } catch {
+                status = "Send to \(hostName) failed: \(Self.message(error))"
+            }
+        }
     }
 
     func copy(cut: Bool) {

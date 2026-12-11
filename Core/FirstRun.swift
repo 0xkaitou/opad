@@ -72,6 +72,7 @@ enum FirstRunAdvice {
     static let settingsHint = "⌥ , opens Settings / Hosts"
 
     static func needsHost(for what: String) -> String { "\(what) runs over SSH. Add a host first (\(settingsHint))" }
+    static let clipboardNotConfigured = "Universal Clipboard isn't set up — ⌥ , → Universal Clipboard"
     static let dictationOnDevice = "On-device dictation"
 
     /// True when no SSH host is configured, so SSH-backed actions cannot start.

@@ -269,4 +269,97 @@ final class FilesModelTests: XCTestCase {
         XCTAssertTrue(FilePreviewKind.opensInNotes("plan.md"))
         XCTAssertFalse(FilePreviewKind.opensInNotes("plan.json"))
     }
+
+    func testUniversalSidebarBuildsThisIPadAndDevicesSectionsWithLiveBadges() {
+        let linuxBox = Host(name: "dev-box", hostname: "192.168.1.42", username: "dev")
+        let localLinux = Host(name: "Local Linux", hostname: "127.0.0.1", username: "root", port: 2222)
+        let items = UniversalFilesSidebar.build(
+            documentsPath: "/var/mobile/Documents",
+            notesPath: "/var/mobile/Documents/Notes",
+            sharedPath: "/var/mobile/Documents/Shared",
+            mountedFolders: [("Projects", "/mnt/Projects")],
+            pins: [FileLocation(host: linuxBox.id, root: "/", path: "/home/dev/code")],
+            hosts: [linuxBox, localLinux],
+            connectedHostIDs: [linuxBox.id],
+            connectingHostIDs: []
+        )
+
+        let thisIPadTitles = items.filter { $0.section == .thisIPad }.map(\.title)
+        XCTAssertTrue(thisIPadTitles.contains("Documents"))
+        XCTAssertTrue(thisIPadTitles.contains("Notes"))
+        XCTAssertTrue(thisIPadTitles.contains("Photos"))
+        XCTAssertTrue(thisIPadTitles.contains("Projects"))
+        XCTAssertTrue(thisIPadTitles.contains("Add Folder"))
+
+        let pinned = items.filter { $0.section == .pinned }
+        XCTAssertEqual(pinned.count, 1)
+        XCTAssertEqual(pinned[0].title, "code · dev-box")
+
+        let devices = items.filter { $0.section == .devices }
+        XCTAssertEqual(devices.count, 2)
+        XCTAssertEqual(devices[0].title, "dev-box")
+        XCTAssertEqual(devices[0].badge, "LIVE")
+        XCTAssertTrue(devices[0].isConnected)
+        XCTAssertFalse(devices[0].isLocalLinux)
+
+        XCTAssertEqual(devices[1].title, "Local Linux")
+        XCTAssertEqual(devices[1].badge, "LOCAL")
+        XCTAssertFalse(devices[1].isConnected)
+        XCTAssertTrue(devices[1].isLocalLinux)
+        XCTAssertEqual(devices[1].subtitle, "127.0.0.1:2222")
+
+        // Empty hosts leaves Devices empty and exposes the /setup hint.
+        let noDevices = UniversalFilesSidebar.build(
+            documentsPath: "/var/mobile/Documents",
+            notesPath: "/var/mobile/Documents/Notes",
+            sharedPath: "/var/mobile/Documents/Shared",
+            mountedFolders: [],
+            pins: [],
+            hosts: []
+        )
+        XCTAssertTrue(noDevices.filter { $0.section == .devices }.isEmpty)
+        XCTAssertTrue(UniversalFilesSidebar.devicesEmptyHint.contains("/setup"))
+    }
+
+    func testUniversalCrossDeviceTransferPlanner() {
+        // Local download prefers open local split-pane folder, falls back to Documents otherwise.
+        XCTAssertEqual(
+            UniversalFilesTransferPlan.localDownloadDirectory(
+                documentsPath: "/docs",
+                otherPaneLocation: FileLocation(root: "/docs", path: "/docs/Work")
+            ),
+            "/docs/Work"
+        )
+        XCTAssertEqual(
+            UniversalFilesTransferPlan.localDownloadDirectory(
+                documentsPath: "/docs",
+                otherPaneLocation: FileLocation(host: "dev@host", root: "/", path: "/home/dev")
+            ),
+            "/docs"
+        )
+        XCTAssertEqual(
+            UniversalFilesTransferPlan.localDownloadDirectory(
+                documentsPath: "/docs",
+                otherPaneLocation: PhotosVirtualPath.defaultLocation()
+            ),
+            "/docs"
+        )
+
+        // Remote upload prefers open split-pane on that host, otherwise ~/Downloads.
+        let sameHost = UniversalFilesTransferPlan.remoteUploadDirectory(
+            hostID: "dev@host",
+            otherPaneLocation: FileLocation(host: "dev@host", root: "/", path: "/home/dev/projects"),
+            remoteHome: "/home/dev"
+        )
+        XCTAssertEqual(sameHost.directory, "/home/dev/projects")
+        XCTAssertFalse(sameHost.createIfMissing)
+
+        let defaultDownloads = UniversalFilesTransferPlan.remoteUploadDirectory(
+            hostID: "dev@host",
+            otherPaneLocation: nil,
+            remoteHome: "/home/dev"
+        )
+        XCTAssertEqual(defaultDownloads.directory, "/home/dev/Downloads")
+        XCTAssertTrue(defaultDownloads.createIfMissing)
+    }
 }

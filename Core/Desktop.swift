@@ -312,7 +312,15 @@ struct WMPreferences: Codable, Equatable {
     /// "stock" (default), "opaque" or "glassy" (see WindowOpacityMode).
     var windowOpacity: String?
 }
-struct PointerPreferences: Codable { var followFocus: Bool? }
+struct PointerPreferences: Codable, Equatable, Sendable {
+    /// Matches Hyprland / Omarchy default (`follow_mouse = 1`).
+    static let defaultFollowFocus = true
+    var followFocus: Bool?
+    var effectiveFollowFocus: Bool { followFocus ?? Self.defaultFollowFocus }
+    static func effectiveFollowFocus(_ prefs: PointerPreferences?) -> Bool {
+        prefs?.effectiveFollowFocus ?? defaultFollowFocus
+    }
+}
 /// `"discovery": { "bonjour": false }` turns off the Nearby LAN hosts list (kiosks, demo films).
 struct DiscoveryConfig: Codable, Equatable { var bonjour: Bool? }
 struct PluginsConfig: Codable, Equatable {
@@ -339,6 +347,7 @@ struct Config: Codable {
     var tailscale: TailscaleConfig?
     var tailnet: TailscaleConfig?
     var dictation: DictationEngineConfig?
+    var clipboardSync: ClipboardSyncConfig?
     /// Opt-in OPad extras (tile actions, clipboard push, DND/caffeine, themes, tailscale, widgets, mic button) behind the bar's chevron
     /// drawer. Off by default: out of the box the bar is stock Omarchy and the chevron does not exist (stock hides it with no tray icons).
     var barExtras: Bool?

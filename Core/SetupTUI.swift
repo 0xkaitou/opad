@@ -431,7 +431,7 @@ struct SetupSpring: Equatable, Sendable {
     }
 }
 
-/// The 9 interactive rows in the Setup TUI, grouped across 3 open terminal sections.
+/// The 12 interactive rows in the Setup TUI, grouped across 3 open terminal sections.
 enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
     case faceID = 0
     case localNetwork
@@ -439,9 +439,12 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
     case dictation
     case graveEscape
     case notesAutocorrect
+    case universalClipboard
     case ipadKeyboard
     case sshHost
+    case shareFiles
     case guidedAccess
+    case theme
 
     enum Section: Int, CaseIterable, Equatable, Sendable {
         case permissions = 0
@@ -459,8 +462,8 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         var items: [SetupTUIItem] {
             switch self {
             case .permissions: return [.faceID, .localNetwork, .photos, .dictation]
-            case .keyboard:    return [.graveEscape, .notesAutocorrect, .ipadKeyboard]
-            case .launch:      return [.sshHost, .guidedAccess]
+            case .keyboard:    return [.graveEscape, .notesAutocorrect, .universalClipboard, .ipadKeyboard]
+            case .launch:      return [.sshHost, .shareFiles, .guidedAccess, .theme]
             }
         }
     }
@@ -469,9 +472,9 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         switch self {
         case .faceID, .localNetwork, .photos, .dictation:
             return .permissions
-        case .graveEscape, .notesAutocorrect, .ipadKeyboard:
+        case .graveEscape, .notesAutocorrect, .universalClipboard, .ipadKeyboard:
             return .keyboard
-        case .sshHost, .guidedAccess:
+        case .sshHost, .shareFiles, .guidedAccess, .theme:
             return .launch
         }
     }
@@ -486,9 +489,12 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         case .dictation:        return "Mic + Dictation"
         case .graveEscape:      return "Backtick ` -> Esc"
         case .notesAutocorrect: return "Notes Autocorrect"
+        case .universalClipboard: return "Universal Clipboard"
         case .ipadKeyboard:     return "iPadOS Keyboard"
         case .sshHost:          return "SSH Host & Agent"
+        case .shareFiles:       return "Share iPad Files"
         case .guidedAccess:     return "Guided Access"
+        case .theme:            return "Theme"
         }
     }
 
@@ -500,9 +506,12 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         case .dictation:        return "Super+Shift+X voice input"
         case .graveEscape:      return "Toggle right here"
         case .notesAutocorrect: return "Off keeps code/markdown clean"
+        case .universalClipboard: return "Sync text & images (opad-clip)"
         case .ipadKeyboard:     return "Optional hardware keyboard tweaks"
         case .sshHost:          return "Connect your Linux/Mac box"
+        case .shareFiles:       return "Mount iPad via WebDAV (:8490)"
         case .guidedAccess:     return "Lock out iPadOS swipe bars"
+        case .theme:            return "Pick from 24 Omarchy themes"
         }
     }
 }
@@ -604,7 +613,18 @@ struct SetupTUIStatus: Equatable, Sendable {
     var notesAutocorrect: Bool = false
     var keyboardGuideReviewed: Bool = false
     var pairedHostName: String? = nil
+    var fileServerActive: Bool = false
     var guidedAccessActive: Bool = false
+    var activeThemeName: String = "Omarchy"
+    var universalClipboardConfigured: Bool = false
+    var universalClipboardEnabled: Bool = false
+
+    static func formattedThemeBadge(_ themeName: String) -> String {
+        let trimmed = themeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "THEME" }
+        let upper = trimmed.uppercased()
+        return upper.count > 14 ? String(upper.prefix(13)) + "…" : upper
+    }
 
     func badge(for item: SetupTUIItem) -> SetupTUIBadge {
         switch item {
@@ -614,6 +634,8 @@ struct SetupTUIStatus: Equatable, Sendable {
         case .dictation:        return dictation
         case .graveEscape:      return .toggle(graveEscape)
         case .notesAutocorrect: return .toggle(notesAutocorrect)
+        case .universalClipboard:
+            return universalClipboardConfigured ? .toggle(universalClipboardEnabled) : .guide("SETUP")
         case .ipadKeyboard:     return keyboardGuideReviewed ? .granted("DONE") : .guide("GUIDE")
         case .sshHost:
             if let host = pairedHostName, !host.isEmpty {
@@ -621,8 +643,12 @@ struct SetupTUIStatus: Equatable, Sendable {
                 return .granted("PAIRED: \(clipped)")
             }
             return .pending("PAIR")
+        case .shareFiles:
+            return fileServerActive ? .granted("LIVE") : .guide("WEBDAV")
         case .guidedAccess:
             return guidedAccessActive ? .granted("ACTIVE") : .guide("GUIDE")
+        case .theme:
+            return .guide(Self.formattedThemeBadge(activeThemeName))
         }
     }
 
@@ -671,7 +697,9 @@ struct SetupTUIState: Equatable, Sendable {
             }
         }
     }
-    var themeName: String = "Omarchy"
+    var themeName: String = "Omarchy" {
+        didSet { status.activeThemeName = themeName }
+    }
     var leaderLabel: String = "⌥ Option"
     var promptBuffer: String = ""
     var activityLog: [String] = []
@@ -703,7 +731,11 @@ struct SetupTUIState: Equatable, Sendable {
         shaderPalette: SetupShaderPalette = .default
     ) {
         self.selectedIndex = selectedIndex
-        self.status = status
+        var syncedStatus = status
+        if syncedStatus.activeThemeName == "Omarchy", themeName != "Omarchy" {
+            syncedStatus.activeThemeName = themeName
+        }
+        self.status = syncedStatus
         self.themeName = themeName
         self.leaderLabel = leaderLabel
         self.promptBuffer = promptBuffer
@@ -992,7 +1024,7 @@ struct SetupTUIState: Equatable, Sendable {
             let rule = String(repeating: "─", count: ruleCount)
             lines.append("\(dim)── \(reset)\(boldBlue)\(section.heading)\(reset)\(dim) \(rule)\(reset)")
 
-            let titleColWidth = 18
+            let titleColWidth = 19
             for item in section.items {
                 let rowLineIndex = lines.count
                 newItemRows[rowLineIndex] = item.rawValue
@@ -1035,19 +1067,20 @@ struct SetupTUIState: Equatable, Sendable {
             for chunk in Self.wrap(agentLine, maxWidth: width - 2, maxLines: 2) {
                 lines.append("  \(boldCyan)\(chunk)\(reset)")
             }
-            lines.append("  \(muted)Or run on Mac/Linux:\(reset)")
+            lines.append("  \(muted)Or run on Mac/Linux (SSH + Files + Clipboard):\(reset)")
             for chunk in Self.wrap(activePairing.curlCommand, maxWidth: width - 2, maxLines: 3) {
                 lines.append("  \(bold)\(chunk)\(reset)")
             }
             if let pending = activePairing.pending {
-                let confirmText = "Pairing request: \(pending.username)@\(pending.name) (\(pending.hostname)) — Accept? [Y/n]"
-                for (idx, chunk) in Self.wrap(confirmText, maxWidth: width - 4, maxLines: 2).enumerated() {
+                let reqText = "Pairing request: \(AgentPairing.acceptPromptSummary(for: pending))"
+                for (idx, chunk) in Self.wrap(reqText, maxWidth: width - 4, maxLines: 2).enumerated() {
                     if idx == 0 {
                         lines.append("  \(boldYellow)›\(reset) \(boldYellow)\(chunk)\(reset)")
                     } else {
                         lines.append("    \(boldYellow)\(chunk)\(reset)")
                     }
                 }
+                lines.append("    \(green)\(bold)Accept? [Y/n]\(reset) \(muted)(Enter = Accept · n = Reject · Esc = Cancel)\(reset)")
                 pairingStatusRow = nil
             } else {
                 let spinnerGlyph = SetupTUI.brailleFrame(for: spinnerStep)

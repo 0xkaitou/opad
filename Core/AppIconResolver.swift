@@ -67,7 +67,8 @@ enum AppIconResolver {
         "remote desktop (120hz)": 0xF0379,     // md-monitor
         "stream test pattern (120hz)": 0xF0EB5, // md-gamepad_square
         "geforce now": 0xF061A,                // md-chip
-        "xbox cloud gaming": 0xF05B9           // md-microsoft_xbox
+        "xbox cloud gaming": 0xF05B9,          // md-microsoft_xbox
+        "local linux": 0xF0EC0                 // md-penguin
     ]
 
     /// Web-app host suffix → app name, so a running web-app window finds its icon from its URL.

@@ -116,4 +116,12 @@ import SwiftTerm
         XCTAssertNotEqual(board.string, "Testing, testing")
     }
 
+    func testClipboardSyncSkipsTransientWrites() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("App/ClipboardSyncController.swift"), encoding: .utf8)
+        XCTAssertTrue(source.contains("!AppPasteboard.transient.contains(startCount)"))
+        AppPasteboard.keepLocal("left for the user")
+        XCTAssertEqual(board.string, "left for the user")
+        XCTAssertTrue(AppPasteboard.transient.contains(board.changeCount))
+    }
 }

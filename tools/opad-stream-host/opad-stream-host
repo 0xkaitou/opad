@@ -586,6 +586,19 @@ def build_runtime_env() -> dict:
         disp = detect_x11_display()
         if disp:
             env["DISPLAY"] = disp
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = os.path.join(runtime_dir, "hypr")
+        if os.path.isdir(hypr_dir):
+            try:
+                entries = sorted(
+                    (e for e in os.listdir(hypr_dir) if os.path.isdir(os.path.join(hypr_dir, e))),
+                    key=lambda e: os.path.getmtime(os.path.join(hypr_dir, e)),
+                    reverse=True,
+                )
+                if entries:
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0]
+            except OSError:
+                pass
     return env
 
 
@@ -840,6 +853,296 @@ def build_app_launcher_command(app: str, width: int, height: int, fps: int, head
     return None
 
 
+
+# ---------------------------------------------------------------------------
+# GeForce-NOW-Style Isolated App Mode (Hyprland Empty Workspace + Fullscreen)
+# ---------------------------------------------------------------------------
+
+
+class HyprlandAppIsolator:
+    """Isolates --app steam / --app heroic onto a dedicated empty Hyprland workspace,
+    forces true edge-to-edge fullscreen (covering Waybar & gaps), tracks launched games,
+    and cleanly closes the app + restores the user's previous workspace on disconnect.
+    """
+
+    def __init__(self, app: str, width: int, height: int, fps: int, use_gamescope: bool = False) -> None:
+        self.app = app
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.use_gamescope = use_gamescope
+        self.env = build_runtime_env()
+        self.hypr_available = bool(shutil.which("hyprctl") and self.env.get("HYPRLAND_INSTANCE_SIGNATURE"))
+        self.prev_ws: Optional[int] = None
+        self.isolated_ws: Optional[int] = None
+        self.app_procs: List[subprocess.Popen] = []
+        self.isolated_window_addr: Optional[str] = None
+        self.mode_used = "native-fullscreen"
+
+    def _hypr_json(self, subcmd: str):
+        if not self.hypr_available:
+            return None
+        try:
+            res = subprocess.run(
+                ["hyprctl", subcmd, "-j"],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return json.loads(res.stdout)
+        except Exception:
+            pass
+        return None
+
+    def _hypr_dispatch(self, lua_expr: str, classic_args: List[str]) -> bool:
+        if not self.hypr_available:
+            return False
+        try:
+            res = subprocess.run(
+                ["hyprctl", "dispatch", lua_expr],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=2,
+            )
+            if res.returncode == 0 and "error:" not in res.stdout.lower():
+                return True
+        except Exception:
+            pass
+        try:
+            res2 = subprocess.run(
+                ["hyprctl", "dispatch", *classic_args],
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=2,
+            )
+            return res2.returncode == 0 and "error:" not in res2.stdout.lower()
+        except Exception:
+            return False
+
+    def _focus_workspace(self, ws_id: int) -> bool:
+        return self._hypr_dispatch(
+            f'hl.dsp.focus({{ workspace = "{ws_id}" }})',
+            ["workspace", str(ws_id)],
+        )
+
+    def _focus_window(self, address: str) -> bool:
+        return self._hypr_dispatch(
+            f'hl.dsp.focus({{ window = "address:{address}" }})',
+            ["focuswindow", f"address:{address}"],
+        )
+
+    def _move_window_to_ws(self, address: str, ws_id: int) -> bool:
+        return self._hypr_dispatch(
+            f'hl.dsp.window.move({{ workspace = "{ws_id}", window = "address:{address}", follow = true }})',
+            ["movetoworkspace", f"{ws_id},address:{address}"],
+        )
+
+    def _set_fullscreen_edge_to_edge(self, address: str) -> bool:
+        self._focus_window(address)
+        return self._hypr_dispatch(
+            'hl.dsp.window.fullscreen({ mode = "fullscreen" })',
+            ["fullscreen", "0"],
+        )
+
+    def _pick_empty_workspace(self) -> int:
+        workspaces = self._hypr_json("workspaces") or []
+        occupied = {w.get("id") for w in workspaces if (w.get("windows") or 0) > 0}
+        for candidate in (9, 10, 8, 7, 6, 5):
+            if candidate not in occupied and candidate != self.prev_ws:
+                return candidate
+        return 10
+
+    def _find_target_client(self, clients: list) -> Optional[dict]:
+        if self.app == "steam":
+            # 1. Prefer an active Steam game window (steam_app_*)
+            for c in clients:
+                cls = (c.get("class") or "").lower()
+                if cls.startswith("steam_app_"):
+                    return c
+            # 2. Prefer Steam Big Picture Mode window
+            for c in clients:
+                title = (c.get("title") or "").lower()
+                if "big picture" in title or "gamepadui" in title:
+                    return c
+            # 3. Any gamescope window if enabled
+            for c in clients:
+                cls = (c.get("class") or "").lower()
+                if cls == "gamescope":
+                    return c
+            # 4. Fallback to main steam window
+            for c in clients:
+                cls = (c.get("class") or "").lower()
+                if cls == "steam":
+                    return c
+        elif self.app == "heroic":
+            for c in clients:
+                cls = (c.get("class") or "").lower()
+                title = (c.get("title") or "").lower()
+                if "heroic" in cls or "heroic" in title:
+                    return c
+        return None
+
+    def _has_active_steam_game(self, clients: list) -> bool:
+        return any((c.get("class") or "").lower().startswith("steam_app_") for c in clients)
+
+    def _is_steam_running(self) -> bool:
+        try:
+            res = subprocess.run(["pgrep", "-f", "steamrt64/steam|/usr/bin/steam"], capture_output=True, timeout=2)
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    def _spawn_app(self, cmd: List[str]) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=self.env,
+            start_new_session=True,
+        )
+        self.app_procs.append(proc)
+        return proc
+
+    def _isolate_window(self, client: dict) -> None:
+        addr = client.get("address")
+        if not addr or self.isolated_ws is None:
+            return
+        ws_id = (client.get("workspace") or {}).get("id")
+        if ws_id != self.isolated_ws:
+            self._move_window_to_ws(addr, self.isolated_ws)
+            time.sleep(0.12)
+        self._focus_workspace(self.isolated_ws)
+        self._focus_window(addr)
+        # Re-read fullscreen state (Hyprland: 0=none, 1=maximized, 2=true borderless fullscreen)
+        clients = self._hypr_json("clients") or []
+        cur = next((c for c in clients if c.get("address") == addr), client)
+        if cur.get("fullscreen") != 2:
+            self._set_fullscreen_edge_to_edge(addr)
+            time.sleep(0.12)
+        self.isolated_window_addr = addr
+
+    def prepare(self) -> None:
+        if self.app not in ("steam", "heroic"):
+            return
+
+        if self.hypr_available:
+            aw = self._hypr_json("activeworkspace")
+            if isinstance(aw, dict) and isinstance(aw.get("id"), int):
+                self.prev_ws = aw["id"]
+            self.isolated_ws = self._pick_empty_workspace()
+            self._focus_workspace(self.isolated_ws)
+
+        clients = self._hypr_json("clients") or []
+        if self.app == "steam":
+            if self._has_active_steam_game(clients):
+                # Do not kill an active game match; isolate and fullscreen it!
+                target = self._find_target_client(clients)
+                if target:
+                    self._isolate_window(target)
+                return
+
+            if self._is_steam_running():
+                # Steam is already running idle: open Big Picture immediately & isolate onto empty workspace!
+                if shutil.which("steam"):
+                    self._spawn_app(["steam", "steam://open/bigpicture"])
+            else:
+                if shutil.which("steam"):
+                    if self.use_gamescope and shutil.which("gamescope"):
+                        self.mode_used = "gamescope"
+                        self._spawn_app([
+                            "gamescope", "-W", str(self.width), "-H", str(self.height),
+                            "-r", str(self.fps), "-e", "--force-windows-fullscreen",
+                            "--", "steam", "-gamepadui",
+                        ])
+                    else:
+                        self.mode_used = "native-fullscreen"
+                        self._spawn_app(["steam", "-gamepadui"])
+        elif self.app == "heroic":
+            existing = self._find_target_client(clients)
+            if existing:
+                self._isolate_window(existing)
+                return
+            if shutil.which("heroic"):
+                self._spawn_app(["heroic"])
+
+        # Wait up to 10s for Steam Big Picture / Heroic window to map, then isolate & fullscreen 2 BEFORE streaming!
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            cur_clients = self._hypr_json("clients") or []
+            target = self._find_target_client(cur_clients)
+            if target:
+                self._isolate_window(target)
+                # Confirm fullscreen == 2 settled
+                time.sleep(0.25)
+                check_clients = self._hypr_json("clients") or []
+                latest = next((c for c in check_clients if c.get("address") == target.get("address")), target)
+                if latest.get("fullscreen") != 2:
+                    self._set_fullscreen_edge_to_edge(latest["address"])
+                return
+            time.sleep(0.2)
+
+    def maintain_once(self) -> None:
+        """Keep newly spawned games (e.g. steam_app_*) trapped & edge-to-edge fullscreen on isolated_ws."""
+        if not self.hypr_available or self.isolated_ws is None or self.app not in ("steam", "heroic"):
+            return
+        clients = self._hypr_json("clients") or []
+        target = self._find_target_client(clients)
+        if not target:
+            return
+        ws_id = (target.get("workspace") or {}).get("id")
+        if ws_id != self.isolated_ws or target.get("fullscreen") != 2:
+            self._isolate_window(target)
+
+    def teardown(self) -> None:
+        if self.app not in ("steam", "heroic"):
+            return
+
+        if self.app == "steam":
+            # Graceful Steam shutdown so cloud saves flush cleanly and games exit!
+            if shutil.which("steam"):
+                try:
+                    subprocess.run(
+                        ["steam", "-shutdown"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=self.env,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+            # Wait up to 4.0s for Steam to exit cleanly
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if not self._is_steam_running():
+                    break
+                time.sleep(0.25)
+            # Clean up any straggling Steam / gamescope processes
+            if self._is_steam_running():
+                for sig in ("-TERM", "-KILL"):
+                    subprocess.run(["pkill", sig, "-f", "steamrt64/steam|steamwebhelper"], stderr=subprocess.DEVNULL)
+                    time.sleep(0.8)
+                    if not self._is_steam_running():
+                        break
+        elif self.app == "heroic":
+            subprocess.run(["pkill", "-TERM", "-f", "heroic"], stderr=subprocess.DEVNULL)
+
+        for proc in self.app_procs:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                pass
+        self.app_procs.clear()
+
+        # Restore user's previous workspace cleanly!
+        if self.hypr_available and self.prev_ws is not None:
+            self._focus_workspace(self.prev_ws)
+
+
 # ---------------------------------------------------------------------------
 # Main Direct-UDP Streaming Server
 # ---------------------------------------------------------------------------
@@ -873,6 +1176,11 @@ class OPadStreamHost:
         self.enable_audio = enable_audio
         self.headless_gamescope = headless_gamescope
         self.bind_host = bind_host
+        self.idle_timeout_s = 6.0 if app in ("steam", "heroic") else 0.0
+        self._last_client_rx_mono: Optional[float] = None
+        self.isolator = HyprlandAppIsolator(
+            app=app, width=width, height=height, fps=fps, use_gamescope=headless_gamescope
+        )
         self.idle_timeout = max(0.0, float(idle_timeout))
         self._last_client_seen: Optional[float] = None
 
@@ -944,6 +1252,7 @@ class OPadStreamHost:
         magic, kind, _reserved, sid, seq = CTRL_HEADER.unpack_from(data, 0)
         if magic != OPS1_MAGIC or sid != self.session_id:
             return None
+        self._last_client_rx_mono = time.monotonic()
 
         self._last_client_seen = time.monotonic()
 
@@ -1121,15 +1430,32 @@ class OPadStreamHost:
                 self.stop_event.set()
                 return
 
+    def _isolation_watchdog(self) -> None:
+        while not self.stop_event.is_set():
+            time.sleep(0.5)
+            if self.stop_event.is_set():
+                return
+            # 1. If a client was connected and went silent for > idle_timeout_s, close isolated app cleanly!
+            if self.idle_timeout_s > 0 and self._last_client_rx_mono is not None:
+                if (time.monotonic() - self._last_client_rx_mono) > self.idle_timeout_s:
+                    self.stop_event.set()
+                    return
+            # 2. Keep any newly launched game (e.g. steam_app_*) fullscreen on isolated_ws
+            self.isolator.maintain_once()
+
     def start(self, watch_stdin: bool = True) -> dict:
         audio_cmd = build_audio_command() if self.enable_audio else None
         self.audio_active = audio_cmd is not None
 
-        launcher = build_app_launcher_command(
-            self.app, self.width, self.height, self.fps, self.headless_gamescope
-        )
-        if launcher:
-            self._spawn(launcher, stdout=subprocess.DEVNULL)
+        if self.app in ("steam", "heroic") and not self.headless_gamescope:
+            # Isolate app onto empty Hyprland workspace & borderless fullscreen BEFORE streaming starts!
+            self.isolator.prepare()
+        else:
+            launcher = build_app_launcher_command(
+                self.app, self.width, self.height, self.fps, self.headless_gamescope
+            )
+            if launcher:
+                self._spawn(launcher, stdout=subprocess.DEVNULL)
 
         t_ctrl = threading.Thread(target=self._control_loop, name="ops1-ctrl", daemon=True)
         t_vid = threading.Thread(target=self._video_loop, name="ops1-video", daemon=True)
@@ -1141,6 +1467,11 @@ class OPadStreamHost:
             t_aud = threading.Thread(target=self._audio_loop, name="ops1-audio", daemon=True)
             self._threads.append(t_aud)
             t_aud.start()
+
+        if self.app in ("steam", "heroic"):
+            t_wd = threading.Thread(target=self._isolation_watchdog, name="ops1-iso-wd", daemon=True)
+            self._threads.append(t_wd)
+            t_wd.start()
 
         if watch_stdin:
             t_eof = threading.Thread(target=self._stdin_eof_watcher, name="ops1-eof", daemon=True)
@@ -1183,6 +1514,7 @@ class OPadStreamHost:
                         p.kill()
                     except OSError:
                         pass
+        self.isolator.teardown()
         self.uinput.close()
         try:
             self.sock.close()

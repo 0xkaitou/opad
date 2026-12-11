@@ -17,6 +17,10 @@ enum SetupTUIPermissions {
         case connectHost(Host)
         case startPairing
         case openGuide(SetupSettingsGuide)
+        case openLocalLinux
+        case openWebDAVMount
+        case openThemePicker
+        case openSettings
     }
 
     static func markKeyboardGuideReviewed(defaults: UserDefaults = .standard) {
@@ -46,8 +50,12 @@ enum SetupTUIPermissions {
             graveEscape: wm.graveAsEscape,
             notesAutocorrect: notesAutocorrectEnabled,
             keyboardGuideReviewed: defaults.bool(forKey: SetupTUI.keyboardGuideReviewedKey),
-            pairedHostName: wm.config.hosts?.first?.name,
-            guidedAccessActive: UIAccessibility.isGuidedAccessEnabled
+            pairedHostName: wm.config.hosts?.first(where: { !LocalLinuxCompanion.isLocalhostAddress($0.hostname) })?.name ?? wm.config.hosts?.first?.name,
+            fileServerActive: wm.fileServer.isReady,
+            guidedAccessActive: UIAccessibility.isGuidedAccessEnabled,
+            activeThemeName: wm.theme.name,
+            universalClipboardConfigured: wm.config.clipboardSync?.endpoint != nil,
+            universalClipboardEnabled: wm.config.clipboardSync?.isEnabled == true
         )
     }
 
@@ -164,22 +172,45 @@ enum SetupTUIPermissions {
                 : "Notes Autocorrect OFF — keeps code & markdown clean."
             return .stay
 
+        case .universalClipboard:
+            if var cfg = wm.config.clipboardSync, cfg.endpoint != nil {
+                let next = !(cfg.enabled == true)
+                cfg.enabled = next
+                wm.config.clipboardSync = cfg
+                do { try wm.saveConfig() } catch { wm.notice = "Could not save settings" }
+                let host = cfg.endpoint?.host ?? "peer"
+                state.inlineHint = "Universal Clipboard: \(next ? "ON (\(host))" : "OFF")"
+                return .stay
+            }
+            state.inlineHint = "Opened Settings → Universal Clipboard — run opad-clip on your computer."
+            return .openSettings
+
         case .ipadKeyboard:
             state.keyboardGuideShown = true
             state.inlineHint = "Opened iPadOS Keyboard walkthrough — press Esc or Done to return."
             return .openGuide(.keyboard)
 
         case .sshHost:
-            if let host = wm.config.hosts?.first {
+            if let host = wm.config.hosts?.first(where: { !LocalLinuxCompanion.isLocalhostAddress($0.hostname) }) ?? wm.config.hosts?.first {
                 return .connectHost(host)
             }
             return .startPairing
+
+        case .shareFiles:
+            state.inlineHint = wm.fileServer.isReady
+                ? "WebDAV server is LIVE — mount sheet open (Esc or Done to return)."
+                : "Opened Share iPad Files (WebDAV) sheet — press Esc or Done to return."
+            return .openWebDAVMount
 
         case .guidedAccess:
             state.inlineHint = UIAccessibility.isGuidedAccessEnabled
                 ? "Guided Access is ACTIVE — walkthrough open (Esc or Done to return)."
                 : "Opened Guided Access walkthrough — press Esc or Done to return."
             return .openGuide(.guidedAccess)
+
+        case .theme:
+            state.inlineHint = "Opened Theme Picker — pick a theme or press Esc to return."
+            return .openThemePicker
         }
     }
 

@@ -274,6 +274,10 @@ import XCTest
         XCTAssertFalse(BarPressDownRecognizer.Recognizer.acceptsPrimaryPress(touchCount: 1, totalTouches: 1, buttonMask: .secondary))
         XCTAssertFalse(BarPressDownRecognizer.Recognizer.acceptsPrimaryPress(touchCount: 2, totalTouches: 2, buttonMask: []))
         XCTAssertFalse(BarPressDownRecognizer.Recognizer.acceptsPrimaryPress(touchCount: 1, totalTouches: 2, buttonMask: .primary))
+        // Stale ended/cancelled touches in UIEvent.allTouches during rapid trackpad clicks must not drop presses.
+        XCTAssertEqual(BarPressDownRecognizer.Recognizer.activeTouchCount(phases: [.began, .ended]), 1)
+        XCTAssertEqual(BarPressDownRecognizer.Recognizer.activeTouchCount(phases: [.began, .cancelled]), 1)
+        XCTAssertEqual(BarPressDownRecognizer.Recognizer.activeTouchCount(phases: [.began, .stationary]), 2)
     }
 
     func testWorkspaceClickSwitchClaimsKeyboardFocusSynchronouslyLikeHotkey() {

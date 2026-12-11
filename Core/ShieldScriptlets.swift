@@ -3,6 +3,8 @@ import Foundation
 /// Per-site Shields state: on everywhere by default, with a one-tap opt-out per site for anything that breaks.
 enum ShieldsSettings {
     static let disabledSitesKey = "browser.shields.disabledSites"
+    static let popupAllowlistKey = "browser.shields.popupAllowlist"
+    static let popupAllowlistDidChange = Notification.Name("opad.shields.popupAllowlistDidChange")
 
     /// Hosts the shield never filters: the user's own machines, LAN/tailnet services and sign-in providers.
     static func isExempt(_ host: String?) -> Bool {
@@ -60,6 +62,56 @@ enum ShieldsSettings {
         var sites = disabledSites(defaults)
         if on { sites.remove(site) } else { sites.insert(site) }
         defaults.set(sites.sorted(), forKey: disabledSitesKey)
+    }
+
+    /// Normalizes a domain or URL string into a bare lowercase hostname (`https://vm.tiktok.com/x` -> `vm.tiktok.com`).
+    static func normalizeHost(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return nil }
+        if s.contains("://") {
+            guard let host = URL(string: s)?.host?.lowercased(), !host.isEmpty else { return nil }
+            s = host
+        } else {
+            if s.hasPrefix("*.") { s = String(s.dropFirst(2)) }
+            if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+            if let query = s.firstIndex(of: "?") { s = String(s[..<query]) }
+            if let hash = s.firstIndex(of: "#") { s = String(s[..<hash]) }
+            if let colon = s.firstIndex(of: ":") { s = String(s[..<colon]) }
+        }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !s.isEmpty, s.count <= 253, s.contains(".") || s == "localhost" else { return nil }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-")
+        guard s.unicodeScalars.allSatisfy({ allowed.contains($0) }), !s.contains("..") else { return nil }
+        return s
+    }
+
+    /// User/agent-configured domains allowed to open popups/new tiles on user gesture.
+    static func popupAllowlist(_ defaults: UserDefaults = .standard) -> [String] {
+        let raw = defaults.stringArray(forKey: popupAllowlistKey) ?? []
+        return Array(Set(raw.compactMap(normalizeHost))).sorted()
+    }
+
+    @discardableResult
+    static func setPopupAllowlist(_ raw: [String], _ defaults: UserDefaults = .standard) -> [String] {
+        let clean = Array(Set(raw.compactMap(normalizeHost))).sorted()
+        defaults.set(clean, forKey: popupAllowlistKey)
+        NotificationCenter.default.post(name: popupAllowlistDidChange, object: nil)
+        return clean
+    }
+
+    @discardableResult
+    static func addPopupAllowedHost(_ raw: String, _ defaults: UserDefaults = .standard) -> [String]? {
+        guard let host = normalizeHost(raw) else { return nil }
+        var list = popupAllowlist(defaults)
+        if !list.contains(host) { list.append(host) }
+        return setPopupAllowlist(list, defaults)
+    }
+
+    @discardableResult
+    static func removePopupAllowedHost(_ raw: String, _ defaults: UserDefaults = .standard) -> [String] {
+        let target = normalizeHost(raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let list = popupAllowlist(defaults).filter { $0 != target }
+        return setPopupAllowlist(list, defaults)
     }
 }
 

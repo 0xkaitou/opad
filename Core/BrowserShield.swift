@@ -27,8 +27,20 @@ enum BrowserShield {
         "api.twitter.com", "facebook.com", "discord.com", "slack.com", "gitlab.com", "bitbucket.org",
     ]
 
+    /// Built-in destination domains allowed to open in a new tile on a user gesture even when opened via
+    /// scripted `window.open` (e.g. canvas/Wasm web apps). Users and agents can extend this via `popupAllowlist`.
+    static let defaultAllowedPopupHosts: [String] = [
+        "tiktok.com",
+    ]
+
     static func matches(_ host: String, _ domain: String) -> Bool {
         host == domain || host.hasSuffix("." + domain)
+    }
+
+    static func isAllowedPopupHost(_ host: String?, custom: [String] = []) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        if defaultAllowedPopupHosts.contains(where: { matches(host, $0) }) { return true }
+        return custom.contains(where: { matches(host, $0.lowercased()) })
     }
 
     static func isAdHost(_ host: String?) -> Bool {
@@ -74,7 +86,8 @@ enum BrowserShield {
     ///   - linkActivated: a real `<a target=_blank>` click. Only these may open a split; a scripted cross-site
     ///     `window.open` is blocked even right after a click (click-hijack overlays), and the tile offers it in a
     ///     "Popup blocked · Open" pill instead.
-    static func popup(url: URL?, opener: URL?, userGesture: Bool, linkActivated: Bool = false) -> Verdict {
+    static func popup(url: URL?, opener: URL?, userGesture: Bool, linkActivated: Bool = false,
+                      allowedHosts: [String] = [], openerExempt: Bool = false) -> Verdict {
         guard let url, url.absoluteString != "about:blank", !url.absoluteString.isEmpty else {
             // Sign-in popups open about:blank and navigate it from a click; a gesture-less blank window is a popunder.
             return userGesture ? .allow : .block(.noGesture)
@@ -83,6 +96,9 @@ enum BrowserShield {
         guard ["http", "https"].contains(scheme) else { return .block(.scheme) }
         if isPopupNetwork(url.host) { return .block(.adNetwork) }
         if isOAuth(url) { return .allow }
+        if userGesture && (openerExempt || isAllowedPopupHost(url.host, custom: allowedHosts) || isAllowedPopupHost(opener?.host, custom: allowedHosts)) {
+            return .allow
+        }
         if isAdHost(url.host) { return linkActivated ? .allow : .block(.adNetwork) }
         if linkActivated || sameSite(url.host, opener?.host) { return .allow }
         return .block(.scriptedPopup)
@@ -105,10 +121,14 @@ enum BrowserShield {
     /// The first real navigation of a popup that opened as `about:blank`. Sign-in buttons open a blank window and
     /// point it at the provider; popunders do the same with an ad. Only a sign-in provider or the opener's own site
     /// may load; anything else is a scripted popup the tile offers in its pill.
-    static func blankPopupTarget(url: URL?, opener: URL?) -> Verdict {
+    static func blankPopupTarget(url: URL?, opener: URL?, allowedHosts: [String] = [], openerExempt: Bool = false) -> Verdict {
         guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return .allow }
         if isPopupNetwork(url.host) { return .block(.adNetwork) }
-        if isOAuth(url) || sameSite(url.host, opener?.host) { return .allow }
+        if isOAuth(url) || sameSite(url.host, opener?.host) || openerExempt
+            || isAllowedPopupHost(url.host, custom: allowedHosts)
+            || isAllowedPopupHost(opener?.host, custom: allowedHosts) {
+            return .allow
+        }
         return .block(.scriptedPopup)
     }
 

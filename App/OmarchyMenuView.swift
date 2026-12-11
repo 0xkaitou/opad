@@ -564,6 +564,9 @@ struct OmarchyMenuView: View {
         case .openGUILauncher:
             wm.dismiss()
             wm.run("gui-app")
+        case .openLocalLinux:
+            wm.dismiss()
+            wm.run("local-linux")
         case let .openGameStream(preset):
             wm.dismiss()
             wm.openGameStream(preset: preset)
@@ -664,7 +667,7 @@ struct OmarchyMenuView: View {
             wm.dismiss()
             wm.notice = "Copied \(glyph)"
         case .toggleFollowFocus:
-            let next = !(wm.config.pointer?.followFocus ?? false)
+            let next = !PointerPreferences.effectiveFollowFocus(wm.config.pointer)
             wm.config.pointer = PointerPreferences(followFocus: next)
             try? wm.saveConfig()
             navigator.refresh(root: wm.buildOmarchyMenuRoot())

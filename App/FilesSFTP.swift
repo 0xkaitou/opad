@@ -13,6 +13,20 @@ import NIOCore
     /// The login folder, where the host opens.
     private(set) var home: String?
 
+    /// True when this SFTP backend (or a live Terminal session on the same host) is actively connected.
+    var isConnected: Bool {
+        if let sftp, sftp.isActive { return true }
+        if let ownedSSH, ownedSSH.isConnected { return true }
+        if let wm {
+            for space in [wm.remote, wm.displays?.peer(of: wm)?.remote].compactMap({ $0 }) {
+                if space.sessions.values.contains(where: { $0.host?.id == host.id && $0.connected }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     init(host: Host, wm: WindowManager) {
         self.host = host
         self.wm = wm

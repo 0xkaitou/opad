@@ -67,6 +67,7 @@ struct TileContext: Equatable {
             refreshUserIcons()
             noteTerminalArrowProgress()
             dictation.engineConfig = config.dictation
+            clipboardSync.config = config.clipboardSync ?? ClipboardSyncConfig()
             control.config = config.control ?? ControlConfig()
             fileServer.config = config.fileServer ?? FileServerConfig()
             displays?.configChanged(self)
@@ -159,6 +160,7 @@ struct TileContext: Equatable {
     let tileResponders = TileResponders()
     let lock = LockController()
     let dictation = VoiceDictationController()
+    let clipboardSync = ClipboardSyncController()
     let fileServer = FileServerController()
     let control = ControlController()
     let clipboard = ClipboardHistoryStore.shared
@@ -255,6 +257,9 @@ struct TileContext: Equatable {
         if let name = UserDefaults.standard.string(forKey: "theme.id") { desk.theme = name }
         remote.wm = self
         notifications.isFullscreen = { [weak self] in self?.desk.current.isFullscreen == true && self?.desk.scratchpad?.visible != true }
+        clipboardSync.history = ClipboardHistoryStore.shared
+        clipboardSync.notify = { [weak self] message, kind in self?.notifications.post(title: message, kind: kind) }
+        clipboardSync.config = seed.clipboardSync ?? ClipboardSyncConfig()
         control.wm = self
         control.config = seed.control ?? ControlConfig()
         ShellSight.shared.attach(self)
@@ -728,6 +733,7 @@ struct TileContext: Equatable {
     /// The config file's bytes as this shell last read or wrote them. A file that differs was written by someone
     /// else (the file server, the Files app) and is not overwritten unseen.
     private var configDiskBytes: Data?
+
 
     func saveConfig() throws {
         let disk = try? Data(contentsOf: configFile)
@@ -1338,6 +1344,8 @@ struct TileContext: Equatable {
             }
             return
         }
+        if action == "clipboard-push" { dismiss(); clipboardSync.pushNow(); return }
+        if action == "clipboard-pull" { dismiss(); clipboardSync.pullNow(); return }
         if action == "voice-dictation" { dictation.toggle(source: hardware ? "hardware-chord" : "waybar-or-menu"); return }
         if action == "tailnet-connect" {
             dismiss()
@@ -1432,6 +1440,8 @@ struct TileContext: Equatable {
         case BarSettings.toggleAction: setBarHidden(!barHidden)
         case "gui-app":
             if panel == "Linux GUI app" { dismiss() } else { preview = nil; panel = "Linux GUI app" }
+        case "local-linux":
+            if panel == LocalLinuxCompanion.panelName { dismiss() } else { preview = nil; panel = LocalLinuxCompanion.panelName }
         case "game-stream":
             openGameStream(preset: .custom)
         case "game-stream-steam":

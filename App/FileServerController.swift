@@ -1,11 +1,12 @@
+import Combine
 import Foundation
 import Network
 
 /// Opt-in HTTP/WebDAV listener over Documents plus user-picked folders (security-scoped bookmarks).
-@MainActor final class FileServerController {
-    var config = FileServerConfig() { didSet { if config != oldValue { restart() } } }
-    private(set) var isReady = false
-    private(set) var lastError: String?
+@MainActor final class FileServerController: ObservableObject {
+    @Published var config = FileServerConfig() { didSet { if config != oldValue { restart() } } }
+    @Published private(set) var isReady = false
+    @Published private(set) var lastError: String?
     /// A PUT of Documents/omarchy-pad.json with a JSON object body was written: the shell reloads its config now.
     var onConfigPut: (@MainActor () -> Void)?
     /// A PNG was written into Documents/icons/.
@@ -44,15 +45,55 @@ import Network
         return "port \(config.listenPort)"
     }
 
+    var statusText: String {
+        if !config.isEnabled { return "off" }
+        if let e = lastError { return e }
+        return "port \(config.listenPort)"
+    }
+
+    var displayIP: String {
+        if let bind = config.bindAddress, !bind.isEmpty { return bind }
+        return AgentPairing.detectLocalAddresses().preferredDisplayIP
+    }
+
+    var mountGuide: FileServerMountInfo.MountGuide {
+        FileServerMountInfo.mountGuide(ip: displayIP, port: config.listenPort)
+    }
+
+    /// Toggles the built-in WebDAV server on/off, auto-generating a local token if needed (never logged).
+    func setEnabled(_ enabled: Bool, wm: WindowManager) throws {
+        var cfg = wm.config.fileServer ?? FileServerConfig()
+        cfg.enabled = enabled
+        if enabled && (cfg.token ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cfg.token = FileServerMountInfo.generateToken()
+        }
+        wm.config.fileServer = cfg
+        try wm.saveConfig()
+        config = cfg
+    }
+
+    /// Rotates the local WebDAV token and restarts the listener cleanly (never logged).
+    func regenerateToken(wm: WindowManager) throws {
+        var cfg = wm.config.fileServer ?? FileServerConfig()
+        cfg.token = FileServerMountInfo.generateToken()
+        wm.config.fileServer = cfg
+        try wm.saveConfig()
+        config = cfg
+    }
+
     private func restart() {
         listener?.cancel(); listener = nil; isReady = false
         guard config.isEnabled else { return }
         do {
             let params = NWParameters.tcp
+            let port = NWEndpoint.Port(rawValue: config.listenPort)!
+            let l: NWListener
             if let bind = config.bindAddress, !bind.isEmpty, let ip = IPv4Address(bind) {
-                params.requiredLocalEndpoint = .hostPort(host: .ipv4(ip), port: NWEndpoint.Port(rawValue: config.listenPort)!)
+                params.requiredLocalEndpoint = .hostPort(host: .ipv4(ip), port: port)
+                l = try NWListener(using: params)
+            } else {
+                l = try NWListener(using: params, on: port)
             }
-            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: config.listenPort)!)
             l.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
                     switch state {
@@ -87,6 +128,7 @@ import Network
     nonisolated private static func serve(_ c: NWConnection, router: FileServerRouter, queue: DispatchQueue) {
         c.start(queue: queue)
         var buffer = Data()
+        var sentContinue = false
         func finish(_ response: HTTPResponse, head: Bool = false) {
             c.send(content: response.serialized(head: head), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
         }
@@ -96,7 +138,12 @@ import Network
                 switch HTTPRequest.parse(buffer) {
                 case .invalid: finish(.json(400, ["error": "bad request"]))
                 case .request(let req, _): finish(router.handle(req), head: req.method == "HEAD")
-                case .need: if done || error != nil { c.cancel() } else { read() }
+                case .need:
+                    if !sentContinue && HTTPRequest.expectsContinue(buffer) {
+                        sentContinue = true
+                        c.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+                    }
+                    if done || error != nil { c.cancel() } else { read() }
                 }
             }
         }

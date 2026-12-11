@@ -121,10 +121,13 @@ final class FirstRunEdgeCaseTests: XCTestCase {
 
     func testInvalidServiceURLsDisableFeaturesInsteadOfCrashing() {
         for raw in ["", "   ", "not a url", "ftp://host", "http://", "//nohost", "javascript:alert(1)"] {
+            XCTAssertNil(ClipboardSyncConfig(enabled: true, endpointURL: raw).endpoint, raw)
+            XCTAssertFalse(ClipboardSyncConfig(enabled: true, endpointURL: raw).isEnabled, raw)
             XCTAssertNil(HTTPBaseURL.parse(raw), raw)
             XCTAssertNil(DictationEngineConfig(engine: "http", endpointURL: raw).endpoint, raw)
         }
         XCTAssertEqual(HTTPBaseURL.parse(" http://127.0.0.1:8080 ")?.port, 8080)
+        XCTAssertFalse(ClipboardSyncConfig().isEnabled)
     }
 
     func testDictationWithoutEndpointUsesOnDeviceSpeech() {
@@ -172,6 +175,7 @@ final class FirstRunEdgeCaseTests: XCTestCase {
         XCTAssertFalse(FirstRunAdvice.hostless(config))
         XCTAssertTrue(FirstRunAdvice.needsHost(for: "btop").contains("btop"))
         XCTAssertTrue(FirstRunAdvice.needsHost(for: "btop").contains("host"))
+        XCTAssertTrue(FirstRunAdvice.clipboardNotConfigured.contains("Universal Clipboard"))
     }
 
     func testRootIconsMatchUpstreamAndHostlessSystemSkipsConfirm() {

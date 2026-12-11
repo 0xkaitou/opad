@@ -5,11 +5,44 @@ import CoreGraphics
 final class BatchBR2FixTests: XCTestCase {
     // MARK: P0-4: a local copy pending beats the peer's clip
 
+    func testARemoteClipNeverLandsOverALocalCopyStillPending() {
+        var state = ClipSyncState()
+        let old = ClipPayload(kind: .text, data: Data("old".utf8), at: 1_000)
+        state.note(old)
+        // The user copies "mine"; before it goes out, the peer has a newer "theirs".
+        let mine = ClipPayload(kind: .text, data: Data("mine".utf8), at: 2_000)
+        let theirs = ClipPayload(kind: .text, data: Data("theirs".utf8), at: 3_000)
+        let localPending = state.shouldSend(mine)
+        XCTAssertTrue(localPending)
+        XCTAssertTrue(state.shouldApply(theirs), "on its own the peer's clip is newer")
+        let race = ClipboardPollRace.after(startCount: 7, nowCount: 7, localPending: localPending)
+        XCTAssertFalse(race.applyRemote, "the local copy wins and is sent; the peer's clip is not written over it")
+        // Once it went out, the next poll may take a newer peer clip again.
+        state.note(mine)
+        XCTAssertFalse(state.shouldSend(mine))
+        XCTAssertTrue(ClipboardPollRace.after(startCount: 7, nowCount: 7, localPending: false).applyRemote)
+    }
 
+    func testACopyMadeMidPollStillWins() {
+        XCTAssertFalse(ClipboardPollRace.after(startCount: 7, nowCount: 8).applyRemote)
+        XCTAssertTrue(ClipboardPollRace.after(startCount: 7, nowCount: 7).applyRemote)
+    }
 
     // MARK: P0-5: a manual pull is never dropped and never bypasses the guard
 
+    func testAManualActionDuringAPollIsQueuedNotDropped() {
+        XCTAssertEqual(ClipboardPollRace.admit(busy: false, manual: true), .run)
+        XCTAssertEqual(ClipboardPollRace.admit(busy: false, manual: false), .run)
+        XCTAssertEqual(ClipboardPollRace.admit(busy: true, manual: true), .queue, "a pull right after a copy runs after the poll")
+        XCTAssertEqual(ClipboardPollRace.admit(busy: true, manual: false), .skip, "an automatic poll just waits for the next tick")
+    }
 
+    func testTheControllerHasNoManualBypass() throws {
+        let source = try String(contentsOf: Self.repo.appendingPathComponent("App/ClipboardSyncController.swift"), encoding: .utf8)
+        XCTAssertFalse(source.contains("|| manual"), "a manual pull goes through the same pending-copy guard")
+        XCTAssertTrue(source.contains("race.applyRemote"))
+        XCTAssertTrue(source.contains("queuedManual"))
+    }
 
     // MARK: P0-6: the edge pull steps aside for selection, long-press and sideways scroll
 

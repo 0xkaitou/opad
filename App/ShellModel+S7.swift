@@ -233,7 +233,7 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             waybarImportEnabled: activeHost?.waybarImport ?? false,
             scratchpadVisible: desk.scratchpad?.visible == true,
             monocleActive: desk.scratchpad?.visible == true ? (desk.scratchpad?.monocle == true) : desk.current.monocle,
-            followFocus: config.pointer?.followFocus ?? false,
+            followFocus: PointerPreferences.effectiveFollowFocus(config.pointer),
             graveAsEscape: graveAsEscape,
             doNotDisturb: notifications.doNotDisturb,
             currentLayout: desk.current.mode,

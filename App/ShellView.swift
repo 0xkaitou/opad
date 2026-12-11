@@ -93,7 +93,8 @@ struct ShellView: View {
                                 TileView(wm: wm, tile: place.tile, focused: place.focused,
                                          contentOpacity: place.scratch ? 1 : wm.windowOpacity.opacity(for: place.tile.kind, focused: place.focused, floating: place.z > 0),
                                          header: place.visible && wm.showsHeaders && !place.monocle && !isFullscreen && place.z == 0,
-                                         shown: place.visible)
+                                         shown: place.visible,
+                                         zOrder: place.z)
                                     .transaction { $0.animation = nil }
                                     .frame(width: place.frame.width, height: place.frame.height)
                                     // Floating windows (z > 0) carry hyprland's shadow: range 16, rgba(0,0,0,.21).
@@ -543,6 +544,16 @@ private struct ShellPanelLayer: View {
                         .frame(width: size.width, height: barBottom ? size.height : nil, alignment: barBottom ? .bottomLeading : .topLeading)
                         .id(panel).transition(BarPanelTransition(anchor: UnitPoint(x: anchorX, y: barBottom ? 1 : 0)))
                     }
+                } else if panel == LocalLinuxCompanion.panelName {
+                    LocalLinuxSheet(wm: wm)
+                        .frame(width: size.width, height: size.height)
+                        .id(panel)
+                        .transition(StockLayerTransition())
+                } else if panel == FileServerMountInfo.panelName {
+                    WebDAVMountSheet(wm: wm)
+                        .frame(width: size.width, height: size.height)
+                        .id(panel)
+                        .transition(StockLayerTransition())
                 } else if let guideKind = SetupSettingsGuide(panelName: panel) {
                     SetupSettingsGuideView(wm: wm, kind: guideKind)
                         .frame(width: size.width, height: size.height)
@@ -670,6 +681,10 @@ struct Waybar: View {
             HStack(spacing:CGFloat(BarWorkspaces.spacing)) {
                 ForEach(slotIds,id:\.self) { index in workspaceCell(index) }
             }.padding(.trailing,CGFloat(BarWorkspaces.trailingGap))
+            .onChange(of: slotIds) { _, visible in
+                let keep = Set(visible)
+                wm.workspaceHover.anchorFrames = wm.workspaceHover.anchorFrames.filter { keep.contains($0.key) }
+            }
             .gesture(BarScrollWheel { delta in
                 let steps = wheel.add(delta)
                 if steps != 0, let target = BarWorkspaces.scrollTarget(slots: slotIds, active: wm.desk.active, steps: steps) { wm.run("ws\(target+1)") }
@@ -777,7 +792,13 @@ struct Waybar: View {
             }.opacity(BarWorkspaces.opacity(occupied: occupied, active: active))
             .frame(width:CGFloat(BarWorkspaces.cell),height:ShellGeometry.waybarHeight).contentShape(Rectangle())
         }.buttonStyle(BarInstantPressStyle())
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { wm.workspaceHover.anchorFrames[index] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+            if WorkspacePreviewAnchor.isValid(rect) {
+                wm.workspaceHover.anchorFrames[index] = rect
+            } else {
+                wm.workspaceHover.anchorFrames.removeValue(forKey: index)
+            }
+        }
         .onHover { hovering in
             if hovering {
                 wm.workspaceHover.pointerEnteredPill(index, occupied: occupied, enabled: wm.workspacePreviewEnabled)
@@ -885,6 +906,12 @@ struct Waybar: View {
             }
             
             .accessibilityLabel("Tile actions").accessibilityIdentifier("waybar-tile-actions").accessibilityValue(contextDescription)
+            if wm.config.clipboardSync?.isEnabled == true {
+                Button { wm.run("clipboard-push") } label: {
+                    BarIcon(glyph: BarGlyph.clipboardPush, color: t.fgMuted)
+                }
+                .accessibilityLabel("Push universal clipboard").accessibilityIdentifier("waybar-clipboard-push")
+            }
             Button { wm.run("toggle-dnd") } label: {
                 BarIcon(glyph: BarGlyph.bellOff, color: notifications.doNotDisturb ? t.fg : t.fgMuted)
             }
@@ -1002,7 +1029,7 @@ struct Waybar: View {
     }
 
     func toggle() { setAwake(!awake) }
-    private func setAwake(_ enabled: Bool) {
+    func setAwake(_ enabled: Bool) {
         awake = enabled
         explicitAwake = enabled
         UserDefaults.standard.set(enabled, forKey: Self.awakeKey)

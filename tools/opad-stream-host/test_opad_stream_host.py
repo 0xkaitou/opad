@@ -225,6 +225,7 @@ class TestOPS1Protocol(unittest.TestCase):
         self.assertIn("/dev/stdout", cmd)
 
         with mock.patch.object(mod, "detect_gsr_monitor", return_value="HDMI-A-1"), \
+             mock.patch.object(mod, "is_steam_game_running", return_value=False), \
              mock.patch.object(mod.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"):
             steam_live = mod.build_app_launcher_command("steam", 1920, 1200, 120, headless=False)
             steam_headless = mod.build_app_launcher_command("steam", 1920, 1200, 120, headless=True)
@@ -244,6 +245,82 @@ class TestOPS1Protocol(unittest.TestCase):
                 ps_output="reaper SteamLaunch AppId=2767030 -- proton run\n",
             )
         )
+
+    def test_hyprland_app_isolator_selects_empty_ws_and_prefers_game_window(self):
+        iso = mod.HyprlandAppIsolator("steam", 1920, 1200, 120)
+        iso.hypr_available = True
+        iso.prev_ws = 1
+        with mock.patch.object(iso, "_hypr_json", return_value=[{"id": 1, "windows": 2}, {"id": 9, "windows": 1}]):
+            self.assertEqual(iso._pick_empty_workspace(), 10)
+
+        clients = [
+            {"workspace": {"id": 1}, "class": "steam", "title": "Steam Big Picture Mode", "fullscreen": 0, "address": "0x1"},
+            {"workspace": {"id": 9}, "class": "steam_app_2767030", "title": "Marvel Rivals", "fullscreen": 0, "address": "0x2"},
+        ]
+        target = iso._find_target_client(clients)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["address"], "0x2")
+        self.assertTrue(iso._has_active_steam_game(clients))
+
+        # Without a game, prefers Steam Big Picture Mode
+        bp_only = [
+            {"workspace": {"id": 1}, "class": "steam", "title": "Steam", "fullscreen": 0, "address": "0x3"},
+            {"workspace": {"id": 1}, "class": "steam", "title": "Steam Big Picture Mode", "fullscreen": 0, "address": "0x4"},
+        ]
+        self.assertEqual(iso._find_target_client(bp_only)["address"], "0x4")
+        self.assertFalse(iso._has_active_steam_game(bp_only))
+
+    def test_hyprland_isolator_dispatch_fallback_trap_and_teardown(self):
+        iso = mod.HyprlandAppIsolator("steam", 1920, 1200, 120)
+        iso.hypr_available = True
+        iso.prev_ws = 1
+        iso.isolated_ws = 9
+
+        # 1. Lua dispatch succeeds -> no classic fallback needed
+        calls = []
+        def fake_run_lua(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="ok\n")
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run_lua):
+            self.assertTrue(iso._focus_workspace(9))
+        self.assertEqual(calls, [["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"9\" })"]])
+
+        # 2. Lua dispatch errors -> automatically falls back to classic hyprctl syntax
+        calls.clear()
+        def fake_run_fallback(cmd, **kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return mock.Mock(returncode=0, stdout="error: unknown lua dispatcher\n")
+            return mock.Mock(returncode=0, stdout="ok\n")
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run_fallback):
+            self.assertTrue(iso._focus_workspace(9))
+        self.assertEqual(calls[1], ["hyprctl", "dispatch", "workspace", "9"])
+
+        # 3. maintain_once traps newly spawned steam_app_* game onto isolated_ws and forces fullscreen
+        trapped_calls = []
+        game_client = {"workspace": {"id": 2}, "class": "steam_app_2767030", "title": "Game", "fullscreen": 0, "address": "0xabc"}
+        with mock.patch.object(iso, "_hypr_json", return_value=[game_client]), \
+             mock.patch.object(iso, "_move_window_to_ws", side_effect=lambda a, w: trapped_calls.append(("move", a, w)) or True), \
+             mock.patch.object(iso, "_focus_workspace", side_effect=lambda w: trapped_calls.append(("ws", w)) or True), \
+             mock.patch.object(iso, "_focus_window", side_effect=lambda a: trapped_calls.append(("focus", a)) or True), \
+             mock.patch.object(iso, "_set_fullscreen_edge_to_edge", side_effect=lambda a: trapped_calls.append(("fs", a)) or True), \
+             mock.patch.object(mod.time, "sleep"):
+            iso.maintain_once()
+        self.assertIn(("move", "0xabc", 9), trapped_calls)
+        self.assertIn(("fs", "0xabc"), trapped_calls)
+
+        # 4. teardown runs graceful steam -shutdown and restores prev_ws (1)
+        teardown_cmds = []
+        restored_ws = []
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/steam"), \
+             mock.patch.object(mod.subprocess, "run", side_effect=lambda cmd, **kw: teardown_cmds.append(cmd) or mock.Mock(returncode=0)), \
+             mock.patch.object(iso, "_is_steam_running", return_value=False), \
+             mock.patch.object(iso, "_focus_workspace", side_effect=lambda w: restored_ws.append(w) or True):
+            iso.teardown()
+        self.assertIn(["steam", "-shutdown"], teardown_cmds)
+        self.assertEqual(restored_ws, [1])
 
 
 if __name__ == "__main__":

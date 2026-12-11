@@ -93,4 +93,11 @@ final class BatchBR3FixTests: XCTestCase {
 
     // MARK: P2: a queued pull never replaces a queued push
 
+    func testQueuedManualActionsAreAllKept() {
+        var queue: [String] = []
+        queue = ClipboardPollRace.queued(queue, adding: "push")
+        queue = ClipboardPollRace.queued(queue, adding: "pull")
+        queue = ClipboardPollRace.queued(queue, adding: "push")
+        XCTAssertEqual(queue, ["push", "pull"])
+    }
 }

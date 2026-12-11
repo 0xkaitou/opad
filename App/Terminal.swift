@@ -1172,7 +1172,9 @@ final class ShellTerminalView: TerminalView {
         )
         renderSetupTUI()
         startSetupAnimationTimerIfNeeded()
-        if let rawGuide = ProcessInfo.processInfo.environment["OPAD_PREVIEW_SETUP_GUIDE"],
+        if ProcessInfo.processInfo.environment["OPAD_PREVIEW_LOCAL_LINUX"] == "1" {
+            wm.panel = LocalLinuxCompanion.panelName
+        } else if let rawGuide = ProcessInfo.processInfo.environment["OPAD_PREVIEW_SETUP_GUIDE"],
            let guide = SetupSettingsGuide(rawValue: rawGuide) {
             wm.panel = guide.panelName
         } else if !setupTUIReturnsToSSH {
@@ -1225,6 +1227,7 @@ final class ShellTerminalView: TerminalView {
 
     func rerenderSetupTUIIfActive(theme: Theme) {
         guard setupTUIActive else { return }
+        let previousTheme = setupTUIState.themeName
         setupTUIState.themeName = theme.name
         setupTUIState.shaderPalette = SetupShaderPalette(palette: theme.palette)
         if let wm = setupWM {
@@ -1232,6 +1235,12 @@ final class ShellTerminalView: TerminalView {
             let next = SetupTUIPermissions.snapshot(wm: wm)
             setupTUIState.autoAdvance(from: prev, to: next)
             setupTUIState.syncProgress(from: prev.grantedPermissionsCount, animated: StockMotion.enabled)
+        }
+        if !previousTheme.isEmpty && previousTheme != theme.name {
+            let themeLog = "Theme -> \(theme.name)"
+            if setupTUIState.activityLog.last != themeLog {
+                setupTUIState.log(themeLog)
+            }
         }
         renderSetupTUI()
     }
@@ -1443,7 +1452,7 @@ final class ShellTerminalView: TerminalView {
         server.onRequest = { [weak self] resolved in
             guard let self, self.setupTUIActive, self.setupTUIState.pairing != nil else { return }
             self.setupTUIState.pairing?.pending = resolved
-            self.setupTUIState.log("Pairing request: \(resolved.username)@\(resolved.name) (\(resolved.hostname)) — Accept? [Y/n]")
+            self.setupTUIState.log("Pairing request: \(AgentPairing.acceptPromptSummary(for: resolved)) — Accept? [Y/n]")
             self.renderSetupTUI()
         }
         server.onTimeout = { [weak self] in
@@ -1465,26 +1474,36 @@ final class ShellTerminalView: TerminalView {
             renderSetupTUI()
             return
         }
-        let pairedHost = Host(
-            name: resolved.name,
-            hostname: resolved.hostname,
-            username: resolved.username,
-            port: resolved.port == 22 ? nil : resolved.port,
-            viaTailscale: (resolved.viaTailscale && TailscaleBuildSupport.isCompiledIn) ? true : nil
-        )
         do {
-            try server.storeKey(for: pairedHost)
-            var hosts = wm.config.hosts ?? []
-            hosts.removeAll { $0.id == pairedHost.id }
-            hosts.insert(pairedHost, at: 0)
-            wm.config.hosts = hosts
+            if !resolved.isClipboardOnly {
+                let pairedHost = Host(
+                    name: resolved.name,
+                    hostname: resolved.hostname,
+                    username: resolved.username,
+                    port: resolved.port == 22 ? nil : resolved.port,
+                    viaTailscale: (resolved.viaTailscale && TailscaleBuildSupport.isCompiledIn) ? true : nil
+                )
+                try server.storeKey(for: pairedHost)
+                var hosts = wm.config.hosts ?? []
+                hosts.removeAll { $0.id == pairedHost.id }
+                hosts.insert(pairedHost, at: 0)
+                wm.config.hosts = hosts
+            }
+            if let clip = resolved.clipboard {
+                var clipCfg = wm.config.clipboardSync ?? ClipboardSyncConfig()
+                clipCfg.enabled = true
+                clipCfg.endpointURL = clip.url
+                clipCfg.token = clip.token
+                wm.config.clipboardSync = clipCfg
+            }
             try wm.saveConfig()
             stopPairingServer()
             setupTUIState.pairing = nil
             setupTUIState.status = SetupTUIPermissions.snapshot(wm: wm)
-            setupTUIState.log("Paired with \(resolved.username)@\(resolved.name) (Ed25519 key installed)! Press ↵ to connect.")
+            let summary = AgentPairing.pairedConfirmationSummary(for: resolved)
+            setupTUIState.log(resolved.isClipboardOnly ? summary : "\(summary)! Press ↵ to connect.")
         } catch {
-            setupTUIState.log("Could not save paired host: \(error.localizedDescription)")
+            setupTUIState.log("Could not save pairing: \(error.localizedDescription)")
         }
         renderSetupTUI()
     }
@@ -1515,9 +1534,15 @@ final class ShellTerminalView: TerminalView {
                 setupTUIState.log("Backtick ` -> Esc: \(wm.graveAsEscape ? "ON" : "OFF")")
                 renderSetupTUI()
             }
+        case "clipboard", "clip":
+            activateSetupTUIItem(.universalClipboard)
         case "keys", "?":
             setupWM?.run("Keybindings")
             setupTUIState.log("Opened Keybindings")
+            renderSetupTUI()
+        case "webdav", "mount":
+            setupWM?.panel = FileServerMountInfo.panelName
+            setupTUIState.log("Opened Share iPad Files (WebDAV) mount guide")
             renderSetupTUI()
         case "settings", "o":
             SetupTUIPermissions.openSystemSettings(state: &setupTUIState)
@@ -1574,6 +1599,18 @@ final class ShellTerminalView: TerminalView {
                 self.startAgentPairing()
             case .openGuide(let guide):
                 wm.panel = guide.panelName
+                self.renderSetupTUI()
+            case .openLocalLinux:
+                wm.panel = LocalLinuxCompanion.panelName
+                self.renderSetupTUI()
+            case .openWebDAVMount:
+                wm.panel = FileServerMountInfo.panelName
+                self.renderSetupTUI()
+            case .openThemePicker:
+                wm.run("Themes")
+                self.renderSetupTUI()
+            case .openSettings:
+                wm.run("Settings / Hosts")
                 self.renderSetupTUI()
             }
         }

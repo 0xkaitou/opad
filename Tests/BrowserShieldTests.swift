@@ -80,6 +80,41 @@ final class BrowserShieldTests: XCTestCase {
         XCTAssertEqual(BrowserShield.blankPopupTarget(url: URL(string: "about:blank"), opener: page), .allow)
     }
 
+    func testTikTokAndCustomPopupAllowlist() {
+        let tiktok = URL(string: "https://www.tiktok.com/@creator/video/123456")
+        let tiktokShort = URL(string: "https://vm.tiktok.com/ZM12345/")
+        // Built-in TikTok allowlist opens on a user gesture, still blocks background popunders.
+        XCTAssertEqual(BrowserShield.popup(url: tiktok, opener: page, userGesture: true), .allow)
+        XCTAssertEqual(BrowserShield.popup(url: tiktokShort, opener: page, userGesture: true), .allow)
+        XCTAssertEqual(BrowserShield.popup(url: tiktok, opener: page, userGesture: false), .block(.scriptedPopup))
+
+        // Custom allowlist allows target or opener domains on user gesture, never popup ad networks.
+        let custom = ["instagram.com", "reddit.com"]
+        let ig = URL(string: "https://www.instagram.com/reel/abc/")
+        XCTAssertEqual(BrowserShield.popup(url: ig, opener: page, userGesture: true), .block(.scriptedPopup))
+        XCTAssertEqual(BrowserShield.popup(url: ig, opener: page, userGesture: true, allowedHosts: custom), .allow)
+        XCTAssertEqual(BrowserShield.popup(url: ig, opener: page, userGesture: false, allowedHosts: custom), .block(.scriptedPopup))
+        XCTAssertEqual(BrowserShield.popup(url: URL(string: "https://popads.net/x"), opener: page, userGesture: true, allowedHosts: ["popads.net"]), .block(.adNetwork))
+
+        // Exempt (local/tailnet) openers allow normal web links on user gesture, still block popup ad networks.
+        let tailnet = URL(string: "https://messages.tail56d7f9.ts.net/")
+        XCTAssertEqual(BrowserShield.popup(url: ig, opener: tailnet, userGesture: true, openerExempt: true), .allow)
+        XCTAssertEqual(BrowserShield.popup(url: ig, opener: tailnet, userGesture: false, openerExempt: true), .block(.scriptedPopup))
+        XCTAssertEqual(BrowserShield.popup(url: URL(string: "https://popads.net/x"), opener: tailnet, userGesture: true, openerExempt: true), .block(.adNetwork))
+
+        // Normalization & UserDefaults persistence for ShieldsSettings.popupAllowlist.
+        let suite = UserDefaults(suiteName: "popup-allowlist-\(UUID())")!
+        XCTAssertEqual(ShieldsSettings.normalizeHost("https://VM.TikTok.com/abc?x=1"), "vm.tiktok.com")
+        XCTAssertEqual(ShieldsSettings.normalizeHost("*.Reddit.com"), "reddit.com")
+        XCTAssertNil(ShieldsSettings.normalizeHost("not a host"))
+        XCTAssertNil(ShieldsSettings.normalizeHost("   "))
+        let saved = ShieldsSettings.setPopupAllowlist(["https://Instagram.com/reel/1", "reddit.com", "instagram.com"], suite)
+        XCTAssertEqual(saved, ["instagram.com", "reddit.com"])
+        XCTAssertEqual(ShieldsSettings.popupAllowlist(suite), ["instagram.com", "reddit.com"])
+        XCTAssertEqual(ShieldsSettings.addPopupAllowedHost("youtube.com", suite), ["instagram.com", "reddit.com", "youtube.com"])
+        XCTAssertEqual(ShieldsSettings.removePopupAllowedHost("reddit.com", suite), ["instagram.com", "youtube.com"])
+    }
+
     func testTypedRequestMatchesWebKitNormalization() {
         XCTAssertTrue(BrowserShield.sameRequest(URL(string: "https://github.com/"), URL(string: "https://github.com")))
         XCTAssertTrue(BrowserShield.sameRequest(URL(string: "https://example.com/a/b"), URL(string: "HTTPS://Example.COM/a/./b")))

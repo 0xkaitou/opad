@@ -426,3 +426,150 @@ struct FilesColumnLayout: Equatable {
         width = max(1, min(Self.preferred, share))
     }
 }
+
+
+// MARK: - Universal Multi-Device Sidebar & Cross-Device Transfers
+
+/// Pure model for Folio's unified Universal File Explorer sidebar:
+/// - **This iPad**: Documents, Notes, Photos (Camera Roll), Shared, Recents, Trash, and bookmarked folders
+/// - **Pinned**: user-pinned folders (when any exist)
+/// - **Devices**: every paired SSH host over native SFTP (including Local Linux 127.0.0.1) with live status
+enum UniversalFilesSidebar {
+    static let devicesEmptyHint = "Pair any Mac/Linux/PC in /setup to browse over SFTP"
+
+    enum Section: String, CaseIterable, Equatable, Sendable {
+        case thisIPad = "This iPad"
+        case pinned = "Pinned"
+        case devices = "Devices"
+    }
+
+    enum DeviceKind: String, Equatable, Sendable {
+        case localLinux
+        case sshHost
+    }
+
+    enum ConnectionState: String, Equatable, Sendable {
+        case idle
+        case connecting
+        case connected
+    }
+
+    enum Target: Equatable, Sendable {
+        case place(FilePlace)
+        case host(String)
+        case addFolder
+    }
+
+    struct Item: Equatable, Sendable {
+        let section: Section
+        let title: String
+        let subtitle: String?
+        let badge: String?
+        let deviceKind: DeviceKind?
+        let connectionState: ConnectionState
+        let target: Target
+
+        var isConnected: Bool { connectionState == .connected }
+        var isLocalLinux: Bool { deviceKind == .localLinux }
+    }
+
+    static func deviceKind(for host: Host) -> DeviceKind {
+        LocalLinuxCompanion.isLocalhostAddress(host.hostname) ? .localLinux : .sshHost
+    }
+
+    static func deviceBadge(kind: DeviceKind, state: ConnectionState) -> String {
+        switch state {
+        case .connected:  return "LIVE"
+        case .connecting: return "…"
+        case .idle:       return kind == .localLinux ? "LOCAL" : "SFTP"
+        }
+    }
+
+    static func build(
+        documentsPath: String,
+        notesPath: String,
+        sharedPath: String,
+        mountedFolders: [(name: String, path: String)],
+        pins: [FileLocation],
+        hosts: [Host],
+        connectedHostIDs: Set<String> = [],
+        connectingHostIDs: Set<String> = []
+    ) -> [Item] {
+        var out: [Item] = [
+            Item(section: .thisIPad, title: "Documents", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.folder(FileLocation(root: documentsPath)))),
+            Item(section: .thisIPad, title: "Notes", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.folder(FileLocation(root: documentsPath, path: notesPath)))),
+            Item(section: .thisIPad, title: "Photos", subtitle: "Camera Roll", badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.folder(PhotosVirtualPath.defaultLocation()))),
+            Item(section: .thisIPad, title: "Shared", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.folder(FileLocation(root: documentsPath, path: sharedPath)))),
+            Item(section: .thisIPad, title: "Recents", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.recents)),
+            Item(section: .thisIPad, title: "Trash", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                 target: .place(.trash)),
+        ]
+        for folder in mountedFolders {
+            out.append(Item(section: .thisIPad, title: folder.name, subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                            target: .place(.folder(FileLocation(root: folder.path)))))
+        }
+        out.append(Item(section: .thisIPad, title: "Add Folder", subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                        target: .addFolder))
+
+        for pin in pins {
+            let hostName = pin.host.flatMap { id in hosts.first { $0.id == id }?.name }
+            let label = hostName.map { "\(pin.name) · \($0)" } ?? pin.name
+            out.append(Item(section: .pinned, title: label, subtitle: nil, badge: nil, deviceKind: nil, connectionState: .idle,
+                            target: .place(.folder(pin))))
+        }
+
+        for host in hosts {
+            let kind = deviceKind(for: host)
+            let state: ConnectionState
+            if connectedHostIDs.contains(host.id) {
+                state = .connected
+            } else if connectingHostIDs.contains(host.id) {
+                state = .connecting
+            } else {
+                state = .idle
+            }
+            let subtitle = kind == .localLinux ? "127.0.0.1:\(host.port ?? 2222)" : host.hostname
+            out.append(Item(
+                section: .devices,
+                title: host.name,
+                subtitle: subtitle,
+                badge: deviceBadge(kind: kind, state: state),
+                deviceKind: kind,
+                connectionState: state,
+                target: .host(host.id)
+            ))
+        }
+        return out
+    }
+}
+
+/// Pure destination planner for 1-tap cross-device transfers between This iPad and paired SSH computers.
+enum UniversalFilesTransferPlan {
+    /// Destination on This iPad when downloading from a paired SSH host:
+    /// prefers an open local split pane's folder, otherwise iPad Documents.
+    static func localDownloadDirectory(documentsPath: String, otherPaneLocation: FileLocation?) -> String {
+        if let loc = otherPaneLocation, !loc.isRemote, !PhotosVirtualPath.isPhotos(loc) {
+            return loc.path
+        }
+        return FilePath.normalized(documentsPath)
+    }
+
+    /// Destination on a paired SSH host when uploading from This iPad:
+    /// prefers an open split pane browsing that same host, otherwise `~/Downloads` (resolved against `remoteHome`).
+    static func remoteUploadDirectory(
+        hostID: String,
+        otherPaneLocation: FileLocation?,
+        remoteHome: String
+    ) -> (directory: String, createIfMissing: Bool) {
+        if let loc = otherPaneLocation, loc.host == hostID {
+            return (loc.path, false)
+        }
+        let normalizedHome = FilePath.normalized(remoteHome)
+        return (FilePath.join(normalizedHome, "Downloads"), true)
+    }
+}
