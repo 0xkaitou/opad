@@ -181,7 +181,7 @@ import XCTest
         // HTTP: the picture is retaken with the new mask.
         let result = await sight.sight(ControlScreenQuery(maxWidth: 0, format: .png))
         XCTAssertEqual(flips, 2, "the first picture was thrown away")
-        guard case let .image(data, _, _, mode, _, _) = result else { return XCTFail("\(result)") }
+        guard case let .image(data, _, _, mode, _, _, _) = result else { return XCTFail("\(result)") }
         XCTAssertEqual(mode, .monitor)
         XCTAssertTrue(wm.desk.current.root?.tiles.first { $0.id == secret }?.isPrivate == true)
         let masks = ShellSight.privateRects(wm: wm, index: wm.desk.active, in: window).map { $0.intersection(window.bounds) }

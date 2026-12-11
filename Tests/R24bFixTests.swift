@@ -46,6 +46,13 @@ final class R24bFixTests: XCTestCase {
         XCTAssertEqual(WebModeReload.decision(probe: "garbage"), .skip)
         XCTAssertEqual(WebModeReload.decision(probe: ["editing": false, "x": 12, "y": 840.5] as [String: Any]),
                        .reload(scrollX: 12, scrollY: 840.5))
+        XCTAssertEqual(WebModeReload.decision(probe: ["editing": false, "playingMedia": true, "x": 0, "y": 0] as [String: Any]),
+                       .skip, "playing audio/video must never reload across a split resize")
+        XCTAssertTrue(WebModeReload.probeScript.contains("playingMedia"))
+        XCTAssertTrue(WebModeReload.probeScript.contains("mediaSession"))
+        XCTAssertEqual(WebModeReload.decision(probe: ["editing": false, "responsiveFit": true, "x": 0, "y": 0] as [String: Any]),
+                       .skip, "responsive width=device-width pages without overflow skip redundant reload")
+        XCTAssertTrue(WebModeReload.probeScript.contains("responsiveFit"))
     }
 
     func testModeReloadScriptsCoverFormsAndRestoreScroll() {

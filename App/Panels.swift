@@ -258,7 +258,50 @@ struct SettingsForm: View {
                     set: { _ in wm.run("toggle-dnd") }
                 ))
             }
+            SettingsGroup("On-Device Linux", theme: t) {
+                Text("VM memory limit")
+                SharpChoice(title: "VM memory limit", theme: t,
+                            options: OnDeviceLinux.ramChoices,
+                            selection: Binding(
+                    get: { wm.onDeviceLinux.ramMiB },
+                    set: { wm.onDeviceLinux.setRAMMiB($0) }
+                ))
+                .accessibilityIdentifier("settings-linux-ram")
+                Toggle("Open new terminals in On-Device Linux", isOn: Binding(
+                    get: { OnDeviceLinux.defaultTerminalLocalLinux(config: wm.config) },
+                    set: { enabled in
+                        wm.onDeviceLinux.setDefaultTerminalLocalLinux(enabled)
+                        var prefs = wm.config.terminal ?? TerminalPreferences()
+                        prefs.defaultTerminalLocalLinux = enabled
+                        wm.config.terminal = prefs
+                        do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                    }
+                ))
+                .accessibilityIdentifier("settings-default-terminal-local-linux")
+                Toggle("Keep Local Linux Alive in Background", isOn: Binding(
+                    get: { wm.onDeviceLinux.keepAliveInBackground },
+                    set: { wm.onDeviceLinux.setKeepAliveInBackground($0) }
+                ))
+                .accessibilityIdentifier("settings-linux-keep-alive")
+                Text("Uses mixed silent audio keepalive so Codex can finish tasks while OPad is closed or locked (uses extra battery).")
+                    .foregroundStyle(Color(wm.theme.fgMuted))
+                Button("Manage Linux + Codex image…") {
+                    wm.dismiss()
+                    wm.panel = LocalLinuxCompanion.panelName
+                }
+            }
             SettingsGroup("Keyboard and terminal", theme: t) {
+                Toggle("Open new terminals in On-Device Linux", isOn: Binding(
+                    get: { OnDeviceLinux.defaultTerminalLocalLinux(config: wm.config) },
+                    set: { enabled in
+                        wm.onDeviceLinux.setDefaultTerminalLocalLinux(enabled)
+                        var prefs = wm.config.terminal ?? TerminalPreferences()
+                        prefs.defaultTerminalLocalLinux = enabled
+                        wm.config.terminal = prefs
+                        do { try wm.saveConfig() } catch { message = error.localizedDescription }
+                    }
+                ))
+                .accessibilityIdentifier("settings-terminal-default-local-linux")
                 Text("Super key")
                 SharpChoice(title: "Super key", theme: t,
                             options: [("Option", WMLeader.option), ("Right Option", WMLeader.rightOption), ("Command + Option", WMLeader.cmdOption)],

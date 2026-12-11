@@ -24,6 +24,8 @@ enum BarGlyph {
     static var micOff: String { g(0xF036D) }
     /// md-eye: an agent is looking (a screen or text read).
     static var eye: String { g(0xF0208) }
+    /// md-layers_triple: hidden background agent spaces active.
+    static var agentBg: String { g(0xF1104) }
     /// Stay-awake indicator: a mug without a saucer (upstream `indicators/StayAwake.qml`).
     static var awake: String { g(0xEF59) }
     static var awakeOff: String { g(0xF06CA) }
@@ -125,6 +127,7 @@ enum DockGlyph {
         case .files: return 14                       // bright cyan: the normal 1-7 are all taken
         case .calculator: return 11                  // bright yellow
         case .viewer: return 13                      // bright magenta
+        case .codex: return 12                       // bright blue
         }
     }
 
@@ -146,6 +149,7 @@ enum DockGlyph {
         case .files: return BarGlyph.g(0xF0256)           // md-folder-outline (Folio)
         case .calculator: return BarGlyph.g(0xF00EC)      // md-calculator
         case .viewer: return BarGlyph.g(0xF02E9)          // md-image (Omaview / Papers)
+        case .codex: return BarGlyph.g(0xF06A9)           // md-robot (Codex)
         }
     }
 }

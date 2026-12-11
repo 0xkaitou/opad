@@ -1,4 +1,6 @@
+import AVFoundation
 import Foundation
+import Photos
 import SwiftUI
 import UIKit
 
@@ -24,8 +26,44 @@ import UIKit
     func show(_ media: CapturedMedia) {
         current = media
         busy = nil
-        thumbnail = media.kind == .image ? Self.thumbnail(media.data) : nil
+        if media.kind == .image {
+            thumbnail = Self.thumbnail(media.data)
+        } else {
+            thumbnail = nil
+            let mediaID = media.id
+            let fileURL = media.fileURL
+            let rawData = media.data
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let thumb = Self.videoThumbnail(fileURL: fileURL, data: rawData)
+                await MainActor.run { [weak self] in
+                    guard let self, self.current?.id == mediaID else { return }
+                    self.thumbnail = thumb
+                }
+            }
+        }
         restartTimer()
+    }
+
+    private nonisolated static func videoThumbnail(fileURL: URL?, data: Data) -> UIImage? {
+        var tempURL: URL?
+        let assetURL: URL
+        if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            assetURL = fileURL
+        } else {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("opad-thumb-\(UUID().uuidString).mp4")
+            guard (try? data.write(to: tmp)) != nil else { return nil }
+            tempURL = tmp
+            assetURL = tmp
+        }
+        defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
+        let asset = AVURLAsset(url: assetURL)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 560, height: 320)
+        guard let cg = try? gen.copyCGImage(at: CMTime(seconds: 0.05, preferredTimescale: 600), actualTime: nil) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
     }
 
     func dismiss() {
@@ -86,11 +124,17 @@ import UIKit
 
 enum CaptureCardAction: String, CaseIterable {
     case annotate, copy
+    case savePhotos = "photos"
+    case systemShare = "export"
+    case folio
     case terminal, close
     var title: String {
         switch self {
         case .annotate: return "Annotate"
         case .copy: return "Copy"
+        case .savePhotos: return "Save to Photos"
+        case .systemShare: return "Share"
+        case .folio: return "Open in Folio"
         case .terminal: return "Send to terminal"
         case .close: return "Dismiss"
         }
@@ -100,6 +144,9 @@ enum CaptureCardAction: String, CaseIterable {
         switch self {
         case .annotate: return "Annotate"
         case .copy: return "Copy"
+        case .savePhotos: return "Photos"
+        case .systemShare: return "Share"
+        case .folio: return "Folio"
         case .terminal: return "→ Term"
         case .close: return "✕"
         }
@@ -108,6 +155,9 @@ enum CaptureCardAction: String, CaseIterable {
         switch self {
         case .annotate: return BarGlyph.draw
         case .copy: return BarGlyph.copy
+        case .savePhotos: return BarGlyph.fileVideo
+        case .systemShare: return BarGlyph.g(0xF0496)
+        case .folio: return BarGlyph.folderOutline
         case .terminal: return BarGlyph.console
         case .close: return BarGlyph.close
         }
@@ -118,7 +168,11 @@ extension WindowManager {
     /// Card actions this capture can take with the current config.
     func captureActions(for media: CapturedMedia) -> [CaptureCardAction] {
         var actions: [CaptureCardAction] = []
-        if media.kind == .image { actions += [.annotate, .copy] }
+        if media.kind == .image {
+            actions += [.annotate, .copy]
+        } else {
+            actions += [.savePhotos, .systemShare, .folio]
+        }
         if media.kind == .image { actions.append(.terminal) }
         let picked = CaptureActionList.resolve(configured: config.capture?.actions, available: actions.map(\.rawValue))
         return picked.compactMap(CaptureCardAction.init(rawValue:)) + [.close]
@@ -175,6 +229,71 @@ extension WindowManager {
             AppPasteboard.board.setData(media.data, forPasteboardType: "public.png")
             notifications.post(title: "Copied PNG to clipboard", kind: .confirmation)
             capturePreview.finish()
+        case .savePhotos:
+            capturePreview.begin("Saving to Photos…")
+            let fileURL = media.fileURL
+            let rawData = media.data
+            let fileName = media.name
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                guard status == .authorized || status == .limited else {
+                    self.notifications.post(title: "Photos permission needed", body: "Allow Photos access in Settings", kind: .warning)
+                    self.capturePreview.finish()
+                    return
+                }
+                var tempURL: URL?
+                let urlToSave: URL
+                if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                    urlToSave = fileURL
+                } else {
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+                    do {
+                        try rawData.write(to: tmp, options: .atomic)
+                        tempURL = tmp
+                        urlToSave = tmp
+                    } catch {
+                        self.notifications.post(title: "Could not save video", body: error.localizedDescription, kind: .error)
+                        self.capturePreview.finish()
+                        return
+                    }
+                }
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: urlToSave)
+                    }
+                    self.notifications.post(title: "Saved recording to Photos", body: fileName, kind: .confirmation)
+                } catch {
+                    self.notifications.post(title: "Could not save to Photos", body: error.localizedDescription, kind: .error)
+                }
+                if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
+                self.capturePreview.finish()
+            }
+        case .systemShare:
+            let shareURL: URL
+            if let fileURL = media.fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                shareURL = fileURL
+            } else {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(media.name)
+                try? media.data.write(to: tmp, options: .atomic)
+                shareURL = tmp
+            }
+            if let root = sceneWindow?.rootViewController {
+                var presenter = root
+                while let next = presenter.presentedViewController { presenter = next }
+                let sheet = UIActivityViewController(activityItems: [shareURL], applicationActivities: nil)
+                if let pop = sheet.popoverPresentationController {
+                    pop.sourceView = presenter.view
+                    pop.sourceRect = CGRect(x: presenter.view.bounds.maxX - 180, y: presenter.view.bounds.maxY - 120, width: 1, height: 1)
+                }
+                presenter.present(sheet, animated: StockMotion.enabled)
+            }
+            capturePreview.finish()
+        case .folio:
+            capturePreview.dismiss()
+            let capturesDir = ScreenRecorderPolicy.capturesDirectory(in: documents)
+            try? FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+            _ = open(.files, capturesDir.path, overflow: true)
         case .terminal:
             guard let image = UIImage(data: media.data) else { return }
             capturePreview.dismiss()
@@ -327,19 +446,30 @@ struct CapturePreviewCard: View {
     }
 
     @ViewBuilder private func thumb(_ media: CapturedMedia, _ look: Look) -> some View {
-        plain("opad-capture-thumb", CaptureCardAction.annotate.title, action: {
-            if media.kind == .image { wm.performCaptureAction(.annotate) }
+        plain("opad-capture-thumb", media.kind == .image ? CaptureCardAction.annotate.title : CaptureCardAction.folio.title, action: {
+            wm.performCaptureAction(media.kind == .image ? .annotate : .folio)
         }) {
-            Group {
-                if let image = preview.thumbnail {
-                    Image(uiImage: image).resizable().scaledToFit()
-                } else {
-                    NerdIcon(media.kind == .video ? BarGlyph.fileVideo : BarGlyph.fileImage, size: 22).foregroundStyle(look.muted)
+            ZStack(alignment: .bottomLeading) {
+                Group {
+                    if let image = preview.thumbnail {
+                        Image(uiImage: image).resizable().scaledToFit()
+                    } else {
+                        NerdIcon(media.kind == .video ? BarGlyph.fileVideo : BarGlyph.fileImage, size: 22).foregroundStyle(look.muted)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 140)
+                .background(look.fg.opacity(0.04))
+                if media.kind == .video {
+                    Text("MP4")
+                        .font(font(10, .bold))
+                        .foregroundStyle(look.bg)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(look.accent)
+                        .padding(6)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 140)
-            .background(look.fg.opacity(0.04))
         }
         .accessibilityHidden(true)
     }

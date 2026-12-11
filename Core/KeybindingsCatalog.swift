@@ -133,8 +133,12 @@ enum KeybindingsCatalog {
         }
 
         // 4. Capture & Delight
+        let optRecordHint = BindingKey.all.first { $0.action == "capture-record" }?.hint(leader: leader) ?? "\(leader.glyph) ⇧ R"
         list += [
-            entry(forAction: "capture-annotate", title: "Capture", category: .captureDelight, keywords: "screenshot capture card copy share board png", leader: leader),
+            entry(forAction: "capture-annotate", title: "Capture", category: .captureDelight, keywords: "screenshot capture window card copy share board cmd shift 4 png", leader: leader),
+            entry(forAction: "capture-window", title: "Focused Window Screenshot", overrideShortcut: "⌘ ⇧ 4", category: .captureDelight, keywords: "screenshot capture window cmd shift 4 png", leader: leader),
+            entry(forAction: "capture-workspace", title: "Full Workspace Screenshot", overrideShortcut: "⌘ ⇧ 3", category: .captureDelight, keywords: "screenshot workspace full screen cmd shift 3 png", leader: leader),
+            entry(forAction: "capture-record", title: "Record Screen (Start / Stop)", overrideShortcut: "⌘ ⇧ 5 / \(optRecordHint)", category: .captureDelight, keywords: "screen record video mp4 capture cmd shift 5 opt shift r", leader: leader),
             entry(forAction: "capture-pencil", title: "Capture to Pencil (annotate)", category: .captureDelight, keywords: "screenshot pencil annotate sketch markup png", leader: leader),
             entry(forAction: "capture-modes", title: "Capture modes", overrideShortcut: BindingKey.all.first { $0.action == "capture-annotate" }.map { "Hold " + $0.hint(leader: leader) },
                   category: .captureDelight, keywords: "screenshot capture window full scroll record mode picker", leader: leader),
@@ -281,7 +285,10 @@ enum KeybindingsCatalog {
         case "move-scratchpad": return "Move to / from scratchpad"
         case "cycle-next": return "Focus next tile"
         case "cycle-prev": return "Focus previous tile"
+        case "capture-workspace": return "Full Workspace Screenshot"
+        case "capture-window": return "Focused Window Screenshot"
         case "capture-annotate": return "Capture"
+        case "capture-record": return "Record Screen"
         case "capture-pencil": return "Capture to Pencil"
         case "capture-modes": return "Capture modes"
         case "capture-host-display": return "Capture host screen"

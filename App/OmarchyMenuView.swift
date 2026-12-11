@@ -567,6 +567,9 @@ struct OmarchyMenuView: View {
         case .openLocalLinux:
             wm.dismiss()
             wm.run("local-linux")
+        case .openCodex:
+            wm.dismiss()
+            wm.run("codex")
         case let .openGameStream(preset):
             wm.dismiss()
             wm.openGameStream(preset: preset)
@@ -645,6 +648,9 @@ struct OmarchyMenuView: View {
         case .captureActiveTile:
             wm.dismiss()
             wm.run("capture-annotate")
+        case .toggleScreenRecording:
+            wm.dismiss()
+            wm.run("capture-record")
         case .shareActiveTile:
             wm.dismiss()
             wm.shareActiveTile()
@@ -657,7 +663,7 @@ struct OmarchyMenuView: View {
             wm.run("start-screensaver")
         case let .insertEmoji(glyph):
             AppPasteboard.board.string = glyph
-            if let tile = wm.currentTile, tile.kind == .terminal {
+            if let tile = wm.currentTile, tile.kind.isTerminalSurface {
                 NotificationCenter.default.post(
                     name: Notification.Name("opad.quickTerminalInput"),
                     object: tile.id,

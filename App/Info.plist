@@ -44,4 +44,6 @@
 <key>NSFaceIDUsageDescription</key><string>Unlock the OPad lock screen with Face ID.</string>
 <key>NSPhotoLibraryUsageDescription</key><string>Browse your iPad Camera Roll in Folio Files and attach photos or videos to web apps.</string>
 <key>NSMicrophoneUsageDescription</key><string>Listen for voice dictation when triggered, and let web pages use the microphone (for example, voice calls).</string>
+<key>UIBackgroundModes</key><array><string>audio</string><string>processing</string></array>
+<key>BGTaskSchedulerPermittedIdentifiers</key><array><string>org.omarchypad.linux.continued</string></array>
 </dict></plist>

@@ -273,8 +273,15 @@ extension SetupTUI {
         return out
     }
 
-    /// True on genuine interactive first launch; suppressed in XCTest/fixture runs and once dismissed.
+    /// Marks one-time Setup TUI auto-start as completed so subsequent terminals never hijack the user into `/setup`.
+    static func markCompleted(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: dismissedKey)
+    }
+
+    /// True on genuine interactive first launch without saved SSH hosts; suppressed in XCTest/fixture runs,
+    /// whenever SSH hosts are already configured, and once shown or dismissed.
     static func shouldAutoStart(
+        hasConfiguredHosts: Bool = false,
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isXCTest: Bool = NSClassFromString("XCTestCase") != nil
@@ -283,6 +290,7 @@ extension SetupTUI {
         if isXCTest || environment["XCTestConfigurationFilePath"] != nil || environment["OPAD_TEST_WORKSPACE"] != nil {
             return false
         }
+        if hasConfiguredHosts { return false }
         return !defaults.bool(forKey: dismissedKey)
     }
 
@@ -431,7 +439,7 @@ struct SetupSpring: Equatable, Sendable {
     }
 }
 
-/// The 12 interactive rows in the Setup TUI, grouped across 3 open terminal sections.
+/// The 13 interactive rows in the Setup TUI, grouped across 3 open terminal sections.
 enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
     case faceID = 0
     case localNetwork
@@ -442,6 +450,7 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
     case universalClipboard
     case ipadKeyboard
     case sshHost
+    case onDeviceLinux
     case shareFiles
     case guidedAccess
     case theme
@@ -463,7 +472,7 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
             switch self {
             case .permissions: return [.faceID, .localNetwork, .photos, .dictation]
             case .keyboard:    return [.graveEscape, .notesAutocorrect, .universalClipboard, .ipadKeyboard]
-            case .launch:      return [.sshHost, .shareFiles, .guidedAccess, .theme]
+            case .launch:      return [.sshHost, .onDeviceLinux, .shareFiles, .guidedAccess, .theme]
             }
         }
     }
@@ -474,7 +483,7 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
             return .permissions
         case .graveEscape, .notesAutocorrect, .universalClipboard, .ipadKeyboard:
             return .keyboard
-        case .sshHost, .shareFiles, .guidedAccess, .theme:
+        case .sshHost, .onDeviceLinux, .shareFiles, .guidedAccess, .theme:
             return .launch
         }
     }
@@ -492,6 +501,7 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         case .universalClipboard: return "Universal Clipboard"
         case .ipadKeyboard:     return "iPadOS Keyboard"
         case .sshHost:          return "SSH Host & Agent"
+        case .onDeviceLinux:    return "On-Device Linux"
         case .shareFiles:       return "Share iPad Files"
         case .guidedAccess:     return "Guided Access"
         case .theme:            return "Theme"
@@ -509,6 +519,7 @@ enum SetupTUIItem: Int, CaseIterable, Equatable, Sendable {
         case .universalClipboard: return "Sync text & images (opad-clip)"
         case .ipadKeyboard:     return "Optional hardware keyboard tweaks"
         case .sshHost:          return "Connect your Linux/Mac box"
+        case .onDeviceLinux:    return "Alpine 3.25 + Codex (~71 MB)"
         case .shareFiles:       return "Mount iPad via WebDAV (:8490)"
         case .guidedAccess:     return "Lock out iPadOS swipe bars"
         case .theme:            return "Pick from 24 Omarchy themes"
@@ -605,6 +616,13 @@ enum SetupSettingsGuide: String, Equatable, Sendable {
 
 /// Snapshot of every checklist item's live state.
 struct SetupTUIStatus: Equatable, Sendable {
+    enum OnDeviceLinuxState: Equatable, Sendable {
+        case notInstalled
+        case downloading(percent: Int)
+        case ready
+        case running
+    }
+
     var faceID: SetupTUIBadge = .pending("ALLOW")
     var localNetwork: SetupTUIBadge = .pending("ALLOW")
     var photos: SetupTUIBadge = .pending("ALLOW")
@@ -613,6 +631,7 @@ struct SetupTUIStatus: Equatable, Sendable {
     var notesAutocorrect: Bool = false
     var keyboardGuideReviewed: Bool = false
     var pairedHostName: String? = nil
+    var onDeviceLinux: OnDeviceLinuxState = .notInstalled
     var fileServerActive: Bool = false
     var guidedAccessActive: Bool = false
     var activeThemeName: String = "Omarchy"
@@ -643,6 +662,17 @@ struct SetupTUIStatus: Equatable, Sendable {
                 return .granted("PAIRED: \(clipped)")
             }
             return .pending("PAIR")
+        case .onDeviceLinux:
+            switch onDeviceLinux {
+            case .running:
+                return .granted("RUNNING")
+            case .ready:
+                return .granted("READY")
+            case .downloading(let pct):
+                return .pending("\(min(99, max(0, pct)))%")
+            case .notInstalled:
+                return .guide("~71 MB")
+            }
         case .shareFiles:
             return fileServerActive ? .granted("LIVE") : .guide("WEBDAV")
         case .guidedAccess:

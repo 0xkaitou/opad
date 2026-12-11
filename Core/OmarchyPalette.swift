@@ -5,6 +5,9 @@ struct OmarchyPalette: Equatable {
     let values: [String: UInt32]
     let ansi: [UInt32]
     let light: Bool
+    /// Precomputed once at parse time so UI accesses never allocate dictionaries or run iterative WCAG loops.
+    let legibleFgMutedRGB: Int
+    let legibleAccentRGB: Int
 
     struct Invalid: LocalizedError {
         let message: String
@@ -77,5 +80,12 @@ struct OmarchyPalette: Equatable {
         values = colors
         let luminance = Double(background >> 16) * 0.2126 + Double(background >> 8 & 255) * 0.7152 + Double(background & 255) * 0.0722
         light = mode == "light" || (mode != "dark" && luminance >= 128)
+        let bgRGB = Int(background)
+        let fgRGB = Int(colors["foreground"]!)
+        let surfaceRGB = Int(colors["lighter_background"]!)
+        let darkFgRGB = Int(colors["dark_foreground"]!)
+        let accentRGB = Int(colors["accent"]!)
+        legibleFgMutedRGB = ThemeContrast.legible(darkFgRGB, anchor: fgRGB, on: [bgRGB, surfaceRGB], minimum: 4.5)
+        legibleAccentRGB = ThemeContrast.legible(accentRGB, anchor: fgRGB, on: [bgRGB], minimum: 3)
     }
 }

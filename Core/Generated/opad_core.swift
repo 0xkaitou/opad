@@ -5460,6 +5460,71 @@ extension WmLayoutMode: Equatable, Hashable {}
 
 
 
+
+public enum ZstdError {
+
+    
+    
+    case Io(message: String
+    )
+    case Decode(message: String
+    )
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeZstdError: FfiConverterRustBuffer {
+    typealias SwiftType = ZstdError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ZstdError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Io(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .Decode(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ZstdError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .Io(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Decode(message):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+extension ZstdError: Equatable, Hashable {}
+
+extension ZstdError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -6122,6 +6187,19 @@ public func coreVersion() -> String {
 })
 }
 /**
+ * Streams a Zstandard (`.zst`) file directly to `dst_path` in constant memory (~256 KiB),
+ * skipping all-zero 64 KiB chunks via `seek` so sparse ext4 rootfs images preserve sparse holes.
+ * Returns the total uncompressed byte count written.
+ */
+public func decompressZstdFile(srcPath: String, dstPath: String)throws  -> UInt64 {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeZstdError.lift) {
+    uniffi_opad_core_fn_func_decompress_zstd_file(
+        FfiConverterString.lower(srcPath),
+        FfiConverterString.lower(dstPath),$0
+    )
+})
+}
+/**
  * Builds the ordered Dock entries: Slot 0 = Apps (3x3 grid), then pinned apps with live running counts,
  * then unpinned running or minimized tiles.
  */
@@ -6521,6 +6599,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_opad_core_checksum_func_core_version() != 560) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_opad_core_checksum_func_decompress_zstd_file() != 53734) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_opad_core_checksum_func_dock_build_entries() != 14315) {

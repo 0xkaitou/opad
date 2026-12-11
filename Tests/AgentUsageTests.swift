@@ -173,4 +173,50 @@ final class AgentUsageTests: XCTestCase {
         XCTAssertEqual(agents[0].limits[1].tone, .fg)
         XCTAssertEqual(AgentUsage.pillText(agents), "100%")
     }
+
+    func testUnconnectedWaitingForAuthAgentsAreHiddenFromPanelAndSummary() {
+        let connectedClaude = #"""
+        {"id":"claude","name":"Claude","ready":true,"hasLocalStats":true,"tierLabel":"Max 20x","usageStatusText":"","authHelpText":"",
+         "limits":[{"label":"Weekly (7-day)","percent":0.95}],"todayPrompts":40,"todayTotalTokens":18666583}
+        """#
+        let connectedAgy = #"""
+        {"id":"agy","name":"Gemini","ready":true,"hasLocalStats":true,"usageStatusText":"","authHelpText":"",
+         "limits":[{"label":"Session (5-hour)","percent":0.132},{"label":"Weekly (7-day)","percent":0.5111}],"todayPrompts":0,"todayTotalTokens":708335385}
+        """#
+        let unconnectedCodex = #"""
+        {"id":"codex","name":"Codex","ready":true,"hasLocalStats":true,"usageStatusText":"Waiting for auth",
+         "authHelpText":"Run `codex login` to authenticate.","limits":[],"todayPrompts":1,"todayTotalTokens":0}
+        """#
+        let unconnectedCursor = #"""
+        {"id":"cursor","name":"Cursor","ready":true,"hasLocalStats":false,"usageStatusText":"Waiting for auth",
+         "authHelpText":"Sign in or run `cursor-agent login`.","limits":[],"todayPrompts":0,"todayTotalTokens":0}
+        """#
+        let statusOnlyDisconnected = #"""
+        {"id":"copilot","name":"Copilot","ready":true,"hasLocalStats":false,"usageStatusText":"Not signed in","limits":[]}
+        """#
+
+        let agents = AgentUsage.parse(Self.output([unconnectedCodex, unconnectedCursor, connectedClaude, connectedAgy, statusOnlyDisconnected]))
+        let visible = agents.filter(\.isActive)
+        XCTAssertEqual(visible.map(\.id), ["claude", "agy"])
+        XCTAssertTrue(visible.allSatisfy(\.isConnected))
+
+        let hidden = agents.filter { !$0.isActive }
+        XCTAssertEqual(Set(hidden.map(\.id)), ["codex", "cursor", "copilot"])
+        XCTAssertTrue(hidden.allSatisfy(\.needsAuth))
+
+        let s = AgentUsage.summary(agents)
+        XCTAssertEqual(s.activeAgents, 2)
+        XCTAssertEqual(s.todayPrompts, 40)
+        XCTAssertEqual(s.todayTokens, 18_666_583 + 708_335_385)
+
+        // When ONLY unconnected agents exist, active list is empty and pill stays hidden unless placed
+        let onlyUnconnected = AgentUsage.parse(Self.output([unconnectedCodex, unconnectedCursor]))
+        XCTAssertTrue(onlyUnconnected.filter(\.isActive).isEmpty)
+        XCTAssertFalse(AgentUsage.showsPill(enabled: true, placed: false, agents: onlyUnconnected))
+    }
+
+    func testWaybarAgentsIconShowsNoPercentageText() {
+        XCTAssertFalse(AgentUsage.showsWaybarText, "Omarchy Waybar Agents icon must be icon-only (no trailing percentage label)")
+        XCTAssertFalse(AgentUsage.glyph.isEmpty)
+    }
 }

@@ -222,14 +222,90 @@ extension WindowManager {
         }
     }
 
+    /// Delivers a shell toast from an embedded agent (e.g., Codex) when the user is not currently focused on
+    /// that tile on the active workspace. Marks the tile's workspace `urgent` in the Waybar when on another
+    /// workspace so tapping either the toast or the Waybar pill jumps straight back to the agent tile.
+    @discardableResult
+    func deliverAgentNotification(
+        agent: String,
+        title: String,
+        body: String?,
+        kind: NotificationKind,
+        tile: UUID,
+        glyph: String? = BarGlyph.g(0xF06A9)
+    ) -> (item: ToastNotification, outcome: NotificationStackState.Outcome)? {
+        let ws = workspace(of: tile)
+        guard AgentNotificationPolicy.shouldNotify(
+            tileWorkspace: ws,
+            activeWorkspace: desk.active,
+            focusedTileID: currentTile?.id,
+            tileID: tile,
+            hasActivePanel: panel != nil
+        ) else {
+            return nil
+        }
+        if let ws, AgentNotificationPolicy.shouldMarkUrgent(tileWorkspace: ws, activeWorkspace: desk.active) {
+            urgent.insert(ws)
+        }
+        let cleanBody = AgentNotificationPolicy.condenseBody(body)
+        let key = "agent:\(agent.lowercased()):\(tile.uuidString)"
+        return notifications.deliver(ToastNotification(
+            title: title,
+            body: cleanBody,
+            kind: kind,
+            workspaceIndex: ws,
+            replaceKey: key,
+            glyph: glyph,
+            app: agent,
+            urgency: .normal,
+            source: key,
+            sourceTile: tile
+        ))
+    }
+
+    /// Evaluates an `AgentNotificationEvent` via `AgentNotificationPolicy` and delivers it if warranted.
+    @discardableResult
+    func deliverAgentNotification(
+        agent: String,
+        event: AgentNotificationEvent,
+        tile: UUID,
+        glyph: String? = BarGlyph.g(0xF06A9)
+    ) -> (item: ToastNotification, outcome: NotificationStackState.Outcome)? {
+        let ws = workspace(of: tile)
+        let decision = AgentNotificationPolicy.evaluate(
+            agent: agent,
+            event: event,
+            tileWorkspace: ws,
+            activeWorkspace: desk.active,
+            focusedTileID: currentTile?.id,
+            tileID: tile,
+            hasActivePanel: panel != nil
+        )
+        guard decision.shouldNotify else { return nil }
+        return deliverAgentNotification(
+            agent: agent,
+            title: decision.title,
+            body: decision.body,
+            kind: decision.kind,
+            tile: tile,
+            glyph: glyph
+        )
+    }
+
     /// `POST /v1/notify` (`notify-send`, `omarchy-notification-send`).
     func deliverNotify(_ request: NotifyRequest) -> (item: ToastNotification, outcome: NotificationStackState.Outcome) {
-        notifications.deliver(ToastNotification(
+        let resolvedWS = request.workspaceIndex ?? request.tile.flatMap { workspace(of: $0) }
+        if let ws = resolvedWS, AgentNotificationPolicy.shouldMarkUrgent(tileWorkspace: ws, activeWorkspace: desk.active) {
+            urgent.insert(ws)
+        }
+        return notifications.deliver(ToastNotification(
             title: request.summary, body: request.body, kind: request.urgency == .critical ? .warning : .info,
+            workspaceIndex: resolvedWS,
             replaceKey: request.replacesId.map { "api:\($0)" }, glyph: request.glyph,
             persistent: request.sticky || request.urgency == .critical,
             app: request.app ?? NotificationDelivery.notifySend, urgency: request.urgency, timeoutMs: request.timeoutMs,
-            transient: request.transient, groupKey: request.groupKey, source: "api:\(request.app ?? NotificationDelivery.notifySend)"))
+            transient: request.transient, groupKey: request.groupKey, source: "api:\(request.app ?? NotificationDelivery.notifySend)",
+            sourceTile: request.tile))
     }
 }
 

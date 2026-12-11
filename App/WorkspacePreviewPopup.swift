@@ -109,6 +109,7 @@ enum WorkspacePreviewBuilder {
         case .gameStream: return "Game Stream"
         case .share: return "Shared"
         case .viewer: return "Viewer"
+        case .codex: return "Codex"
         }
     }
 

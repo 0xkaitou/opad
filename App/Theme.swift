@@ -6,75 +6,141 @@ struct Theme: Identifiable, Equatable {
     let id: String
     let name: String
     let palette: OmarchyPalette
-    var hostStorageID: String? = nil
+    let hostStorageID: String?
     /// Per-theme `hyprland.lua` border overrides (empty for most themes).
-    var borders: HyprlandBorderStyle = .none
-    var isLight: Bool { palette.light }
-    var radius: CGFloat { borders.rounding ?? 0 }
-    var bg: UIColor { color("background") }
-    var surface: UIColor { color("lighter_background") }
-    var borderInactive: UIColor { color("muted") }
-    var borderActive: UIColor { accent }
+    let borders: HyprlandBorderStyle
+
+    // Precomputed once in init — zero dictionary allocations, color math, or WCAG loops during SwiftUI body.
+    let isLight: Bool
+    let radius: CGFloat
+    let bg: UIColor
+    let surface: UIColor
+    let borderInactive: UIColor
+    let fg: UIColor
+    /// Secondary text: upstream dark_foreground, nudged toward foreground until 4.5:1 on bg and surface.
+    let fgMuted: UIColor
+    /// Accent used for text/icons: upstream accent, nudged to at least 3:1 on bg.
+    let accent: UIColor
+    let borderActive: UIColor
     /// Window border while unfocused: the theme's `inactive_border_color`, else stock `rgba(595959aa)`
     /// (neutral grey at 67% alpha, composited over the wallpaper), never the palette `muted`.
-    var windowBorderInactive: UIColor {
-        let c = borders.inactive ?? HyprlandBorderStyle.stockInactive
-        return rgb(Int(c.rgb)).withAlphaComponent(CGFloat(c.alpha))
-    }
-    /// Focused window border: the theme's solid or gradient override, else the accent.
-    var windowBorderActive: AnyShapeStyle {
-        guard let colors = borders.active, let first = colors.first else { return AnyShapeStyle(Color(borderActive)) }
-        let swiftColors = colors.map { Color(rgb(Int($0.rgb)).withAlphaComponent(CGFloat($0.alpha))) }
-        guard swiftColors.count > 1 else { return AnyShapeStyle(swiftColors[0]) }
-        _ = first
-        // Hyprland angle is measured counter-clockwise from +x; 45° runs from bottom-left to top-right.
-        let radians = (borders.angle ?? 45) * .pi / 180
-        let dx = cos(radians) / 2, dy = -sin(radians) / 2
-        return AnyShapeStyle(LinearGradient(colors: swiftColors,
-                                            startPoint: UnitPoint(x: 0.5 - dx, y: 0.5 - dy),
-                                            endPoint: UnitPoint(x: 0.5 + dx, y: 0.5 + dy)))
-    }
+    let windowBorderInactive: UIColor
     /// A flat colour for edge-only chrome (titlebar sides) when a gradient is set: the first stop.
-    var windowBorderActiveSolid: UIColor {
-        guard let c = borders.active?.first else { return borderActive }
-        return rgb(Int(c.rgb)).withAlphaComponent(CGFloat(c.alpha))
-    }
-    var fg: UIColor { color("foreground") }
-    /// Secondary text: upstream dark_foreground, nudged toward foreground until 4.5:1 on bg and surface.
-    var fgMuted: UIColor {
-        let v = palette.values.mapValues { Int($0) }
-        return rgb(ThemeContrast.legible(v["dark_foreground"]!, anchor: v["foreground"]!, on: [v["background"]!, v["lighter_background"]!], minimum: 4.5))
-    }
-    /// Accent used for text/icons: upstream accent, nudged to at least 3:1 on bg.
-    var accent: UIColor {
-        let v = palette.values.mapValues { Int($0) }
-        return rgb(ThemeContrast.legible(v["accent"]!, anchor: v["foreground"]!, on: [v["background"]!], minimum: 3))
-    }
-    private func rgb(_ v: Int) -> UIColor { UIColor(red: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1) }
-    var ok: UIColor { color("green") }
-    var warn: UIColor { color("yellow") }
-    var err: UIColor { color("red") }
-    /// One of the theme's 16 ANSI colours (0 black … 7 white, 8–15 bright).
-    func ansi(_ index: Int) -> UIColor {
-        let rgb = palette.ansi.indices.contains(index) ? palette.ansi[index] : palette.values["foreground"]!
-        return UIColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    let windowBorderActiveSolid: UIColor
+    let ok: UIColor
+    let warn: UIColor
+    let err: UIColor
+    private let cursorColor: UIColor
+    private let selectionBackgroundColor: UIColor
+    private let selectionForegroundColor: UIColor
+    private let ansiColors: [UIColor]
+    private let terminalPalette: [SwiftTerm.Color]
+    private let windowBorderActiveColors: [SwiftUI.Color]
+    private let windowBorderActiveStart: UnitPoint
+    private let windowBorderActiveEnd: UnitPoint
+
+    init(
+        id: String,
+        name: String,
+        palette: OmarchyPalette,
+        hostStorageID: String? = nil,
+        borders: HyprlandBorderStyle = .none
+    ) {
+        self.id = id
+        self.name = name
+        self.palette = palette
+        self.hostStorageID = hostStorageID
+        self.borders = borders
+
+        self.isLight = palette.light
+        self.radius = borders.rounding ?? 0
+        let fgColor = Self.rgb(palette.values["foreground"]!)
+        let bgColor = Self.rgb(palette.values["background"]!)
+        let accentColor = Self.rgb(palette.legibleAccentRGB)
+        self.bg = bgColor
+        self.surface = Self.rgb(palette.values["lighter_background"]!)
+        self.borderInactive = Self.rgb(palette.values["muted"]!)
+        self.fg = fgColor
+        self.fgMuted = Self.rgb(palette.legibleFgMutedRGB)
+        self.accent = accentColor
+        self.borderActive = accentColor
+
+        let inactive = borders.inactive ?? HyprlandBorderStyle.stockInactive
+        self.windowBorderInactive = Self.rgb(Int(inactive.rgb)).withAlphaComponent(CGFloat(inactive.alpha))
+
+        if let firstActive = borders.active?.first {
+            self.windowBorderActiveSolid = Self.rgb(Int(firstActive.rgb)).withAlphaComponent(CGFloat(firstActive.alpha))
+        } else {
+            self.windowBorderActiveSolid = accentColor
+        }
+
+        if let activeStops = borders.active, !activeStops.isEmpty {
+            self.windowBorderActiveColors = activeStops.map { SwiftUI.Color(Self.rgb(Int($0.rgb)).withAlphaComponent(CGFloat($0.alpha))) }
+            let radians = (borders.angle ?? 45) * .pi / 180
+            let dx = cos(radians) / 2
+            let dy = -sin(radians) / 2
+            self.windowBorderActiveStart = UnitPoint(x: 0.5 - dx, y: 0.5 - dy)
+            self.windowBorderActiveEnd = UnitPoint(x: 0.5 + dx, y: 0.5 + dy)
+        } else {
+            self.windowBorderActiveColors = []
+            self.windowBorderActiveStart = .leading
+            self.windowBorderActiveEnd = .trailing
+        }
+
+        self.ok = Self.rgb(palette.values["green"]!)
+        self.warn = Self.rgb(palette.values["yellow"]!)
+        self.err = Self.rgb(palette.values["red"]!)
+        self.cursorColor = Self.rgb(palette.values["cursor"]!)
+        self.selectionBackgroundColor = Self.rgb(palette.values["selection"]!)
+        self.selectionForegroundColor = palette.values["selection_foreground"].map(Self.rgb) ?? fgColor
+        self.ansiColors = palette.ansi.map(Self.rgb)
+        self.terminalPalette = palette.ansi.map {
+            SwiftTerm.Color(red: UInt16($0 >> 16) * 257, green: UInt16($0 >> 8 & 255) * 257, blue: UInt16($0 & 255) * 257)
+        }
     }
 
-    private func color(_ key: String) -> UIColor {
-        let rgb = palette.values[key]!
-        return UIColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    static func == (lhs: Theme, rhs: Theme) -> Bool {
+        lhs.id == rhs.id
+            && lhs.name == rhs.name
+            && lhs.hostStorageID == rhs.hostStorageID
+            && lhs.borders == rhs.borders
+            && lhs.palette == rhs.palette
     }
+
+    /// Focused window border: the theme's solid or gradient override, else the accent.
+    var windowBorderActive: AnyShapeStyle {
+        guard !windowBorderActiveColors.isEmpty else { return AnyShapeStyle(SwiftUI.Color(borderActive)) }
+        guard windowBorderActiveColors.count > 1 else { return AnyShapeStyle(windowBorderActiveColors[0]) }
+        return AnyShapeStyle(LinearGradient(
+            colors: windowBorderActiveColors,
+            startPoint: windowBorderActiveStart,
+            endPoint: windowBorderActiveEnd
+        ))
+    }
+
+    /// One of the theme's 16 ANSI colours (0 black … 7 white, 8–15 bright).
+    func ansi(_ index: Int) -> UIColor {
+        ansiColors.indices.contains(index) ? ansiColors[index] : fg
+    }
+
+    private static func rgb(_ v: Int) -> UIColor {
+        UIColor(red: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+
+    private static func rgb(_ v: UInt32) -> UIColor {
+        UIColor(red: CGFloat(v >> 16) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+
     @MainActor func apply(to terminal: TerminalView) {
         terminal.nativeBackgroundColor = bg
         terminal.nativeForegroundColor = fg
-        terminal.caretColor = color("cursor")
+        terminal.caretColor = cursorColor
         terminal.caretTextColor = bg
-        terminal.selectedTextBackgroundColor = color("selection")
-        terminal.selectedTextForegroundColor = palette.values["selection_foreground"] == nil ? fg : color("selection_foreground")
-        terminal.installColors(palette.ansi.map {
-            SwiftTerm.Color(red: UInt16($0 >> 16) * 257, green: UInt16($0 >> 8 & 255) * 257, blue: UInt16($0 & 255) * 257)
-        })
+        terminal.selectedTextBackgroundColor = selectionBackgroundColor
+        terminal.selectedTextForegroundColor = selectionForegroundColor
+        terminal.installColors(terminalPalette)
     }
+
     private static func themes(in directory: URL, source: String) -> [Theme] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         return folders.compactMap { folder in
@@ -83,18 +149,21 @@ struct Theme: Identifiable, Equatable {
             let slug = folder.lastPathComponent
             if source == "host" {
                 guard slug.count == 64, slug.allSatisfy(\.isHexDigit),
-                      let alias = try? String(contentsOf:folder.appending(path:"alias"),encoding:.utf8) else { return nil }
-                return Theme(id:"host:" + alias,name:"Host · " + alias,palette:palette,hostStorageID:slug)
+                      let alias = try? String(contentsOf: folder.appending(path: "alias"), encoding: .utf8) else { return nil }
+                return Theme(id: "host:" + alias, name: "Host · " + alias, palette: palette, hostStorageID: slug)
             }
             let title = slug.replacingOccurrences(of: "-", with: " ").capitalized
             let name = source == "user" && stock.contains(where: { $0.name == title }) ? title + " (Imported)" : title
-            var theme = Theme(id: source + ":" + slug, name: name, palette: palette)
+            let borders: HyprlandBorderStyle
             if source == "builtin", let lua = try? String(contentsOf: folder.appendingPathComponent("hyprland.lua"), encoding: .utf8) {
-                theme.borders = HyprlandBorderStyle.parse(lua)
+                borders = HyprlandBorderStyle.parse(lua)
+            } else {
+                borders = .none
             }
-            return theme
+            return Theme(id: source + ":" + slug, name: name, palette: palette, borders: borders)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+
     private static func read(_ file: URL) throws -> String {
         let bytes = try FileHandle(forReadingFrom: file)
         defer { try? bytes.close() }
@@ -105,10 +174,17 @@ struct Theme: Identifiable, Equatable {
         }
         return text
     }
-    private static let stock = themes(in: Bundle.main.bundleURL.appendingPathComponent("Themes"), source: "builtin")
+
+    private static let stock: [Theme] = themes(in: Bundle.main.bundleURL.appendingPathComponent("Themes"), source: "builtin")
+    private static let fallbackTheme: Theme = {
+        guard let theme = stock.first(where: { $0.id == "builtin:tokyo-night" }) else {
+            preconditionFailure("Bundled Tokyo Night theme missing")
+        }
+        return theme
+    }()
     private static var userDirectory: URL { URL.documentsDirectory.appendingPathComponent("Themes", isDirectory: true) }
-    private static var imported = themes(in: userDirectory, source: "user")
     static var hostDirectory: URL { URL.applicationSupportDirectory.appending(path: "HostThemes") }
+
     private static func hostThemes() -> [Theme] {
         let themes = themes(in: hostDirectory, source: "host")
         let counts = Dictionary(grouping: themes, by: \.id)
@@ -117,16 +193,103 @@ struct Theme: Identifiable, Equatable {
             return Theme(id: theme.id + "-" + key.prefix(8), name: theme.name + " · " + key.prefix(8), palette: theme.palette, hostStorageID: key)
         }
     }
-    private static var hosts = hostThemes()
-    static var all: [Theme] { stock + imported + hosts }
-    static func refresh(userDirectory: URL? = nil) { imported = themes(in: userDirectory ?? Self.userDirectory, source: "user"); hosts = hostThemes() }
-    static func current(_ value: String) -> Theme {
-        if let theme = all.first(where: { $0.id == value || $0.name.caseInsensitiveCompare(value) == .orderedSame || $0.id == "builtin:" + value }) {
-            return theme
+
+    private struct Cache {
+        var imported: [Theme]
+        var hosts: [Theme]
+        var all: [Theme]
+        var byID: [String: Theme]
+        var byLowerName: [String: Theme]
+        var byHostStorageID: [String: Theme]
+        var lastUserDirectory: URL
+        var importedFingerprint: ThemeDirectoryFingerprint
+        var hostsFingerprint: ThemeDirectoryFingerprint
+        var generation: Int
+
+        mutating func rebuildIndices() {
+            all = Theme.stock + imported + hosts
+            var idMap: [String: Theme] = [:]
+            var nameMap: [String: Theme] = [:]
+            var hostMap: [String: Theme] = [:]
+            idMap.reserveCapacity(all.count)
+            nameMap.reserveCapacity(all.count)
+            for theme in all {
+                if idMap[theme.id] == nil { idMap[theme.id] = theme }
+                let lower = theme.name.lowercased()
+                if nameMap[lower] == nil { nameMap[lower] = theme }
+                if let hostKey = theme.hostStorageID, hostMap[hostKey] == nil {
+                    hostMap[hostKey] = theme
+                }
+            }
+            byID = idMap
+            byLowerName = nameMap
+            byHostStorageID = hostMap
+            generation &+= 1
         }
-        guard let theme = stock.first(where: { $0.id == "builtin:tokyo-night" }) else { preconditionFailure("Bundled Tokyo Night theme missing") }
-        return theme
     }
+
+    private static var cache: Cache = {
+        let userDir = userDirectory
+        let userFP = ThemeDirectoryFingerprint.compute(in: userDir)
+        let hostFP = ThemeDirectoryFingerprint.compute(in: hostDirectory)
+        let imported = themes(in: userDir, source: "user")
+        let hosts = hostThemes()
+        var initial = Cache(
+            imported: imported,
+            hosts: hosts,
+            all: [],
+            byID: [:],
+            byLowerName: [:],
+            byHostStorageID: [:],
+            lastUserDirectory: userDir,
+            importedFingerprint: userFP,
+            hostsFingerprint: hostFP,
+            generation: 0
+        )
+        initial.rebuildIndices()
+        return initial
+    }()
+
+    /// Monotonic counter incremented only when `Theme.all` actually changes.
+    static var generation: Int { cache.generation }
+
+    /// Cached combined theme list (rebuilt only when `Theme.refresh()` observes a change).
+    static var all: [Theme] { cache.all }
+
+    /// O(1) lookup for a synced host theme by its 64-char `hostStorageID`.
+    static func syncedHostTheme(storageID: String) -> Theme? {
+        cache.byHostStorageID[storageID]
+    }
+
+    /// Re-scans user & host theme folders only when directory/file mtimes changed (or when `force == true`).
+    static func refresh(userDirectory: URL? = nil, force: Bool = false) {
+        let targetUserDir = userDirectory ?? Self.userDirectory
+        let newUserFP = ThemeDirectoryFingerprint.compute(in: targetUserDir)
+        let newHostFP = ThemeDirectoryFingerprint.compute(in: hostDirectory)
+
+        let userChanged = force || targetUserDir != cache.lastUserDirectory || newUserFP != cache.importedFingerprint
+        let hostChanged = force || newHostFP != cache.hostsFingerprint
+        guard userChanged || hostChanged else { return }
+
+        if userChanged {
+            cache.imported = themes(in: targetUserDir, source: "user")
+            cache.lastUserDirectory = targetUserDir
+            cache.importedFingerprint = newUserFP
+        }
+        if hostChanged {
+            cache.hosts = hostThemes()
+            cache.hostsFingerprint = newHostFP
+        }
+        cache.rebuildIndices()
+    }
+
+    static func current(_ value: String) -> Theme {
+        if let exact = cache.byID[value] { return exact }
+        if let byName = cache.byLowerName[value.lowercased()] { return byName }
+        if let builtin = cache.byID["builtin:" + value] { return builtin }
+        return fallbackTheme
+    }
+
     static func importFile(_ url: URL) throws -> Theme {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -148,10 +311,11 @@ struct Theme: Identifiable, Equatable {
         let directory = userDirectory.appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data(text.utf8).write(to: directory.appendingPathComponent("colors.toml"), options: .atomic)
-        refresh()
+        refresh(force: true)
         return current("user:" + name)
     }
 }
+
 struct ThemeImportButton: View {
     var onImport: (Theme) -> Void
     @State private var picking = false

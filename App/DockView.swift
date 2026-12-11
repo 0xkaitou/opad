@@ -522,6 +522,7 @@ struct DockView: View {
         case .files: return "Files"
         case .calculator: return "Calculator"
         case .viewer: return "Viewer"
+        case .codex: return "Codex"
         }
     }
 

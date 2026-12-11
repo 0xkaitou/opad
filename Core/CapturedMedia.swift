@@ -24,6 +24,8 @@ struct CapturedMedia: Equatable, Sendable, Identifiable {
     var name: String
     /// Host name for host captures, nil for an iPad capture.
     var host: String?
+    /// Local file URL when saved directly to disk (e.g. `Documents/Captures/recording-*.mp4`).
+    var fileURL: URL? = nil
 
     var mime: String { kind == .image ? "image/png" : "video/mp4" }
     var detail: String {

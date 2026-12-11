@@ -171,3 +171,10 @@ The Android build (`android/`) uses the following open-source components under t
 - **[mwiede/jsch](https://github.com/mwiede/jsch)** — BSD-3-Clause License (SSH2 PTY transport).
 - **[Apache Commons Compress](https://commons.apache.org/proper/commons-compress/)** — Apache License 2.0 (streaming Arch Linux ARM rootfs extraction).
 - **[Termux PRoot](https://github.com/termux/proot)** (`v5.1.107.96`) — GPL-2.0 License, plus Termux `libtalloc` (LGPL-3.0) and `libandroid-shmem` (Apache-2.0), built reproducibly from upstream source via `scripts/fetch-android-proot.sh`.
+
+## TinyEMU (On-Device RISC-V 64 Linux Runtime)
+- **Source:** https://bellard.org/tinyemu/ (Fabrice Bellard, `tinyemu-2019-12-21`, headless RISC-V 64 subset only)
+- **License:** MIT (`Resources/Licenses/TinyEMU-MIT-LICENSE.txt`)
+- **Networking (`slirp/`):** BSD-3-Clause (UC Berkeley / Danny Gasparovski) & MIT glue (Fabrice Bellard)
+
+- **ruzstd** (`shared/opad-core/Cargo.toml`) — MIT License. Pure-Rust streaming Zstandard decompressor used for on-device Linux bundle installation.

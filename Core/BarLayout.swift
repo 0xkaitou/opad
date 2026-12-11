@@ -78,6 +78,7 @@ extension DockModel {
         case .openNotes: return TileKind.notes.rawValue
         case .openFiles: return TileKind.files.rawValue
         case .openCalculator: return TileKind.calculator.rawValue
+        case .openCodex: return TileKind.codex.rawValue
         default: return nil
         }
     }

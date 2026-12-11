@@ -73,7 +73,7 @@ enum WaybarContextBarModel {
             return [
                 WaybarContextAction(.reconnect, title: "Reconnect")
             ] + common
-        case .settings, .share, .files, .calculator, .viewer:
+        case .settings, .share, .files, .calculator, .viewer, .codex:
             return common
         }
     }

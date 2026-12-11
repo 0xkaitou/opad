@@ -47,6 +47,7 @@ import WebKit
         case .files: return "Files"
         case .calculator: return "Calculator"
         case .viewer: return "Viewer"
+        case .codex: return "Codex"
         }
     }
 
@@ -110,7 +111,7 @@ import WebKit
             if let dirty = wm.notesBuffers.dirty[tile.id] { return .success(dirty.content) }
             guard let id = tile.address, !id.isEmpty else { return .success("") }
             return .success((try? String(contentsOf: NotesStore.url(for: id, in: wm.documents), encoding: .utf8)) ?? "")
-        case .pencil, .remoteDisplay, .gameStream, .settings, .share, .files, .calculator, .viewer:
+        case .pencil, .remoteDisplay, .gameStream, .settings, .share, .files, .calculator, .viewer, .codex:
             return .failure(.noText)
         }
     }
@@ -231,7 +232,7 @@ import WebKit
         return view.convert(view.bounds, to: window).intersects(window.bounds)
     }
 
-    private static func encode(_ image: UIImage, _ format: SightScreenRequest.Format) -> Data? {
+    nonisolated private static func encode(_ image: UIImage, _ format: SightScreenRequest.Format) -> Data? {
         format == .png ? image.pngData() : image.jpegData(compressionQuality: SightScreenRequest.jpegQuality)
     }
 
@@ -318,28 +319,67 @@ import WebKit
     static func composite(wm: WindowManager, index: Int, request: SightScreenRequest) async -> SightScreen? {
         let scale = (wm.sceneWindow?.windowScene?.screen.scale ?? 2) * request.scale
         guard let image = await compositeImage(wm: wm, index: index, scale: scale) else { return nil }
-        guard let data = encode(image, request.format), let cg = image.cgImage else { return nil }
-        return SightScreen(data: data, composited: true, width: cg.width, height: cg.height)
+        let format = request.format
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = Self.encode(image, format), let cg = image.cgImage else { return nil }
+            return SightScreen(data: data, composited: true, width: cg.width, height: cg.height)
+        }.value
+    }
+
+    /// Renders a Sketchpad tile's live `PKDrawing` (if mounted) or persisted `.drawing` file from `Documents/`
+    /// using the active Omarchy theme's appearance style so unvisited background workspaces preview accurately.
+    static func renderPencilTileImage(wm: WindowManager, tileID: UUID, size: CGSize, scale: CGFloat) -> UIImage? {
+        let safeW = max(1, size.width)
+        let safeH = max(1, size.height)
+        let drawing: PKDrawing?
+        if let canvas = wm.webSurfaces.object(forKey: tileID as NSUUID)?.canvas {
+            drawing = canvas.drawing
+        } else {
+            let fileURL = wm.documents.appendingPathComponent(tileID.uuidString + ".drawing")
+            if let data = try? Data(contentsOf: fileURL), let loaded = try? PKDrawing(data: data) {
+                drawing = loaded
+            } else {
+                drawing = nil
+            }
+        }
+        guard let drawing else { return nil }
+        let style: UIUserInterfaceStyle = wm.theme.isLight ? .light : .dark
+        let rect = CGRect(origin: .zero, size: CGSize(width: safeW, height: safeH))
+        let traits = UITraitCollection(userInterfaceStyle: style)
+        var rendered: UIImage?
+        traits.performAsCurrent {
+            rendered = drawing.image(from: rect, scale: max(1, scale))
+        }
+        return rendered
     }
 
     /// Another workspace drawn tile by tile (private tiles black), at `scale` pixels per point; nil when locked.
     static func compositeImage(wm: WindowManager, index: Int, scale: CGFloat) async -> UIImage? {
+        guard wm.desk.spaces.indices.contains(index) else { return nil }
         let space = wm.desk.spaces[index]
         let origin = areaOrigin(wm)
-        let size = CGSize(width: wm.area.maxX + origin.x + ShellGeometry.outerGap, height: wm.area.maxY + origin.y + ShellGeometry.outerGap)
-        let frames = frames(of: space, active: wm.desk.active, index: index, spaces: wm.desk.spaces, area: wm.area)
+        let effectiveArea = (wm.area.width > 1 && wm.area.height > 1)
+            ? wm.area
+            : CGRect(x: ShellGeometry.outerGap, y: ShellGeometry.outerGap, width: 1369, height: 924)
+        let size = CGSize(
+            width: effectiveArea.maxX + origin.x + ShellGeometry.outerGap,
+            height: effectiveArea.maxY + origin.y + ShellGeometry.outerGap
+        )
+        let frames = frames(of: space, active: wm.desk.active, index: index, spaces: wm.desk.spaces, area: effectiveArea)
         let ordered = (space.root?.tiles ?? []).compactMap { tile in frames[tile.id].map { (tile, $0.frame.offsetBy(dx: origin.x, dy: origin.y), $0.z) } }
             .sorted { $0.2 < $1.2 }
         var pictures: [UUID: UIImage] = [:]
-        for (tile, _, _) in ordered where !tile.isPrivate {
+        for (tile, rect, _) in ordered where !tile.isPrivate {
             switch tile.kind {
             case .web:
                 guard let web = wm.webSurfaces.object(forKey: tile.id as NSUUID)?.web else { continue }
                 let image: UIImage?? = await withTimeout(snapshotTimeout) { done in web.takeSnapshot(with: nil) { image, _ in done(image) } }
                 if let image = image ?? nil { pictures[tile.id] = image }
             case .pencil:
-                guard let canvas = wm.webSurfaces.object(forKey: tile.id as NSUUID)?.canvas else { continue }
-                pictures[tile.id] = canvas.drawing.image(from: canvas.bounds, scale: 1)
+                let canvasRect = PencilTilePlacement.canvasRect(for: rect, showsHeader: wm.showsHeaders)
+                if let img = renderPencilTileImage(wm: wm, tileID: tile.id, size: canvasRect.size, scale: scale) {
+                    pictures[tile.id] = img
+                }
             default: break
             }
         }
@@ -357,7 +397,12 @@ import WebKit
             for (tile, rect, _) in ordered {
                 if tile.isPrivate || privateNow.contains(tile.id) { UIColor.black.setFill(); ctx.fill(rect.insetBy(dx: -6, dy: -6)); continue }
                 theme.bg.setFill(); ctx.fill(rect)
-                if let picture = pictures[tile.id] { picture.draw(in: rect) }
+                if let picture = pictures[tile.id] {
+                    let targetRect = tile.kind == .pencil
+                        ? PencilTilePlacement.canvasRect(for: rect, showsHeader: wm.showsHeaders)
+                        : rect
+                    picture.draw(in: targetRect)
+                }
                 else {
                     let body = texts[tile.id] ?? (wm.tileContexts[tile.id]?.title ?? defaultTitle(tile.kind))
                     let font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -453,13 +498,17 @@ extension ShellSight {
             if front { image = await Self.frontImage(wm: wm) }
             if image == nil { image = await Self.compositeImage(wm: wm, index: index, scale: pointScale) }
             guard let image else { return wm.lock.isLocked ? .locked : .unavailable("no screen") }
-            let encoded = await Task.detached(priority: .userInitiated) { Self.encodeSight(image, crop: crop, query: query) }.value
+            let marks: [ControlSightMark] = query.som ? await Self.collectSOMMarks(wm: wm, index: index, crop: crop) : []
+            let refsHeader: String? = query.som ? ControlSightMark.encodeRefsHeader(marks) : nil
+            let encoded = await Task.detached(priority: .userInitiated) {
+                Self.encodeSight(image, crop: crop, query: query, marks: marks)
+            }.value
             Self.afterEncodeForTests?()
             guard !wm.lock.isLocked else { return .locked }
             guard Self.privateTileIDs(wm).isSubset(of: before) else { continue }
             guard let encoded else { return .unavailable("could not encode the picture") }
             let mode: ControlSightResult.Mode = crop != nil ? .window : (front ? .monitor : .workspaceComposite)
-            return .image(data: encoded.data, mime: encoded.mime, workspace: index + 1, mode: mode, width: encoded.width, height: encoded.height)
+            return .image(data: encoded.data, mime: encoded.mime, workspace: index + 1, mode: mode, width: encoded.width, height: encoded.height, refsHeader: refsHeader)
         }
         return .unavailable("a window became private; try again")
     }
@@ -491,13 +540,98 @@ extension ShellSight {
         return kinds.first(where: { !$0.0.isPrivate }) ?? kinds.first
     }
 
-    /// Off the main thread: crop to the window, cap the width, and encode (auto: PNG, or JPEG past 700 KB).
-    /// The size reported is the picture's before the width cap.
-    nonisolated static func encodeSight(_ image: UIImage, crop: CGRect?, query: ControlScreenQuery) -> (data: Data, mime: String, width: Int, height: Int)? {
+    /// Collects Set-of-Marks (`--som`) interactive rects on MainActor for non-private, non-incognito tiles.
+    /// Private and incognito tiles are NEVER queried for DOM elements and NEVER annotated.
+    static func collectSOMMarks(wm: WindowManager, index: Int, crop: CGRect?) async -> [ControlSightMark] {
+        guard !wm.lock.isLocked, wm.desk.spaces.indices.contains(index) else { return [] }
+        let origin = areaOrigin(wm)
+        let space = wm.desk.spaces[index]
+        let frames = frames(of: space, active: wm.desk.active, index: index, spaces: wm.desk.spaces, area: wm.area)
+        let window = wm.sceneWindow
+        var tileLayers: [(id: String, frame: CGRect, z: Int)] = frames.map { (id, place) in
+            (id: id.uuidString, frame: place.frame.offsetBy(dx: origin.x, dy: origin.y), z: place.z)
+        }
+        if index == wm.desk.active, let pad = wm.desk.scratchpad, pad.visible {
+            let padFrame = Scratchpad.frame(in: wm.area, monocle: pad.monocle).offsetBy(dx: origin.x, dy: origin.y)
+            tileLayers.append((id: pad.tile.id.uuidString, frame: padFrame, z: 100))
+        }
+
+        let tiles = space.root?.tiles ?? []
+        let nonWebReserve = tiles.filter { !$0.isPrivate && !$0.isIncognito && $0.kind != .web && frames[$0.id] != nil }.count
+        var marks: [ControlSightMark] = []
+        var nextRef = 1
+
+        for tile in tiles {
+            // Strict privacy gate: private & incognito tiles are never annotated with refs.
+            if tile.isPrivate || tile.isIncognito { continue }
+            guard let place = frames[tile.id] else { continue }
+            let tileRect = place.frame.offsetBy(dx: origin.x, dy: origin.y)
+            if let crop, !tileRect.intersects(crop) { continue }
+            let occluders = tileLayers.filter { $0.id != tile.id.uuidString && $0.z > place.z }.map(\.frame)
+
+            if tile.kind == .web, let web = wm.webSurfaces.object(forKey: tile.id as NSUUID)?.web {
+                let webFrame: CGRect
+                if let window, web.window === window, web.bounds.width > 0, web.bounds.height > 0 {
+                    webFrame = web.convert(web.bounds, to: window)
+                } else {
+                    webFrame = tileRect
+                }
+                if let result = await ControlController.pageScript(web, ControlWebScript.elements),
+                   let list = result["elements"] as? [[String: Any]], !list.isEmpty {
+                    let vw = (result["viewportW"] as? NSNumber)?.doubleValue ?? 0
+                    let vh = (result["viewportH"] as? NSNumber)?.doubleValue ?? 0
+                    let vx = (result["viewportOffsetX"] as? NSNumber)?.doubleValue ?? 0
+                    let vy = (result["viewportOffsetY"] as? NSNumber)?.doubleValue ?? 0
+                    let webLimit = max(1, 60 - nonWebReserve)
+                    for item in list {
+                        guard marks.count < webLimit else { break }
+                        guard let box = item["box"] as? [Any], box.count == 4,
+                              let bx = (box[0] as? NSNumber)?.doubleValue,
+                              let by = (box[1] as? NSNumber)?.doubleValue,
+                              let bw = (box[2] as? NSNumber)?.doubleValue,
+                              let bh = (box[3] as? NSNumber)?.doubleValue,
+                              let rect = ControlSightSOM.mapWebBox(
+                                  box: CGRect(x: bx, y: by, width: bw, height: bh),
+                                  viewportWidth: vw,
+                                  viewportHeight: vh,
+                                  viewportOffsetX: vx,
+                                  viewportOffsetY: vy,
+                                  webFrame: webFrame
+                              ) else { continue }
+                        if let crop, !rect.intersects(crop) { continue }
+                        if ControlSightSOM.isOccluded(rect, by: occluders) { continue }
+                        let ref = (item["ref"] as? NSNumber)?.intValue ?? nextRef
+                        let role = (item["role"] as? String) ?? (item["tag"] as? String) ?? "control"
+                        let label = (item["label"] as? String) ?? (item["text"] as? String) ?? ""
+                        marks.append(ControlSightMark(ref: ref, rect: rect, role: role, label: label, tileId: tile.id.uuidString))
+                        nextRef = max(nextRef, ref + 1)
+                    }
+                    continue
+                }
+            }
+
+            guard marks.count < 60 else { break }
+            if ControlSightSOM.isOccluded(tileRect, by: occluders) { continue }
+            let title = wm.tileContexts[tile.id]?.title ?? defaultTitle(tile.kind)
+            marks.append(ControlSightMark(ref: nextRef, rect: tileRect, role: tile.kind.rawValue, label: title, tileId: tile.id.uuidString))
+            nextRef += 1
+        }
+        return marks
+    }
+
+    /// Off the main thread: crop to the window, cap the width, draw optional `--grid` / `--som` CoreGraphics overlays,
+    /// and encode (auto: PNG, or JPEG past 700 KB). The size reported is the picture's before the width cap.
+    nonisolated static func encodeSight(
+        _ image: UIImage,
+        crop: CGRect?,
+        query: ControlScreenQuery,
+        marks: [ControlSightMark] = []
+    ) -> (data: Data, mime: String, width: Int, height: Int)? {
         guard var cg = image.cgImage else { return nil }
+        let srcScale = image.scale
+        let cropOriginPt = crop?.origin ?? .zero
         if let crop {
-            let s = image.scale
-            let pixels = CGRect(x: crop.minX * s, y: crop.minY * s, width: crop.width * s, height: crop.height * s).integral
+            let pixels = CGRect(x: crop.minX * srcScale, y: crop.minY * srcScale, width: crop.width * srcScale, height: crop.height * srcScale).integral
                 .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
             guard !pixels.isEmpty, let cut = cg.cropping(to: pixels) else { return nil }
             cg = cut
@@ -505,12 +639,32 @@ extension ShellSight {
         let (width, height) = (cg.width, cg.height)
         let fit = query.fitted(width: width, height: height)
         var out = UIImage(cgImage: cg, scale: 1, orientation: .up)
-        if fit.width != width {
+        let needsResize = fit.width != width
+        let needsOverlays = query.gridStep != nil || (query.som && !marks.isEmpty)
+
+        if needsResize || needsOverlays {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             format.opaque = true
             let size = CGSize(width: fit.width, height: fit.height)
-            out = UIGraphicsImageRenderer(size: size, format: format).image { _ in out.draw(in: CGRect(origin: .zero, size: size)) }
+            let scaleX = Double(fit.width) / Double(max(1, width))
+            let scaleY = Double(fit.height) / Double(max(1, height))
+            out = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                out.draw(in: CGRect(origin: .zero, size: size))
+                if let step = query.gridStep, step >= ControlScreenQuery.minGridStep {
+                    Self.drawGridOverlay(in: ctx.cgContext, size: size, step: step)
+                }
+                if query.som && !marks.isEmpty {
+                    Self.drawSOMOverlay(
+                        in: ctx.cgContext,
+                        size: size,
+                        marks: marks,
+                        cropOriginPt: cropOriginPt,
+                        pointToPixelX: Double(srcScale) * scaleX,
+                        pointToPixelY: Double(srcScale) * scaleY
+                    )
+                }
+            }
         }
         if query.format == .jpeg {
             guard let jpeg = out.jpegData(compressionQuality: ControlScreenQuery.jpegQuality) else { return nil }
@@ -521,5 +675,227 @@ extension ShellSight {
             return (jpeg, "image/jpeg", width, height)
         }
         return (png, "image/png", width, height)
+    }
+
+    nonisolated static func drawGridOverlay(in cg: CGContext, size: CGSize, step: Int) {
+        cg.saveGState()
+        cg.setStrokeColor(UIColor(red: 0.25, green: 0.85, blue: 1.0, alpha: 0.42).cgColor)
+        cg.setLineWidth(1.0)
+        let font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+
+        var x = step
+        while x < Int(size.width) {
+            let fx = CGFloat(x) + 0.5
+            cg.move(to: CGPoint(x: fx, y: 0))
+            cg.addLine(to: CGPoint(x: fx, y: size.height))
+            cg.strokePath()
+            let label = "\(x)" as NSString
+            let textSize = label.size(withAttributes: attrs)
+            let pill = CGRect(x: fx + 2, y: 4, width: textSize.width + 8, height: textSize.height + 4)
+            UIColor(white: 0.05, alpha: 0.78).setFill()
+            cg.fill(pill)
+            label.draw(at: CGPoint(x: pill.minX + 4, y: pill.minY + 2), withAttributes: attrs)
+            x += step
+        }
+
+        var y = step
+        while y < Int(size.height) {
+            let fy = CGFloat(y) + 0.5
+            cg.move(to: CGPoint(x: 0, y: fy))
+            cg.addLine(to: CGPoint(x: size.width, y: fy))
+            cg.strokePath()
+            let label = "\(y)" as NSString
+            let textSize = label.size(withAttributes: attrs)
+            let pill = CGRect(x: 4, y: fy + 2, width: textSize.width + 8, height: textSize.height + 4)
+            UIColor(white: 0.05, alpha: 0.78).setFill()
+            cg.fill(pill)
+            label.draw(at: CGPoint(x: pill.minX + 4, y: pill.minY + 2), withAttributes: attrs)
+            y += step
+        }
+        cg.restoreGState()
+    }
+
+    nonisolated static func drawSOMOverlay(
+        in cg: CGContext,
+        size: CGSize,
+        marks: [ControlSightMark],
+        cropOriginPt: CGPoint,
+        pointToPixelX: Double,
+        pointToPixelY: Double
+    ) {
+        cg.saveGState()
+        let boxColor = UIColor(red: 1.0, green: 0.55, blue: 0.12, alpha: 0.95)
+        let badgeBg = UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 0.92)
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(red: 1.0, green: 0.85, blue: 0.35, alpha: 1.0)]
+        let canvas = CGRect(origin: .zero, size: size)
+
+        for mark in marks {
+            let pxRect = CGRect(
+                x: (Double(mark.rect.minX - cropOriginPt.x)) * pointToPixelX,
+                y: (Double(mark.rect.minY - cropOriginPt.y)) * pointToPixelY,
+                width: Double(mark.rect.width) * pointToPixelX,
+                height: Double(mark.rect.height) * pointToPixelY
+            ).intersection(canvas)
+            guard !pxRect.isEmpty else { continue }
+
+            cg.setStrokeColor(boxColor.cgColor)
+            cg.setLineWidth(2.0)
+            cg.stroke(pxRect.insetBy(dx: 1, dy: 1))
+
+            let tag = "\(mark.ref)" as NSString
+            let ts = tag.size(withAttributes: attrs)
+            let pillW = max(20, ts.width + 8)
+            let pillH = ts.height + 4
+            let pillX = min(max(0, pxRect.minX), max(0, size.width - pillW))
+            let pillY = min(max(0, pxRect.minY - pillH > 0 ? pxRect.minY - pillH : pxRect.minY), max(0, size.height - pillH))
+            let pill = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            badgeBg.setFill()
+            cg.fill(pill)
+            cg.setStrokeColor(boxColor.cgColor)
+            cg.setLineWidth(1.5)
+            cg.stroke(pill)
+            tag.draw(at: CGPoint(x: pill.minX + (pillW - ts.width) / 2, y: pill.minY + 2), withAttributes: attrs)
+        }
+        cg.restoreGState()
+    }
+}
+
+
+// MARK: - Hidden Agent Space Sight (`GET /v1/bg/screen` & Waybar Peek Preview)
+
+extension ShellSight {
+    /// Renders a hidden background agent workspace offscreen without touching the user's live workspace or focus.
+    /// Supports `ETag` (`304 Not Modified`), `--som` (`X-OPad-Refs`), and `--grid` overlays.
+    func bgSight(session: String, query: ControlScreenQuery) async -> ControlSightResult {
+        guard let wm else { return .unavailable("unavailable") }
+        guard !wm.lock.isLocked else { return .locked }
+        guard let space = wm.desk.agentSpaces[session], space.root != nil else {
+            return .notFound("no bg session \(session)", hint: [])
+        }
+        let pointScale = wm.sceneWindow?.windowScene?.screen.scale ?? 2
+        guard let image = await Self.compositeAgentImage(wm: wm, session: session, scale: pointScale) else {
+            return wm.lock.isLocked ? .locked : .unavailable("could not render bg session \(session)")
+        }
+        let marks: [ControlSightMark] = query.som ? await Self.collectAgentSOMMarks(wm: wm, session: session) : []
+        let refsHeader: String? = query.som ? ControlSightMark.encodeRefsHeader(marks) : nil
+        let encoded = await Task.detached(priority: .userInitiated) {
+            Self.encodeSight(image, crop: nil, query: query, marks: marks)
+        }.value
+        guard !wm.lock.isLocked else { return .locked }
+        guard let encoded else { return .unavailable("could not encode bg screen") }
+        return .image(
+            data: encoded.data,
+            mime: encoded.mime,
+            workspace: 0,
+            mode: .workspaceComposite,
+            width: encoded.width,
+            height: encoded.height,
+            refsHeader: refsHeader
+        )
+    }
+
+    /// Draws every tile in a hidden agent space onto a `1280x800` canvas at `scale` (private tiles blacked out).
+    static func compositeAgentImage(wm: WindowManager, session: String, scale: CGFloat) async -> UIImage? {
+        guard let space = wm.desk.agentSpaces[session], let root = space.root else { return nil }
+        let size = AgentSpacePolicy.stageSize
+        let bounds = CGRect(origin: .zero, size: size)
+        let ordered = root.layout(in: bounds, gap: ShellGeometry.innerGap)
+        var pictures: [UUID: UIImage] = [:]
+        for (tile, rect) in ordered where !tile.isPrivate {
+            switch tile.kind {
+            case .web:
+                guard let web = wm.webSurfaces.object(forKey: tile.id as NSUUID)?.web else { continue }
+                let image: UIImage?? = await withTimeout(snapshotTimeout) { done in
+                    web.takeSnapshot(with: nil) { image, _ in done(image) }
+                }
+                if let image = image ?? nil { pictures[tile.id] = image }
+            case .pencil:
+                let canvasRect = PencilTilePlacement.canvasRect(for: rect, showsHeader: wm.showsHeaders)
+                if let img = renderPencilTileImage(wm: wm, tileID: tile.id, size: canvasRect.size, scale: scale) {
+                    pictures[tile.id] = img
+                }
+            default: break
+            }
+        }
+        var texts: [UUID: String] = [:]
+        for (tile, _) in ordered where !tile.isPrivate && (tile.kind == .terminal || tile.kind == .notes) {
+            if case .success(let text)? = await ShellSight.shared.textForComposite(tile) { texts[tile.id] = text }
+        }
+        guard !wm.lock.isLocked else { return nil }
+        let theme = wm.theme
+        return renderer(size: size, scale: scale).image { ctx in
+            theme.bg.setFill(); ctx.fill(bounds)
+            for (tile, rect) in ordered {
+                if tile.isPrivate {
+                    UIColor.black.setFill(); ctx.fill(rect.insetBy(dx: -6, dy: -6))
+                    continue
+                }
+                theme.bg.setFill(); ctx.fill(rect)
+                if let picture = pictures[tile.id] {
+                    picture.draw(in: rect)
+                } else {
+                    let body = texts[tile.id] ?? (wm.tileContexts[tile.id]?.title ?? defaultTitle(tile.kind))
+                    let font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                    let lines = body.split(separator: "\n", omittingEmptySubsequences: false).suffix(Int(rect.height / 13)).joined(separator: "\n")
+                    (lines as NSString).draw(
+                        in: rect.insetBy(dx: ShellGeometry.terminalPadding, dy: ShellGeometry.terminalPadding),
+                        withAttributes: [.font: font, .foregroundColor: theme.fg]
+                    )
+                }
+                theme.fgMuted.setStroke()
+                ctx.stroke(rect)
+            }
+        }
+    }
+
+    /// Collects Set-of-Marks (`--som`) interactive rects inside a hidden agent space (skipping private/incognito tiles).
+    static func collectAgentSOMMarks(wm: WindowManager, session: String) async -> [ControlSightMark] {
+        guard !wm.lock.isLocked, let space = wm.desk.agentSpaces[session], let root = space.root else { return [] }
+        let bounds = CGRect(origin: .zero, size: AgentSpacePolicy.stageSize)
+        let ordered = root.layout(in: bounds, gap: ShellGeometry.innerGap)
+        var marks: [ControlSightMark] = []
+        var nextRef = 1
+
+        for (tile, tileRect) in ordered {
+            if tile.isPrivate || tile.isIncognito { continue }
+            if tile.kind == .web, let web = wm.webSurfaces.object(forKey: tile.id as NSUUID)?.web {
+                if let result = await ControlController.pageScript(web, ControlWebScript.elements),
+                   let list = result["elements"] as? [[String: Any]], !list.isEmpty {
+                    let vw = (result["viewportW"] as? NSNumber)?.doubleValue ?? 0
+                    let vh = (result["viewportH"] as? NSNumber)?.doubleValue ?? 0
+                    let vx = (result["viewportOffsetX"] as? NSNumber)?.doubleValue ?? 0
+                    let vy = (result["viewportOffsetY"] as? NSNumber)?.doubleValue ?? 0
+                    for item in list {
+                        guard marks.count < 60 else { break }
+                        guard let box = item["box"] as? [Any], box.count == 4,
+                              let bx = (box[0] as? NSNumber)?.doubleValue,
+                              let by = (box[1] as? NSNumber)?.doubleValue,
+                              let bw = (box[2] as? NSNumber)?.doubleValue,
+                              let bh = (box[3] as? NSNumber)?.doubleValue,
+                              let rect = ControlSightSOM.mapWebBox(
+                                  box: CGRect(x: bx, y: by, width: bw, height: bh),
+                                  viewportWidth: vw,
+                                  viewportHeight: vh,
+                                  viewportOffsetX: vx,
+                                  viewportOffsetY: vy,
+                                  webFrame: tileRect
+                              ) else { continue }
+                        let ref = (item["ref"] as? NSNumber)?.intValue ?? nextRef
+                        let role = (item["role"] as? String) ?? (item["tag"] as? String) ?? "control"
+                        let label = (item["label"] as? String) ?? (item["text"] as? String) ?? ""
+                        marks.append(ControlSightMark(ref: ref, rect: rect, role: role, label: label, tileId: tile.id.uuidString))
+                        nextRef = max(nextRef, ref + 1)
+                    }
+                    continue
+                }
+            }
+            guard marks.count < 60 else { break }
+            let title = wm.tileContexts[tile.id]?.title ?? defaultTitle(tile.kind)
+            marks.append(ControlSightMark(ref: nextRef, rect: tileRect, role: tile.kind.rawValue, label: title, tileId: tile.id.uuidString))
+            nextRef += 1
+        }
+        return marks
     }
 }

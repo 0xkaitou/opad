@@ -1,41 +1,47 @@
 #!/usr/bin/env python3
-"""opad-ctl: drive OPad's local HTTP control API (v1 & v2) from a shell. Python 3 standard library only.
+"""opad-ctl: drive OPad's local HTTP control API (v1/v2/v3) from a shell. Python 3 standard library only.
 
 The target is resolved in order: --host, $OPAD_URL, ~/.config/opad-ctl/config.json ("host"), or
 http://127.0.0.1:8491 (--host takes a host, host:port or a full URL). A bearer token comes from
 --token, $OPAD_TOKEN, or config.json ("token"); without one the device must allow keyless access for
 this peer (control.allowMeshReadOnly for read routes, control.allowMeshDrive for drive routes).
 
-  opad-ctl what                           compact orientation (workspace, focus, panel, theme, lock)
-  opad-ctl capabilities                   machine-readable v2 routes, settings, actions, and keys
+  opad-ctl what [--tiles]                 compact orientation (workspace, focus, panel, theme, lock, optional tiles)
+  opad-ctl fingerprint                    live-seat zero-interference fingerprint (workspace, focus, panel, saver, pasteboard count)
+  opad-ctl bg [--session NAME] CMD ...    hidden multi-session background agent spaces (sessions|open|tiles|batch|web|term|read|screenshot|clip|clean)
+  opad-ctl capabilities                   machine-readable routes, settings, actions, and keys
   opad-ctl state                          the shell as JSON (workspaces, windows, hosts, apps, bar, dock)
-  opad-ctl settings [KEY=VAL ...]         read all 29 settings or atomically patch live settings
+  opad-ctl settings [KEY=VAL ...]         read all settings or atomically patch live settings
   opad-ctl themes                         list themes and active wallpaper index
   opad-ctl theme NAME                     switch active theme by id, slug, or name
   opad-ctl wallpaper [next|INDEX]         cycle wallpaper or pick wallpaper index
   opad-ctl action NAME                    run an allowlisted WM, panel, or sync action
   opad-ctl screenshot [-o FILE] [--workspace N] [--format png|jpeg] [--max-width N]
+                      [--som] [--grid [STEP]] [--etag ETAG]
   opad-ctl content [ID]                   a tile's text, terminal lines, files or note (default: focused tile)
   opad-ctl workspace N                    switch to workspace 1..9 (alias: ws)
   opad-ctl open KIND [--url U] [--private] [--name NAME] [--host-name HOST] [--path P]
-                     [--app APP] [--slug SLUG] [--workspace N]
+                     [--app APP] [--slug SLUG] [--workspace N] [--wait-ready MS]
                                           KIND: browser webapp terminal files notes calc calculator viewer
-                                                gameStream localLinux sketch gameVibes settings
+                                                gameStream localLinux sketch gameVibes settings codex
   opad-ctl focus ID
   opad-ctl close [ID]
   opad-ctl float [ID] [--on|--off]        no flag toggles
   opad-ctl move [ID] --workspace N        move focused or target tile to workspace 1..9
   opad-ctl fullscreen [ID] [--on|--off]   set or toggle fullscreen on tile workspace
   opad-ctl resize [ID] DELTA              resize tile split/frame (clamped -0.4..0.4)
-  opad-ctl term send TEXT [--id ID] [--no-newline]
+  opad-ctl term send TEXT [--id ID] [--no-newline] [--wait-idle MS] [--wait-timeout MS]
   opad-ctl term key KEY [--id ID]         enter esc tab backspace space up down left right ctrl-{c,d,l,z,a,e,u,w}
   opad-ctl term reconnect [--id ID]
-  opad-ctl web ACTION [--id ID] [--url U] [--selector S] [--text T] [--value V]
-                      [--direction up|down|top|bottom] [--pixels N] [--key KEY]
-                                          ACTION: navigate back forward reload click fill read elements scroll press
-  opad-ctl batch JSON_OR_FILE [--continue] [--delay MS]
+  opad-ctl web ACTION [--id ID] [--url U] [--ref N] [--selector S] [--name NAME] [--role ROLE]
+                      [--text T] [--value V] [--clear] [--enter] [--direction up|down|top|bottom]
+                      [--pixels N] [--key KEY] [--wait-ms MS] [--return-elements] [--return-read]
+                      [--load] [--idle] [--settle-ms MS] [--wait-timeout MS]
+                                          ACTION: navigate back forward reload click fill read elements scroll press wait
+  opad-ctl batch JSON_OR_FILE [--continue] [--delay MS] [--no-atomic] [--restore-focus|--no-restore-focus]
                                           run up to 20 drive steps in one on-device chain
-  opad-ctl go NAME [--continue] [--delay MS]
+  opad-ctl pipe [FILE] [--stop-on-error]  run newline-delimited commands or JSONL over ONE keep-alive TCP socket
+  opad-ctl go NAME [--continue] [--delay MS] [--no-atomic] [--restore-focus|--no-restore-focus]
                                           execute a saved route from routes.json via /v1/batch
   opad-ctl route list|show|save|rm ...    manage saved routes in ~/.config/opad-ctl/routes.json
   opad-ctl config show|set ...            manage default host/token in ~/.config/opad-ctl/config.json
@@ -51,12 +57,13 @@ this peer (control.allowMeshReadOnly for read routes, control.allowMeshDrive for
                                           --app omarchy-action, or notify-send at critical, gets through
 """
 import argparse
+import http.client
 import json
 import os
+import shlex
+import socket
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:8491"
 
@@ -65,10 +72,11 @@ BOOL_SETTINGS = {
     "graveAsEscape", "instantDictation", "focusFollowsPointer", "passOptionArrows",
     "allowRemoteClipboardWrite", "persistClipboard", "gpuTerminal", "predictiveEcho",
     "bellNotifications", "cleanupUploads", "adBlock", "lockBiometric", "lockOnScreensaverWake",
+    "onDeviceLinuxKeepAlive", "defaultTerminalLocalLinux",
 }
 INT_SETTINGS = {
     "screensaverIdleSeconds", "wallpaperIndex", "terminalFontSize",
-    "lockIdleSeconds", "gameStreamBitrateMbps",
+    "lockIdleSeconds", "gameStreamBitrateMbps", "onDeviceLinuxRamMB",
 }
 STR_SETTINGS = {
     "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution",
@@ -99,6 +107,7 @@ OPEN_KIND_ALIASES = {
     "gamevibes": "gameVibes",
     "game-vibes": "gameVibes",
     "settings": "settings",
+    "codex": "codex",
 }
 
 
@@ -154,7 +163,7 @@ def base_url(host):
 
 
 def target(args):
-    """The base URL, or a clean exit 2 for one urllib cannot use (a space, a bad port) instead of a traceback."""
+    """The base URL, or a clean exit 2 for one http.client cannot use (a space, a bad port) instead of a traceback."""
     cfg_host = load_config().get("host") if not args.host and not os.environ.get("OPAD_URL") else None
     raw = args.host or os.environ.get("OPAD_URL") or cfg_host or DEFAULT_URL
     try:
@@ -172,40 +181,286 @@ def resolve_token(args):
     return args.token or os.environ.get("OPAD_TOKEN") or load_config().get("token")
 
 
-def request(args, method, path, body=None, query=None, raw=False):
+class KeepAliveClient:
+    """Persistent HTTP/1.1 Keep-Alive client with TCP_NODELAY using only Python stdlib http.client."""
+
+    def __init__(self, base, token=None, timeout=20.0, keep_alive=True):
+        self.base = base
+        self.token = token
+        self.timeout = timeout
+        self.keep_alive = keep_alive
+        split = urllib.parse.urlsplit(base)
+        self.scheme = split.scheme
+        self.host = split.hostname
+        self.port = split.port or (443 if split.scheme == "https" else 80)
+        self.base_path = split.path.rstrip("/")
+        self.conn = None
+        self.connect_count = 0
+
+    def _open(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+        if self.scheme == "https":
+            self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+        else:
+            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        self.conn.connect()
+        self.connect_count += 1
+        if self.conn.sock is not None:
+            try:
+                self.conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.conn = None
+
+    def send(self, method, path, body=None, query=None, extra_headers=None):
+        req_path = self.base_path + path
+        if query:
+            filtered = {k: v for k, v in query.items() if v is not None}
+            if filtered:
+                req_path += "?" + urllib.parse.urlencode(filtered)
+        data = None
+        headers = {
+            "Accept": "application/json",
+            "Connection": "keep-alive" if self.keep_alive else "close",
+        }
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if v is not None:
+                    headers[k] = str(v)
+        if body is not None:
+            data = json.dumps({k: v for k, v in body.items() if v is not None}).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        last_err = None
+        attempts = 2 if self.keep_alive else 1
+        for attempt in range(attempts):
+            reused = self.conn is not None and self.conn.sock is not None
+            try:
+                if not reused:
+                    self._open()
+                self.conn.request(method, req_path, body=data, headers=headers)
+                resp = self.conn.getresponse()
+                payload = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                conn_hdr = resp_headers.get("connection", "").lower()
+                if not self.keep_alive or resp.will_close or "close" in conn_hdr:
+                    self.close()
+                return status, payload, resp_headers
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                    http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as err:
+                last_err = err
+                self.close()
+                if reused and attempt + 1 < attempts:
+                    continue
+                raise
+            except (OSError, http.client.HTTPException):
+                self.close()
+                raise
+        raise last_err
+
+
+def request_full(args, method, path, body=None, query=None, raw=False, extra_headers=None, client=None):
     base = target(args)
-    url = base + path
-    if query:
-        url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-    data = None
-    headers = {"Accept": "application/json"}
-    token = resolve_token(args)
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    if body is not None:
-        data = json.dumps({k: v for k, v in body.items() if v is not None}).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    owned = client is None
+    active = client if client is not None else KeepAliveClient(base, resolve_token(args), args.timeout, keep_alive=False)
     try:
-        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
-            payload = resp.read()
-            return resp.status, payload if raw else decode(payload)
-    except urllib.error.HTTPError as err:
-        return err.code, decode(err.read())
-    except (urllib.error.URLError, OSError) as err:
-        sys.stderr.write("opad-ctl: cannot reach %s: %s\n" % (base, getattr(err, "reason", err)))
+        status, payload, headers = active.send(method, path, body=body, query=query, extra_headers=extra_headers)
+        if raw:
+            return status, payload, headers
+        return status, decode(payload), headers
+    except (OSError, http.client.HTTPException) as err:
+        sys.stderr.write("opad-ctl: cannot reach %s: %s\n" % (base, err))
         sys.exit(2)
+    finally:
+        if owned:
+            active.close()
+
+
+def request(args, method, path, body=None, query=None, raw=False, client=None):
+    status, payload, _ = request_full(args, method, path, body=body, query=query, raw=raw, client=client)
+    return status, payload
 
 
 def decode(payload):
+    if not payload:
+        return {}
     try:
         return json.loads(payload.decode() or "{}")
     except (ValueError, UnicodeDecodeError):
         return {"raw": payload[:200].decode(errors="replace")}
 
 
-def show(status, body):
-    print(json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False))
+def is_compact(args):
+    if args is None:
+        return False
+    if getattr(args, "json_out", False):
+        return False
+    if getattr(args, "compact", False):
+        return True
+    env = os.environ.get("OPAD_COMPACT", "").strip().lower()
+    return env in ("1", "true", "yes")
+
+
+def format_som_mark(mark):
+    cx = mark.get("cx")
+    cy = mark.get("cy")
+    if cx is None or cy is None:
+        box = mark.get("box")
+        if isinstance(box, list) and len(box) == 4:
+            try:
+                cx = int(round(float(box[0]) + float(box[2]) / 2.0))
+                cy = int(round(float(box[1]) + float(box[3]) / 2.0))
+            except (TypeError, ValueError):
+                cx, cy = "?", "?"
+        else:
+            cx, cy = "?", "?"
+    return "[%s] %s %r (%s,%s)" % (
+        mark.get("ref", "?"), mark.get("role", "?"),
+        mark.get("label", ""), cx, cy,
+    )
+
+def format_compact(status, body, kind=None):
+    if not isinstance(body, dict):
+        return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    if not (200 <= status < 300) or body.get("ok") is False:
+        err = body.get("error") or ("HTTP %d" % status)
+        return "ERR %d: %s" % (status, err)
+
+    if kind == "what":
+        ws = body.get("workspace", "-")
+        focused_obj = body.get("focused")
+        if isinstance(focused_obj, dict):
+            f_kind = (focused_obj.get("kind") or "").strip()
+            f_title = (focused_obj.get("title") or "").strip()
+            f_id = (focused_obj.get("id") or "").strip()[:8]
+            if f_kind and f_title and f_title.lower() != f_kind.lower():
+                focus = "%s:%s" % (f_kind, f_title[:32])
+            elif f_kind:
+                focus = "%s(%s)" % (f_kind, f_id) if f_id else f_kind
+            elif f_title:
+                focus = f_title[:32]
+            else:
+                focus = f_id or "-"
+        else:
+            focus = body.get("focusedTileId") or (focused_obj if isinstance(focused_obj, str) and focused_obj else "-")
+        theme = body.get("theme") or "-"
+        panel = body.get("panel") or "-"
+        lock = "locked" if body.get("locked") else "open"
+        counts = body.get("workspaceCounts")
+        counts_str = ""
+        if isinstance(counts, dict):
+            non_empty = ["%s:%s" % (k, counts[k]) for k in sorted(counts.keys(), key=lambda x: int(x) if str(x).isdigit() else 99) if counts[k]]
+            if non_empty:
+                counts_str = " ws_counts=" + ",".join(non_empty)
+        lines = ["ws=%s focus=%s theme=%s panel=%s lock=%s%s" % (ws, focus, theme, panel, lock, counts_str)]
+        tiles = body.get("tiles")
+        if isinstance(tiles, list):
+            for t in tiles:
+                if not isinstance(t, dict):
+                    continue
+                mark = "*" if t.get("focused") else "-"
+                flt = " [float]" if t.get("floating") else ""
+                rect = t.get("rect")
+                rstr = " [%s]" % ",".join(str(x) for x in rect) if isinstance(rect, list) and len(rect) == 4 else ""
+                lines.append("%s %s %s %r%s%s" % (mark, t.get("id", "?"), t.get("kind", "?"), t.get("title", ""), rstr, flt))
+        return "\n".join(lines)
+
+    if kind == "state":
+        active = body.get("active_workspace", body.get("activeWorkspace", "-"))
+        lines = ["active_ws=%s" % active]
+        workspaces = body.get("workspaces")
+        if isinstance(workspaces, list):
+            for ws in workspaces:
+                if not isinstance(ws, dict):
+                    continue
+                idx = ws.get("index", ws.get("workspace", "?"))
+                for w in ws.get("windows", ws.get("tiles", [])) or []:
+                    if not isinstance(w, dict):
+                        continue
+                    mark = "*" if w.get("focused") else "-"
+                    lines.append("ws%s %s %s %s %r" % (idx, mark, w.get("id", "?"), w.get("kind", "?"), w.get("title", "")))
+        return "\n".join(lines)
+
+    if kind == "web" and isinstance(body.get("elements"), list):
+        lines = []
+        for el in body["elements"]:
+            if not isinstance(el, dict):
+                continue
+            ref = el.get("ref", el.get("index", "?"))
+            role = el.get("role") or el.get("tag") or "?"
+            label = el.get("label") or el.get("text") or el.get("placeholder") or el.get("selector") or ""
+            cx = el.get("cx")
+            cy = el.get("cy")
+            pos = " (%s,%s)" % (cx, cy) if cx is not None and cy is not None else ""
+            lines.append("[%s] %s %r%s" % (ref, role, label, pos))
+        if not lines:
+            return "(no elements)"
+        return "\n".join(lines)
+
+    if kind == "term" and isinstance(body.get("lines"), list):
+        out = "\n".join(str(x) for x in body["lines"])
+        if body.get("timedOut"):
+            out = (out + "\n" if out else "") + "(timed out)"
+        return out if out else "ok"
+
+    if kind == "fingerprint":
+        return "ws=%s focus=%s panel=%s saver=%s pb=%s resp=%s bg=%s" % (
+            body.get("activeWorkspace", "-"),
+            body.get("focusedTileID") or "-",
+            body.get("panel") or "-",
+            "on" if body.get("screensaverActive") else "off",
+            body.get("pasteboardChangeCount", "-"),
+            body.get("firstResponderClass") or "-",
+            body.get("bgSessionCount", 0),
+        )
+
+    if kind == "bg-sessions":
+        sessions = body.get("sessions") or []
+        if not sessions:
+            return "(no bg sessions)"
+        return "\n".join("%s (%d): %s" % (x.get("name", "?"), x.get("tileCount", 0), ", ".join(x.get("titles") or [])) for x in sessions if isinstance(x, dict))
+
+    if kind == "bg-tiles":
+        tiles = body.get("tiles") or []
+        if not tiles:
+            return "(no bg tiles in %s)" % body.get("session", "default")
+        lines = ["bg=%s count=%d" % (body.get("session", "default"), len(tiles))]
+        for t in tiles:
+            if isinstance(t, dict):
+                mark = "*" if t.get("focused") else "-"
+                lines.append("%s %s %s %r" % (mark, t.get("id", "?"), t.get("kind", "?"), t.get("title", "")))
+        return "\n".join(lines)
+
+    if kind == "batch":
+        head = "batch ok=%s completed=%s/%s atomic=%s restored=%s" % (
+            body.get("ok"), body.get("completed"), body.get("total"),
+            body.get("atomic"), body.get("restoredFocus"))
+        if isinstance(body.get("what"), dict):
+            return head + "\n" + format_compact(200, body["what"], kind="what")
+        return head
+
+    return json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+
+
+def show(status, body, args=None, kind=None):
+    if is_compact(args):
+        print(format_compact(status, body, kind=kind))
+    else:
+        print(json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False))
     return 0 if 200 <= status < 300 else 1
 
 
@@ -285,10 +540,73 @@ def build_parser():
     p.add_argument("--host", help="host, host:port or URL (default $OPAD_URL, config.json, or %s)" % DEFAULT_URL)
     p.add_argument("--token", help="bearer token (default $OPAD_TOKEN or config.json)")
     p.add_argument("--timeout", type=float, default=20)
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--compact", action="store_true", help="terse 1-line/tabular output (50-70%% fewer tokens)")
+    fmt.add_argument("--json", dest="json_out", action="store_true", help="force full JSON output")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # Read / Orientation
-    sub.add_parser("what")
+    s = sub.add_parser("what")
+    s.add_argument("--tiles", action="store_true", help="include active workspace tiles and workspace counts")
+    s.add_argument("--workspace", "--ws", dest="workspace", type=int, help="inspect a specific workspace 1..9 without switching")
+    sub.add_parser("fingerprint")
+
+    # Hidden Multi-Session Background Agent Spaces (P2.1)
+    bg = sub.add_parser("bg", help="drive hidden multi-session background agent workspaces")
+    bg.add_argument("--session", default=None, help="bg session name ([a-z0-9_-]{1,24}, default 'default')")
+    bgsub = bg.add_subparsers(dest="bg_cmd", required=True)
+    bgsub.add_parser("sessions")
+    bgt = bgsub.add_parser("tiles")
+    bgt.add_argument("--session", dest="sub_session", default=None)
+    bgo = bgsub.add_parser("open")
+    bgo.add_argument("kind", choices=list(OPEN_KIND_ALIASES.keys()))
+    bgo.add_argument("--session", dest="sub_session", default=None)
+    bgo.add_argument("--url"); bgo.add_argument("--private", action="store_true"); bgo.add_argument("--name")
+    bgo.add_argument("--host-name", dest="host_name"); bgo.add_argument("--path")
+    bgo.add_argument("--wait-ready", dest="wait_ready", type=int)
+    bgb = bgsub.add_parser("batch")
+    bgb.add_argument("spec", help="JSON array/object, file path, or '-' for stdin")
+    bgb.add_argument("--session", dest="sub_session", default=None)
+    bgb.add_argument("--continue", dest="cont", action="store_true")
+    bgb.add_argument("--delay", type=int, default=None)
+    bgb.add_argument("--no-atomic", dest="no_atomic", action="store_true")
+    bgw = bgsub.add_parser("web")
+    bgw.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read", "elements", "scroll", "press", "wait"])
+    bgw.add_argument("--session", dest="sub_session", default=None)
+    bgw.add_argument("--id"); bgw.add_argument("--url"); bgw.add_argument("--selector"); bgw.add_argument("--text"); bgw.add_argument("--value")
+    bgw.add_argument("--ref", type=int); bgw.add_argument("--name"); bgw.add_argument("--role")
+    bgw.add_argument("--clear", action="store_true"); bgw.add_argument("--enter", action="store_true")
+    bgw.add_argument("--direction", choices=["up", "down", "top", "bottom"]); bgw.add_argument("--pixels", type=int); bgw.add_argument("--key")
+    bgw.add_argument("--wait-ms", dest="wait_ms", type=int)
+    bgw.add_argument("--return-elements", dest="return_elements", action="store_true")
+    bgw.add_argument("--return-read", dest="return_read", action="store_true")
+    bgw.add_argument("--load", action="store_true"); bgw.add_argument("--idle", action="store_true")
+    bgw.add_argument("--settle-ms", dest="settle_ms", type=int); bgw.add_argument("--wait-timeout", "--timeout-ms", "--timeout", dest="wait_timeout", type=int)
+    bgterm = bgsub.add_parser("term")
+    bgtsub = bgterm.add_subparsers(dest="bg_term_cmd", required=True)
+    bgts = bgtsub.add_parser("send")
+    bgts.add_argument("text"); bgts.add_argument("--session", dest="sub_session", default=None)
+    bgts.add_argument("--id"); bgts.add_argument("--no-newline", action="store_true")
+    bgts.add_argument("--wait-idle", dest="wait_idle", type=int); bgts.add_argument("--wait-timeout", "--timeout-ms", "--timeout", dest="wait_timeout", type=int)
+    bgtk = bgtsub.add_parser("key")
+    bgtk.add_argument("key"); bgtk.add_argument("--session", dest="sub_session", default=None); bgtk.add_argument("--id")
+    bgtr = bgtsub.add_parser("reconnect")
+    bgtr.add_argument("--session", dest="sub_session", default=None); bgtr.add_argument("--id")
+    bgr = bgsub.add_parser("read")
+    bgr.add_argument("id", nargs="?"); bgr.add_argument("--session", dest="sub_session", default=None)
+    bgs = bgsub.add_parser("screenshot")
+    bgs.add_argument("-o", "--output", default="opad-bg-screen.png")
+    bgs.add_argument("--session", dest="sub_session", default=None)
+    bgs.add_argument("--format", choices=["png", "jpeg"]); bgs.add_argument("--max-width", type=int)
+    bgs.add_argument("--som", action="store_true"); bgs.add_argument("--grid", nargs="?", const=200, type=int, default=None)
+    bgs.add_argument("--etag")
+    bgc = bgsub.add_parser("clip")
+    bgc.add_argument("clip_args", nargs="*", metavar="[get | set TEXT | TEXT]")
+    bgc.add_argument("--set", dest="clip_set", default=None, help="write TEXT into the bg session clipboard")
+    bgc.add_argument("--session", dest="sub_session", default=None)
+    bgcl = bgsub.add_parser("clean")
+    bgcl.add_argument("--session", dest="sub_session", default=None)
+    bgcl.add_argument("--all", dest="clean_all", action="store_true")
     sub.add_parser("capabilities")
     sub.add_parser("state")
     s = sub.add_parser("settings")
@@ -299,7 +617,7 @@ def build_parser():
     s = sub.add_parser("wallpaper")
     s.add_argument("target", nargs="?", default="next", help="'next' (default) or non-negative wallpaper index")
     s = sub.add_parser("action")
-    s.add_argument("name", help="allowlisted Control API v2 action name")
+    s.add_argument("name", help="allowlisted Control API action name")
 
     # Screen & content
     s = sub.add_parser("screenshot")
@@ -307,19 +625,25 @@ def build_parser():
     s.add_argument("--workspace", "--ws", dest="workspace", type=int)
     s.add_argument("--format", choices=["png", "jpeg"])
     s.add_argument("--max-width", type=int)
+    s.add_argument("--som", action="store_true", help="draw numbered Set-of-Marks badges and emit ref legend")
+    s.add_argument("--grid", nargs="?", const=200, type=int, default=None, help="overlay pixel ruler grid (default step 200)")
+    s.add_argument("--etag", help="send If-None-Match ETag; exits 0 with no write on 304 Not Modified")
     s = sub.add_parser("content"); s.add_argument("id", nargs="?")
 
     # Workspaces & Tiles
     s = sub.add_parser("workspace", aliases=["ws"]); s.add_argument("n", type=int)
     s = sub.add_parser("open")
     s.add_argument("kind", choices=list(OPEN_KIND_ALIASES.keys()))
+    s.add_argument("target", nargs="?", default=None, help="optional positional URL/path/name")
     s.add_argument("--url"); s.add_argument("--private", action="store_true"); s.add_argument("--name")
+    s.add_argument("--focus", action="store_true", help="switch active workspace to --workspace when opening")
     s.add_argument("--host-name", dest="host_name", help="host name/id from the config"); s.add_argument("--path")
     s.add_argument("--app", choices=["steam", "heroic", "desktop", "test-pattern"], help="gameStream app preset")
     s.add_argument("--slug", help="gameVibes game slug")
     s.add_argument("--workspace", "--ws", dest="workspace", type=int)
+    s.add_argument("--wait-ready", dest="wait_ready", type=int, help="await tile ready on-device (ms, 0..10000)")
     s = sub.add_parser("focus"); s.add_argument("id")
-    s = sub.add_parser("close"); s.add_argument("id", nargs="?")
+    s = sub.add_parser("close"); s.add_argument("id", nargs="?"); s.add_argument("--workspace", "--ws", dest="workspace", type=int)
     s = sub.add_parser("float"); s.add_argument("id", nargs="?")
     g = s.add_mutually_exclusive_group(); g.add_argument("--on", action="store_true"); g.add_argument("--off", action="store_true")
     s = sub.add_parser("move")
@@ -338,6 +662,8 @@ def build_parser():
     ts.add_argument("text")
     ts.add_argument("--id")
     ts.add_argument("--no-newline", action="store_true")
+    ts.add_argument("--wait-idle", dest="wait_idle", type=int, help="wait on-device until output goes quiet (ms, 50..3000)")
+    ts.add_argument("--wait-timeout", "--timeout-ms", "--timeout", dest="wait_timeout", type=int, help="max wait timeout for --wait-idle (ms, 100..10000)")
     tk = tsub.add_parser("key")
     tk.add_argument("key")
     tk.add_argument("--id")
@@ -346,22 +672,61 @@ def build_parser():
 
     # Web driving
     s = sub.add_parser("web")
-    s.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read", "elements", "scroll", "press"])
+    s.add_argument("action", choices=["navigate", "back", "forward", "reload", "click", "fill", "read", "elements", "scroll", "press", "wait"])
     s.add_argument("--id"); s.add_argument("--url"); s.add_argument("--selector"); s.add_argument("--text"); s.add_argument("--value")
+    s.add_argument("--ref", type=int, help="semantic element ref from web elements / screenshot --som")
+    s.add_argument("--name", help="accessible label/name substring match")
+    s.add_argument("--role", help="ARIA/semantic role filter (button, link, textbox, ...)")
+    s.add_argument("--clear", action="store_true", help="clear existing input value before filling")
+    s.add_argument("--enter", action="store_true", help="press Enter / submit after filling")
     s.add_argument("--direction", choices=["up", "down", "top", "bottom"])
     s.add_argument("--pixels", type=int)
     s.add_argument("--key")
+    s.add_argument("--wait-ms", dest="wait_ms", type=int, help="settle delay after click/fill/navigate (ms, 0..5000)")
+    s.add_argument("--return-elements", dest="return_elements", action="store_true", help="return updated DOM elements inline")
+    s.add_argument("--return-read", dest="return_read", action="store_true", help="return updated page text inline")
+    s.add_argument("--load", action="store_true", help="web wait: wait for current page navigation to finish")
+    s.add_argument("--idle", action="store_true", help="web wait: wait for DOM mutations to settle")
+    s.add_argument("--settle-ms", dest="settle_ms", type=int, help="web wait --idle settle window (ms, 50..5000)")
+    s.add_argument("--wait-timeout", "--timeout-ms", "--timeout", dest="wait_timeout", type=int, help="web wait timeout (ms, 100..15000)")
 
-    # T2 Batch & T3 Routes & Config
+    # Programmatic PencilKit Sketchpad drawing
+    s = sub.add_parser("pencil", help="draw Apple PencilKit vector strokes onto sketchpad tiles")
+    psub = s.add_subparsers(dest="pencil_cmd", required=True)
+    pd = psub.add_parser("draw")
+    pd.add_argument("--id", help="target specific sketchpad tile UUID (active or background workspace)")
+    pd.add_argument("--workspace", "--ws", dest="workspace", type=int, help="workspace-spanning mode across all sketchpads on workspace 1..9")
+    pd.add_argument("--clear", action="store_true", help="replace existing drawing instead of appending")
+    pd.add_argument("--normalized", action="store_true", help="treat coordinates as 0..1 normalized space")
+    pd.add_argument("--color", help="stroke hex color (#RRGGBB or #RRGGBBAA) for --points")
+    pd.add_argument("--width", type=float, help="stroke width (1..64) for --points")
+    pd.add_argument("--tool", choices=["pen", "monoline", "marker", "pencil"], help="PencilKit ink tool for --points")
+    pd.add_argument("--json", dest="pencil_json", help="JSON request object or strokes array")
+    pd.add_argument("--file", dest="pencil_file", help="path to JSON request/strokes file (or '-' for stdin)")
+    pd.add_argument("--points", help="semicolon-separated polyline 'x,y;x,y;...'")
+
+    # T2 Batch & Pipe & T3 Routes & Config
     s = sub.add_parser("batch")
     s.add_argument("spec", help="JSON array/object, file path, or '-' for stdin")
     s.add_argument("--continue", dest="cont", action="store_true", help="keep executing remaining steps on error")
     s.add_argument("--delay", type=int, default=None, help="delay in ms between steps (0..2000)")
+    s.add_argument("--no-atomic", dest="no_atomic", action="store_true", help="disable 1-frame animation-free atomic batching")
+    rf = s.add_mutually_exclusive_group()
+    rf.add_argument("--restore-focus", dest="restore_focus", action="store_true", default=None)
+    rf.add_argument("--no-restore-focus", dest="restore_focus", action="store_false")
+
+    s = sub.add_parser("pipe")
+    s.add_argument("file", nargs="?", default="-", help="command file or '-' for stdin (default)")
+    s.add_argument("--stop-on-error", dest="stop_on_error", action="store_true", help="stop on first non-2xx command")
 
     s = sub.add_parser("go")
     s.add_argument("name", help="saved route name")
     s.add_argument("--continue", dest="cont", action="store_true", help="keep executing remaining steps on error")
     s.add_argument("--delay", type=int, default=None, help="delay in ms between steps (0..2000)")
+    s.add_argument("--no-atomic", dest="no_atomic", action="store_true")
+    rf = s.add_mutually_exclusive_group()
+    rf.add_argument("--restore-focus", dest="restore_focus", action="store_true", default=None)
+    rf.add_argument("--no-restore-focus", dest="restore_focus", action="store_false")
 
     s = sub.add_parser("route")
     rsub = s.add_subparsers(dest="route_cmd", required=True)
@@ -390,23 +755,243 @@ def build_parser():
     s.add_argument("--app"); s.add_argument("--urgency", choices=["low", "normal", "critical"])
     s.add_argument("--sticky", action="store_true"); s.add_argument("--transient", action="store_true")
     s.add_argument("--timeout", type=int); s.add_argument("--replaces"); s.add_argument("--group"); s.add_argument("--glyph")
+    s.add_argument("--workspace", type=int, choices=range(1, 10), metavar="N")
+    s.add_argument("--tile")
     return p
 
 
-def main(argv=None):
-    p = build_parser()
-    args = p.parse_args(argv)
+def run_pipe(args, parser):
+    if args.file == "-":
+        lines = sys.stdin.read().splitlines()
+    else:
+        try:
+            with open(args.file, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as err:
+            sys.stderr.write("opad-ctl: cannot read pipe file %r: %s\n" % (args.file, err))
+            return 2
 
+    client = KeepAliveClient(target(args), resolve_token(args), args.timeout, keep_alive=True)
+    prefix = []
+    if args.host:
+        prefix.extend(["--host", args.host])
+    if args.token:
+        prefix.extend(["--token", args.token])
+    if args.timeout != 20:
+        prefix.extend(["--timeout", str(args.timeout)])
+    if args.compact:
+        prefix.append("--compact")
+    elif args.json_out:
+        prefix.append("--json")
+
+    rc = 0
+    try:
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                except ValueError as err:
+                    sys.stderr.write("opad-ctl pipe: invalid JSONL: %s\n" % err)
+                    rc = 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                if not isinstance(obj, dict):
+                    sys.stderr.write("opad-ctl pipe: JSONL line must be an object\n")
+                    rc = 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                path = obj.get("path") or obj.get("route")
+                if not isinstance(path, str) or not path.startswith("/"):
+                    sys.stderr.write("opad-ctl pipe: JSONL object requires 'path' or 'route'\n")
+                    rc = 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                body = obj.get("body")
+                method = (obj.get("method") or ("POST" if body is not None else "GET")).upper()
+                query = obj.get("query") if isinstance(obj.get("query"), dict) else None
+                status, resp_body = request(args, method, path, body=body, query=query, client=client)
+                step_rc = show(status, resp_body, args=args)
+            else:
+                try:
+                    tokens = shlex.split(line)
+                except ValueError as err:
+                    sys.stderr.write("opad-ctl pipe: %s\n" % err)
+                    rc = 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                if not tokens:
+                    continue
+                if tokens[0] == "pipe":
+                    sys.stderr.write("opad-ctl pipe: recursive pipe is not allowed\n")
+                    rc = 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                try:
+                    sub_args = parser.parse_args(prefix + tokens)
+                except SystemExit as ex:
+                    step_rc = int(ex.code) if isinstance(ex.code, int) else 2
+                    rc = step_rc or 2
+                    if args.stop_on_error:
+                        return rc
+                    continue
+                step_rc = dispatch(sub_args, parser=parser, client=client)
+            if step_rc != 0:
+                rc = step_rc
+                if args.stop_on_error:
+                    return rc
+    finally:
+        client.close()
+    return rc
+
+
+def dispatch(args, parser=None, client=None):
     c = args.cmd
+    if c == "pipe":
+        return run_pipe(args, parser or build_parser())
     if c == "what":
-        return show(*request(args, "GET", "/v1/what"))
+        query = {}
+        if args.tiles or args.workspace is not None:
+            query["tiles"] = 1
+        if args.workspace is not None:
+            query["workspace"] = args.workspace
+        return show(*request(args, "GET", "/v1/what", query=query or None, client=client), args=args, kind="what")
+    if c == "fingerprint":
+        return show(*request(args, "GET", "/v1/fingerprint", client=client), args=args, kind="fingerprint")
+    if c == "bg":
+        session = getattr(args, "sub_session", None) or getattr(args, "session", None) or "default"
+        bc = args.bg_cmd
+        if bc == "sessions":
+            return show(*request(args, "GET", "/v1/bg/sessions", client=client), args=args, kind="bg-sessions")
+        if bc == "tiles":
+            return show(*request(args, "GET", "/v1/bg/tiles", query={"session": session}, client=client), args=args, kind="bg-tiles")
+        if bc == "open":
+            kind = OPEN_KIND_ALIASES[args.kind]
+            return show(*request(args, "POST", "/v1/bg/open", {
+                "session": session, "kind": kind, "url": args.url,
+                "private": True if args.private else None, "name": args.name,
+                "host": args.host_name, "path": args.path, "waitReadyMs": args.wait_ready}, client=client), args=args)
+        if bc == "batch":
+            try:
+                payload = load_batch_spec(args.spec)
+            except ValueError as err:
+                sys.stderr.write("opad-ctl: %s\n" % err)
+                return 2
+            payload["session"] = session
+            if args.cont:
+                payload["stopOnError"] = False
+            elif "stopOnError" not in payload:
+                payload["stopOnError"] = True
+            if args.delay is not None:
+                payload["delayMs"] = args.delay
+            if args.no_atomic:
+                payload["atomic"] = False
+            return show(*request(args, "POST", "/v1/bg/batch", payload, client=client), args=args, kind="batch")
+        if bc == "web":
+            return show(*request(args, "POST", "/v1/bg/web", {
+                "session": session, "action": args.action, "id": args.id, "url": args.url, "selector": args.selector,
+                "ref": args.ref, "name": args.name, "role": args.role, "text": args.text, "value": args.value,
+                "clear": True if args.clear else None, "enter": True if args.enter else None,
+                "direction": args.direction, "pixels": args.pixels, "key": args.key, "waitMs": args.wait_ms,
+                "returnElements": True if args.return_elements else None,
+                "returnRead": True if args.return_read else None,
+                "load": True if args.load else None, "idle": True if args.idle else None,
+                "settleMs": args.settle_ms, "timeoutMs": args.wait_timeout}, client=client), args=args, kind="web")
+        if bc == "term":
+            if args.bg_term_cmd == "send":
+                return show(*request(args, "POST", "/v1/bg/terminal/input", {
+                    "session": session, "id": args.id, "text": args.text, "newline": not args.no_newline,
+                    "waitIdleMs": args.wait_idle, "timeoutMs": args.wait_timeout}, client=client), args=args, kind="term")
+            if args.bg_term_cmd == "key":
+                return show(*request(args, "POST", "/v1/bg/terminal/input", {"session": session, "id": args.id, "key": args.key}, client=client), args=args, kind="term")
+            if args.bg_term_cmd == "reconnect":
+                return show(*request(args, "POST", "/v1/bg/terminal/input", {"session": session, "id": args.id, "reconnect": True}, client=client), args=args, kind="term")
+        if bc == "read":
+            return show(*request(args, "GET", "/v1/bg/content", query={"session": session, "id": args.id}, client=client), args=args)
+        if bc == "screenshot":
+            extra_headers = {"If-None-Match": args.etag} if args.etag else None
+            status, body, headers = request_full(
+                args, "GET", "/v1/bg/screen", raw=True, extra_headers=extra_headers, client=client,
+                query={
+                    "session": session, "format": args.format, "max_width": args.max_width,
+                    "som": 1 if args.som else None, "grid": args.grid,
+                },
+            )
+            if status == 304:
+                etag = headers.get("etag")
+                if getattr(args, "json_out", False):
+                    payload = {"ok": True, "notModified": True}
+                    if etag:
+                        payload["etag"] = etag
+                    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+                else:
+                    print("not-modified" + (" " + etag if etag else ""))
+                return 0
+            if status != 200:
+                return show(status, decode(body), args=args)
+            with open(args.output, "wb") as f:
+                f.write(body)
+            etag = headers.get("etag")
+            refs_raw = headers.get("x-opad-refs")
+            refs = None
+            if refs_raw:
+                try:
+                    refs = json.loads(refs_raw)
+                except ValueError:
+                    refs = None
+            if getattr(args, "json_out", False):
+                meta = {"ok": True, "output": args.output, "bytes": len(body), "session": session}
+                if etag:
+                    meta["etag"] = etag
+                if refs is not None:
+                    meta["refs"] = refs
+                print(json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False))
+            else:
+                print(args.output)
+                if args.som and isinstance(refs, list):
+                    for mark in refs:
+                        if isinstance(mark, dict):
+                            print(format_som_mark(mark))
+            return 0
+        if bc == "clip":
+            cargs = list(getattr(args, "clip_args", None) or [])
+            cset = getattr(args, "clip_set", None)
+            if cset is not None:
+                if cargs:
+                    sys.stderr.write("opad-ctl: bg clip --set cannot be combined with positional arguments\n")
+                    return 2
+                return show(*request(args, "POST", "/v1/bg/clip", {"session": session, "text": cset}, client=client), args=args)
+            if not cargs:
+                return show(*request(args, "GET", "/v1/bg/clip", query={"session": session}, client=client), args=args)
+            if cargs[0] == "get":
+                if len(cargs) > 1:
+                    sys.stderr.write("opad-ctl: bg clip get takes no extra arguments\n")
+                    return 2
+                return show(*request(args, "GET", "/v1/bg/clip", query={"session": session}, client=client), args=args)
+            if cargs[0] == "set":
+                if len(cargs) < 2:
+                    sys.stderr.write("opad-ctl: bg clip set requires TEXT\n")
+                    return 2
+                return show(*request(args, "POST", "/v1/bg/clip", {"session": session, "text": " ".join(cargs[1:])}, client=client), args=args)
+            return show(*request(args, "POST", "/v1/bg/clip", {"session": session, "text": " ".join(cargs)}, client=client), args=args)
+        if bc == "clean":
+            if args.clean_all:
+                return show(*request(args, "POST", "/v1/bg/clean", {"all": True}, client=client), args=args)
+            return show(*request(args, "POST", "/v1/bg/clean", {"session": session}, client=client), args=args)
     if c == "capabilities":
-        return show(*request(args, "GET", "/v1/capabilities"))
+        return show(*request(args, "GET", "/v1/capabilities", client=client), args=args)
     if c == "state":
-        return show(*request(args, "GET", "/v1/state"))
+        return show(*request(args, "GET", "/v1/state", client=client), args=args, kind="state")
     if c == "settings":
         if not args.pairs:
-            return show(*request(args, "GET", "/v1/settings"))
+            return show(*request(args, "GET", "/v1/settings", client=client), args=args)
         body = {}
         try:
             for pair in args.pairs:
@@ -415,15 +1000,15 @@ def main(argv=None):
         except ValueError as err:
             sys.stderr.write("opad-ctl: %s\n" % err)
             return 2
-        return show(*request(args, "POST", "/v1/settings", body))
+        return show(*request(args, "POST", "/v1/settings", body, client=client), args=args)
     if c == "themes":
-        return show(*request(args, "GET", "/v1/themes"))
+        return show(*request(args, "GET", "/v1/themes", client=client), args=args)
     if c == "theme":
-        return show(*request(args, "POST", "/v1/settings", {"theme": args.name}))
+        return show(*request(args, "POST", "/v1/settings", {"theme": args.name}, client=client), args=args)
     if c == "wallpaper":
         val = args.target.strip()
         if val.lower() == "next":
-            return show(*request(args, "POST", "/v1/action", {"action": "cycle-wallpaper"}))
+            return show(*request(args, "POST", "/v1/action", {"action": "cycle-wallpaper"}, client=client), args=args)
         try:
             idx = int(val, 10)
             if idx < 0:
@@ -431,48 +1016,98 @@ def main(argv=None):
         except ValueError:
             sys.stderr.write("opad-ctl: wallpaper target must be 'next' or a non-negative integer\n")
             return 2
-        return show(*request(args, "POST", "/v1/settings", {"wallpaperIndex": idx}))
+        return show(*request(args, "POST", "/v1/settings", {"wallpaperIndex": idx}, client=client), args=args)
     if c == "action":
-        return show(*request(args, "POST", "/v1/action", {"action": args.name}))
+        return show(*request(args, "POST", "/v1/action", {"action": args.name}, client=client), args=args)
     if c == "screenshot":
-        status, body = request(args, "GET", "/v1/screenshot", raw=True,
-                               query={"workspace": args.workspace, "format": args.format, "max_width": args.max_width})
+        extra_headers = {"If-None-Match": args.etag} if args.etag else None
+        status, body, headers = request_full(
+            args, "GET", "/v1/screenshot", raw=True, extra_headers=extra_headers, client=client,
+            query={
+                "workspace": args.workspace,
+                "format": args.format,
+                "max_width": args.max_width,
+                "som": 1 if args.som else None,
+                "grid": args.grid,
+            },
+        )
+        if status == 304:
+            etag = headers.get("etag")
+            if getattr(args, "json_out", False):
+                payload = {"ok": True, "notModified": True}
+                if etag:
+                    payload["etag"] = etag
+                print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+            else:
+                print("not-modified" + (" " + etag if etag else ""))
+            return 0
         if status != 200:
-            return show(status, decode(body))
+            return show(status, decode(body), args=args)
         with open(args.output, "wb") as f:
             f.write(body)
-        print(args.output)
+        etag = headers.get("etag")
+        refs_raw = headers.get("x-opad-refs")
+        refs = None
+        if refs_raw:
+            try:
+                refs = json.loads(refs_raw)
+            except ValueError:
+                refs = None
+        if getattr(args, "json_out", False):
+            meta = {"ok": True, "output": args.output, "bytes": len(body)}
+            if etag:
+                meta["etag"] = etag
+            if refs is not None:
+                meta["refs"] = refs
+            print(json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False))
+        else:
+            print(args.output)
+            if args.som and isinstance(refs, list):
+                for mark in refs:
+                    if isinstance(mark, dict):
+                        print(format_som_mark(mark))
         return 0
     if c == "content":
-        return show(*request(args, "GET", "/v1/tile/content", query={"id": args.id}))
+        return show(*request(args, "GET", "/v1/tile/content", query={"id": args.id}, client=client), args=args)
     if c in ("workspace", "ws"):
-        return show(*request(args, "POST", "/v1/workspace", {"workspace": args.n}))
+        return show(*request(args, "POST", "/v1/workspace", {"workspace": args.n}, client=client), args=args)
     if c == "open":
         kind = OPEN_KIND_ALIASES[args.kind]
+        url = args.url
+        path = args.path
+        name = args.name
+        if args.target:
+            if kind in ("browser", "webapp") and not url and (args.target.startswith("http://") or args.target.startswith("https://")):
+                url = args.target
+            elif kind in ("files", "viewer") and not path:
+                path = args.target
+            elif not name:
+                name = args.target
         return show(*request(args, "POST", "/v1/tile/open", {
-            "kind": kind, "url": args.url, "private": True if args.private else None, "name": args.name,
-            "host": args.host_name, "path": args.path, "app": args.app, "slug": args.slug,
-            "workspace": args.workspace}))
+            "kind": kind, "url": url, "private": True if args.private else None, "name": name,
+            "host": args.host_name, "path": path, "app": args.app, "slug": args.slug,
+            "workspace": args.workspace, "waitReadyMs": args.wait_ready,
+            "focus": True if args.focus else None}, client=client), args=args)
     if c == "focus":
-        return show(*request(args, "POST", "/v1/tile/focus", {"id": args.id}))
+        return show(*request(args, "POST", "/v1/tile/focus", {"id": args.id}, client=client), args=args)
     if c == "close":
-        return show(*request(args, "POST", "/v1/tile/close", {"id": args.id}))
+        return show(*request(args, "POST", "/v1/tile/close", {"id": args.id, "workspace": args.workspace}, client=client), args=args)
     if c == "float":
         body = {"id": args.id}
         if args.on or args.off:
             body["floating"] = bool(args.on)
         else:
             body["toggleFloat"] = True
-        return show(*request(args, "POST", "/v1/tile/layout", body))
+        return show(*request(args, "POST", "/v1/tile/layout", body, client=client), args=args)
     if c == "move":
-        return show(*request(args, "POST", "/v1/tile/move", {"id": args.id, "workspace": args.workspace}))
+        return show(*request(args, "POST", "/v1/tile/move", {"id": args.id, "workspace": args.workspace}, client=client), args=args)
     if c == "fullscreen":
         body = {"id": args.id}
         if args.on or args.off:
             body["fullscreen"] = bool(args.on)
         else:
             body["toggle"] = True
-        return show(*request(args, "POST", "/v1/tile/fullscreen", body))
+        return show(*request(args, "POST", "/v1/tile/fullscreen", body, client=client), args=args)
     if c == "resize":
         if len(args.args) == 1:
             tile_id, raw_delta = None, args.args[0]
@@ -486,20 +1121,94 @@ def main(argv=None):
         except ValueError:
             sys.stderr.write("opad-ctl: resize delta must be a number (got %r)\n" % raw_delta)
             return 2
-        return show(*request(args, "POST", "/v1/tile/resize", {"id": tile_id, "delta": delta}))
+        return show(*request(args, "POST", "/v1/tile/resize", {"id": tile_id, "delta": delta}, client=client), args=args)
     if c == "term":
         if args.term_cmd == "send":
             return show(*request(args, "POST", "/v1/terminal/input", {
-                "id": args.id, "text": args.text, "newline": not args.no_newline}))
+                "id": args.id, "text": args.text, "newline": not args.no_newline,
+                "waitIdleMs": args.wait_idle, "timeoutMs": args.wait_timeout}, client=client), args=args, kind="term")
         if args.term_cmd == "key":
-            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "key": args.key}))
+            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "key": args.key}, client=client), args=args, kind="term")
         if args.term_cmd == "reconnect":
-            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "reconnect": True}))
+            return show(*request(args, "POST", "/v1/terminal/input", {"id": args.id, "reconnect": True}, client=client), args=args, kind="term")
     if c == "web":
         return show(*request(args, "POST", "/v1/web", {
             "action": args.action, "id": args.id, "url": args.url, "selector": args.selector,
-            "text": args.text, "value": args.value, "direction": args.direction,
-            "pixels": args.pixels, "key": args.key}))
+            "ref": args.ref, "name": args.name, "role": args.role,
+            "text": args.text, "value": args.value,
+            "clear": True if args.clear else None, "enter": True if args.enter else None,
+            "direction": args.direction, "pixels": args.pixels, "key": args.key,
+            "waitMs": args.wait_ms,
+            "returnElements": True if args.return_elements else None,
+            "returnRead": True if args.return_read else None,
+            "load": True if args.load else None,
+            "idle": True if args.idle else None,
+            "settleMs": args.settle_ms,
+            "timeoutMs": args.wait_timeout}, client=client), args=args, kind="web")
+    if c == "pencil":
+        if args.pencil_cmd == "draw":
+            payload = {}
+            if args.pencil_json is not None or args.pencil_file is not None:
+                try:
+                    if args.pencil_file is not None:
+                        if args.pencil_file == "-":
+                            raw = sys.stdin.read()
+                        else:
+                            with open(args.pencil_file, "r", encoding="utf-8") as pf:
+                                raw = pf.read()
+                    else:
+                        raw = args.pencil_json
+                    parsed = json.loads(raw)
+                except (OSError, ValueError) as err:
+                    sys.stderr.write("opad-ctl: invalid pencil payload: %s\n" % err)
+                    return 2
+                if isinstance(parsed, list):
+                    payload = {"strokes": parsed}
+                elif isinstance(parsed, dict):
+                    payload = dict(parsed)
+                else:
+                    sys.stderr.write("opad-ctl: pencil JSON must be an object or strokes array\n")
+                    return 2
+            elif args.points is not None:
+                pts = []
+                for tok in args.points.split(";"):
+                    tok = tok.strip()
+                    if not tok:
+                        continue
+                    parts = [p.strip() for p in tok.split(",")]
+                    if len(parts) != 2:
+                        sys.stderr.write("opad-ctl: --points entries must be 'x,y' pairs separated by ';'\n")
+                        return 2
+                    try:
+                        pts.append([float(parts[0]), float(parts[1])])
+                    except ValueError:
+                        sys.stderr.write("opad-ctl: invalid coordinate in --points: %r\n" % tok)
+                        return 2
+                if not pts:
+                    sys.stderr.write("opad-ctl: --points requires at least one 'x,y' coordinate\n")
+                    return 2
+                stroke = {"points": pts}
+                if args.color:
+                    stroke["color"] = args.color
+                if args.width is not None:
+                    stroke["width"] = args.width
+                if args.tool:
+                    stroke["tool"] = args.tool
+                payload = {"strokes": [stroke]}
+            elif args.clear:
+                payload = {"strokes": []}
+            else:
+                sys.stderr.write("opad-ctl: pencil draw requires --json, --file, --points, or --clear\n")
+                return 2
+            if args.id is not None:
+                payload["id"] = args.id
+            if args.workspace is not None:
+                payload["workspace"] = args.workspace
+            if args.clear:
+                payload["clear"] = True
+            if args.normalized:
+                payload["normalized"] = True
+            return show(*request(args, "POST", "/v1/pencil/draw", payload, client=client), args=args)
     if c == "batch":
         try:
             payload = load_batch_spec(args.spec)
@@ -512,11 +1221,15 @@ def main(argv=None):
             payload["stopOnError"] = True
         if args.delay is not None:
             payload["delayMs"] = args.delay
-        return show(*request(args, "POST", "/v1/batch", payload))
+        if args.no_atomic:
+            payload["atomic"] = False
+        if args.restore_focus is not None:
+            payload["restoreFocus"] = args.restore_focus
+        return show(*request(args, "POST", "/v1/batch", payload, client=client), args=args, kind="batch")
     if c == "go":
         routes = load_json_file(routes_path())
         if args.name not in routes:
-            return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
+            return show(404, {"ok": False, "error": "unknown route: %s" % args.name}, args=args)
         entry = routes[args.name]
         payload = {"steps": entry} if isinstance(entry, list) else dict(entry)
         if args.cont:
@@ -525,17 +1238,21 @@ def main(argv=None):
             payload["stopOnError"] = True
         if args.delay is not None:
             payload["delayMs"] = args.delay
-        return show(*request(args, "POST", "/v1/batch", payload))
+        if args.no_atomic:
+            payload["atomic"] = False
+        if args.restore_focus is not None:
+            payload["restoreFocus"] = args.restore_focus
+        return show(*request(args, "POST", "/v1/batch", payload, client=client), args=args, kind="batch")
     if c == "route":
         path = routes_path()
         routes = load_json_file(path)
         if args.route_cmd == "list":
             summary = {k: len(v["steps"] if isinstance(v, dict) else v) for k, v in sorted(routes.items())}
-            return show(200, {"ok": True, "routes": sorted(routes.keys()), "counts": summary, "path": path})
+            return show(200, {"ok": True, "routes": sorted(routes.keys()), "counts": summary, "path": path}, args=args)
         if args.route_cmd == "show":
             if args.name not in routes:
-                return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
-            return show(200, {"ok": True, "name": args.name, "steps": routes[args.name]})
+                return show(404, {"ok": False, "error": "unknown route: %s" % args.name}, args=args)
+            return show(200, {"ok": True, "name": args.name, "steps": routes[args.name]}, args=args)
         if args.route_cmd == "save":
             try:
                 spec = load_batch_spec(args.spec)
@@ -547,19 +1264,19 @@ def main(argv=None):
                 return 2
             routes[args.name] = spec["steps"]
             save_json_file(path, routes)
-            return show(200, {"ok": True, "saved": args.name, "steps": len(spec["steps"]), "path": path})
+            return show(200, {"ok": True, "saved": args.name, "steps": len(spec["steps"]), "path": path}, args=args)
         if args.route_cmd == "rm":
             if args.name not in routes:
-                return show(404, {"ok": False, "error": "unknown route: %s" % args.name})
+                return show(404, {"ok": False, "error": "unknown route: %s" % args.name}, args=args)
             del routes[args.name]
             save_json_file(path, routes)
-            return show(200, {"ok": True, "removed": args.name})
+            return show(200, {"ok": True, "removed": args.name}, args=args)
     if c == "config":
         path = config_path()
         cfg = load_config()
         if args.config_cmd == "show":
             masked = {"host": cfg.get("host") or DEFAULT_URL, "hasToken": bool(cfg.get("token")), "path": path}
-            return show(200, {"ok": True, "config": masked})
+            return show(200, {"ok": True, "config": masked}, args=args)
         if args.config_cmd == "set":
             if args.cfg_host:
                 cfg["host"] = args.cfg_host.strip()
@@ -568,22 +1285,29 @@ def main(argv=None):
             if args.clear_token:
                 cfg.pop("token", None)
             save_json_file(path, cfg, mode=0o600)
-            return show(200, {"ok": True, "host": cfg.get("host") or DEFAULT_URL, "hasToken": bool(cfg.get("token")), "path": path})
+            return show(200, {"ok": True, "host": cfg.get("host") or DEFAULT_URL, "hasToken": bool(cfg.get("token")), "path": path}, args=args)
     if c == "reload-config":
-        return show(*request(args, "POST", "/v1/config/reload", {}))
+        return show(*request(args, "POST", "/v1/config/reload", {}, client=client), args=args)
     if c == "toast":
-        return show(*request(args, "POST", "/v1/toast", {"text": args.text, "duration": args.duration}))
+        return show(*request(args, "POST", "/v1/toast", {"text": args.text, "duration": args.duration}, client=client), args=args)
     if c == "bar-widget":
         visible = False if args.hidden else True if args.visible else None
         return show(*request(args, "POST", "/v1/bar/widget", {
             "op": args.op, "id": args.id, "glyph": args.glyph, "text": args.text, "tint": args.tint,
-            "visible": visible, "tooltip": args.tooltip, "action": args.action, "zone": args.zone}))
+            "visible": visible, "tooltip": args.tooltip, "action": args.action, "zone": args.zone}, client=client), args=args)
     if c == "notify":
         return show(*request(args, "POST", "/v1/notify", {
             "summary": args.summary, "body": args.body, "app": args.app, "urgency": args.urgency,
             "sticky": True if args.sticky else None, "transient": True if args.transient else None,
-            "timeout": args.timeout, "replacesId": args.replaces, "groupKey": args.group, "glyph": args.glyph}))
+            "timeout": args.timeout, "replacesId": args.replaces, "groupKey": args.group, "glyph": args.glyph,
+            "workspace": args.workspace, "tile": args.tile}, client=client), args=args)
     return 2
+
+
+def main(argv=None):
+    p = build_parser()
+    args = p.parse_args(argv)
+    return dispatch(args, parser=p)
 
 
 if __name__ == "__main__":

@@ -232,7 +232,7 @@ struct QuickKeys: View {
         }
     }
     private var menuRows: [StockMenuRow] {
-        QuickCommandMenu.entries(panelOpen: wm.panel != nil, terminal: wm.currentTile?.kind == .terminal,
+        QuickCommandMenu.entries(panelOpen: wm.panel != nil, terminal: wm.currentTile?.kind.isTerminalSurface == true,
                                  control: control, option: option).map(row)
     }
     private func row(_ entry: QuickCommandMenu.Entry) -> StockMenuRow {
@@ -270,7 +270,7 @@ struct QuickKeys: View {
             }
             return
         }
-        let terminal = wm.currentTile?.kind == .terminal
+        let terminal = wm.currentTile?.kind.isTerminalSurface == true
         if let direction = key.direction {
             let passOptionArrows = UserDefaults.standard.bool(forKey: "keyboard.optionArrows")
             if !terminal || (option && !control && !passOptionArrows) { wm.run(direction.rawValue); return }

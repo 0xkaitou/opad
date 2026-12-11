@@ -435,6 +435,11 @@ RustBuffer uniffi_opad_core_fn_func_core_version(RustCallStatus *_Nonnull out_st
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_FN_FUNC_DECOMPRESS_ZSTD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_FN_FUNC_DECOMPRESS_ZSTD_FILE
+uint64_t uniffi_opad_core_fn_func_decompress_zstd_file(RustBuffer src_path, RustBuffer dst_path, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_FN_FUNC_DOCK_BUILD_ENTRIES
 #define UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_FN_FUNC_DOCK_BUILD_ENTRIES
 RustBuffer uniffi_opad_core_fn_func_dock_build_entries(RustBuffer pinned, RustBuffer open_tiles, RustCallStatus *_Nonnull out_status
@@ -935,6 +940,12 @@ uint16_t uniffi_opad_core_checksum_func_compute_workspace_preview_layout(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_CHECKSUM_FUNC_CORE_VERSION
 #define UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_CHECKSUM_FUNC_CORE_VERSION
 uint16_t uniffi_opad_core_checksum_func_core_version(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_CHECKSUM_FUNC_DECOMPRESS_ZSTD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_OPAD_CORE_CHECKSUM_FUNC_DECOMPRESS_ZSTD_FILE
+uint16_t uniffi_opad_core_checksum_func_decompress_zstd_file(void
     
 );
 #endif

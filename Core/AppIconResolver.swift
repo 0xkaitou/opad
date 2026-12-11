@@ -58,6 +58,7 @@ enum AppIconResolver {
         "sketch": 0xF0F49,             // md-draw
         "new notes": 0xF082E,          // md-notebook
         "files": 0xF0256,              // md-folder-outline (Folio)
+        "codex": 0xF06A9,              // md-robot (Codex)
         "calculator": 0xF00EC,         // md-calculator
         "private browser": 0xF05F9,    // md-incognito
         "game vibes": 0xF02B4,         // md-google_controller
@@ -138,6 +139,7 @@ enum AppIconResolver {
         if item.id.hasPrefix("apps.") {
             switch item.id {
             case "apps.terminal": return icon(app: "Terminal")
+            case "apps.codex": return icon(app: "Codex")
             case "apps.browser": return icon(app: "Browser")
             case "apps.sketch": return icon(app: "Sketch")
             case "apps.notes": return icon(app: "New notes")

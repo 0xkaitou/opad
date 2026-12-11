@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import UIKit
 
 /// OPad Use (Control API v2) live handlers on `WindowManager`:
@@ -63,7 +64,12 @@ import UIKit
 
             // GameStream (120Hz)
             ControlSettingKey.gameStreamBitrateMbps.rawValue: GameStreamBitrate.stored(in: defaults),
-            ControlSettingKey.gameStreamResolution.rawValue: GameStreamResolution.stored(in: defaults).rawValue
+            ControlSettingKey.gameStreamResolution.rawValue: GameStreamResolution.stored(in: defaults).rawValue,
+
+            // On-Device Linux
+            ControlSettingKey.onDeviceLinuxKeepAlive.rawValue: wm.onDeviceLinux.keepAliveInBackground,
+            ControlSettingKey.onDeviceLinuxRamMB.rawValue: Int(wm.onDeviceLinux.ramMiB),
+            ControlSettingKey.defaultTerminalLocalLinux.rawValue: OnDeviceLinux.defaultTerminalLocalLinux(config: wm.config)
         ]
     }
 
@@ -211,6 +217,18 @@ import UIKit
                     GameStreamResolution.save(res, in: defaults)
                 }
 
+            // On-Device Linux
+            case (.onDeviceLinuxKeepAlive, .bool(let enabled)):
+                wm.onDeviceLinux.setKeepAliveInBackground(enabled)
+            case (.onDeviceLinuxRamMB, .int(let mb)):
+                wm.onDeviceLinux.setRAMMiB(UInt32(mb))
+            case (.defaultTerminalLocalLinux, .bool(let enabled)):
+                wm.onDeviceLinux.setDefaultTerminalLocalLinux(enabled)
+                var prefs = wm.config.terminal ?? TerminalPreferences()
+                prefs.defaultTerminalLocalLinux = enabled
+                wm.config.terminal = prefs
+                needsConfigSave = true
+
             default:
                 break
             }
@@ -284,6 +302,8 @@ import UIKit
             wm.run("start-screensaver")
         case .cycleWallpaper:
             wm.run("cycle-wallpaper")
+        case .captureRecord:
+            wm.run(ScreenRecorderPolicy.actionName)
         case .toggleDND:
             wm.run("toggle-dnd")
         case .toggleStayAwake:
@@ -473,7 +493,20 @@ import UIKit
             ])
 
         case .localLinux:
-            if let localHost = wm.config.hosts?.first(where: { LocalLinuxCompanion.isLocalhostAddress($0.hostname) }) {
+            if OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle() {
+                guard let id = wm.open(.terminal, OnDeviceLinux.defaultAddress),
+                      let tile = ShellSight.current(wm: wm, id) else {
+                    return .fail(409, wm.notice.isEmpty ? "no room for a new tile" : wm.notice)
+                }
+                let space = wm.desk.spaces.firstIndex { $0.root?.tiles.contains { $0.id == id } == true }
+                return .ok([
+                    "id": id.uuidString,
+                    "workspace": (space ?? wm.desk.active) + 1,
+                    "kind": spec.kind.rawValue,
+                    "runtime": "tinyemu-riscv64",
+                    "title": wm.tileContexts[id]?.title ?? ShellSight.defaultTitle(tile.kind)
+                ])
+            } else if let localHost = wm.config.hosts?.first(where: { LocalLinuxCompanion.isLocalhostAddress($0.hostname) }) {
                 guard let id = wm.open(.terminal, localHost.id),
                       let tile = ShellSight.current(wm: wm, id) else {
                     return .fail(409, wm.notice.isEmpty ? "no room for a new tile" : wm.notice)
@@ -495,6 +528,19 @@ import UIKit
                     "panel": LocalLinuxCompanion.panelName
                 ])
             }
+
+        case .codex:
+            guard let id = wm.open(.codex),
+                  let tile = ShellSight.current(wm: wm, id) else {
+                return .fail(409, wm.notice.isEmpty ? "no room for a new tile" : wm.notice)
+            }
+            let space = wm.desk.spaces.firstIndex { $0.root?.tiles.contains { $0.id == id } == true }
+            return .ok([
+                "id": id.uuidString,
+                "workspace": (space ?? wm.desk.active) + 1,
+                "kind": spec.kind.rawValue,
+                "title": wm.tileContexts[id]?.title ?? ShellSight.defaultTitle(tile.kind)
+            ])
 
         case .sketch:
             guard let id = wm.open(.pencil),
@@ -557,11 +603,11 @@ import UIKit
 
     // MARK: - Terminal Input (`POST /v1/terminal/input`)
 
-    static func terminalInput(wm: WindowManager, input: ControlTerminalInput) -> ControlReply {
-        guard let tile = input.id.map({ tile(wm, $0) }) ?? wm.currentTile else {
+    static func sendTerminalInputSync(wm: WindowManager, input: ControlTerminalInput, explicitTile: Tile? = nil) -> ControlReply {
+        guard let tile = explicitTile ?? input.id.map({ tile(wm, $0) }) ?? wm.currentTile else {
             return .fail(404, input.id.map { "no tile \($0)" } ?? "no focused tile")
         }
-        guard tile.kind == .terminal else {
+        guard tile.kind.isTerminalSurface else {
             return .fail(422, "not a terminal tile")
         }
 
@@ -594,9 +640,66 @@ import UIKit
         ])
     }
 
-    // MARK: - Instant Orientation (`GET /v1/what`)
+    static func terminalInput(wm: WindowManager, input: ControlTerminalInput, explicitTile: Tile? = nil) async -> ControlReply {
+        guard let tile = explicitTile ?? input.id.map({ tile(wm, $0) }) ?? wm.currentTile else {
+            return .fail(404, input.id.map { "no tile \($0)" } ?? "no focused tile")
+        }
+        guard tile.kind.isTerminalSurface else {
+            return .fail(422, "not a terminal tile")
+        }
 
-    static func whatSnapshot(wm: WindowManager) -> [String: Any] {
+        let session = DisplayCoordinator.shared.existingTerminal(for: tile.id) ?? wm.displays?.terminal(for: tile.id)
+        let beforeText: String = (input.waitIdleMs != nil && !tile.isPrivate && session != nil)
+            ? ShellSight.terminalText(session!.view)
+            : ""
+
+        var reply = sendTerminalInputSync(wm: wm, input: input, explicitTile: explicitTile)
+        guard reply.status < 300, let waitIdleMs = input.waitIdleMs else {
+            return reply
+        }
+
+        if tile.isPrivate {
+            reply.body["output"] = ""
+            reply.body["lines"] = [String]()
+            reply.body["idleTimedOut"] = false
+            return reply
+        }
+
+        let idleSec = Double(waitIdleMs) / 1000.0
+        let deadline = Date().addingTimeInterval(Double(input.timeoutMs) / 1000.0)
+        var latest = beforeText
+        var changed = false
+        var lastChange = Date()
+        var timedOut = true
+
+        while Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(40))
+            let cur = session.map { ShellSight.terminalText($0.view) } ?? latest
+            if cur != latest {
+                latest = cur
+                changed = true
+                lastChange = Date()
+            } else if changed && Date().timeIntervalSince(lastChange) >= idleSec {
+                timedOut = false
+                break
+            }
+        }
+        if !changed && Date() >= deadline {
+            timedOut = true
+        }
+
+        let diffLines = ControlTerminalDiff.newLines(before: beforeText, after: latest)
+        let capped = ControlText.capped(diffLines.joined(separator: "\n"))
+        reply.body["output"] = capped.text
+        reply.body["lines"] = diffLines
+        reply.body["truncated"] = capped.truncated
+        reply.body["idleTimedOut"] = timedOut
+        return reply
+    }
+
+    // MARK: - Instant Orientation (`GET /v1/what[?tiles=1]`)
+
+    static func whatSnapshot(wm: WindowManager, includeTiles: Bool = false, workspace: Int? = nil) -> [String: Any] {
         let defaults = UserDefaults.standard
         let screensaverIdle = defaults.object(forKey: ScreensaverState.preferenceKey) != nil
             ? max(0, defaults.integer(forKey: ScreensaverState.preferenceKey))
@@ -614,7 +717,7 @@ import UIKit
             focused = NSNull()
         }
 
-        return [
+        var out: [String: Any] = [
             "workspace": wm.desk.active + 1,
             "focused": focused,
             "panel": wm.lock.isLocked ? NSNull() : (wm.panel ?? NSNull()),
@@ -626,18 +729,288 @@ import UIKit
             "fullscreen": wm.desk.current.isFullscreen,
             "tileCount": wm.desk.current.root?.tiles.count ?? 0
         ]
+
+        if includeTiles {
+            var counts: [String: Int] = [:]
+            for (idx, sp) in wm.desk.spaces.enumerated() {
+                counts[String(idx + 1)] = sp.root?.tiles.count ?? 0
+            }
+            out["workspaceCounts"] = counts
+
+            if wm.lock.isLocked {
+                out["tiles"] = [[String: Any]]()
+            } else {
+                let targetIdx: Int
+                if let ws = workspace, wm.desk.spaces.indices.contains(ws - 1) {
+                    targetIdx = ws - 1
+                } else {
+                    targetIdx = wm.desk.active
+                }
+                out["tilesWorkspace"] = targetIdx + 1
+                let space = wm.desk.spaces[targetIdx]
+                let origin = ShellSight.areaOrigin(wm)
+                let effectiveArea = (wm.area.width > 0 && wm.area.height > 0) ? wm.area : CGRect(x: 0, y: 0, width: 1366, height: 1024)
+                let frames = ShellSight.frames(of: space, active: wm.desk.active, index: targetIdx, spaces: wm.desk.spaces, area: effectiveArea)
+                let focusedID = (targetIdx == wm.desk.active) ? wm.currentTile?.id : space.focus
+                func round1(_ v: CGFloat) -> Double { (Double(v) * 10).rounded() / 10 }
+                let tiles: [[String: Any]] = (space.root?.tiles ?? []).map { tile in
+                    let title = tile.isPrivate ? "" : (wm.tileContexts[tile.id]?.title ?? ShellSight.defaultTitle(tile.kind))
+                    let rectVal: Any
+                    let frameVal: Any
+                    if let place = frames[tile.id] {
+                        let r = place.frame.offsetBy(dx: origin.x, dy: origin.y)
+                        rectVal = ["x": round1(r.minX), "y": round1(r.minY), "width": round1(r.width), "height": round1(r.height)] as [String: Any]
+                        frameVal = ["x": round1(place.frame.minX), "y": round1(place.frame.minY), "w": round1(place.frame.width), "h": round1(place.frame.height)] as [String: Any]
+                    } else {
+                        rectVal = NSNull()
+                        frameVal = NSNull()
+                    }
+                    return [
+                        "id": tile.id.uuidString,
+                        "kind": tile.kind.rawValue,
+                        "title": title,
+                        "rect": rectVal,
+                        "frame": frameVal,
+                        "focused": tile.id == focusedID,
+                        "floating": Self.isFloating(space, tile.id),
+                        "private": tile.isPrivate
+                    ]
+                }
+                out["tiles"] = tiles
+            }
+        }
+
+        let bgList: [[String: Any]] = wm.desk.agentSessionNames.map { name in
+            ["name": name, "tileCount": wm.desk.agentSpaces[name]?.root?.tiles.count ?? 0]
+        }
+        out["bgSessionCount"] = bgList.count
+        if includeTiles {
+            out["bgSessions"] = bgList
+        }
+
+        return out
     }
 
-    // MARK: - On-Device Action Chains (`POST /v1/batch`)
+    // MARK: - Zero-Interference Proof (`GET /v1/fingerprint`)
 
-    func runBatch(_ request: ControlBatchRequest) async -> ControlReply {
+    static func findFirstResponder(in view: UIView?) -> UIResponder? {
+        guard let view else { return nil }
+        if view.isFirstResponder { return view }
+        for sub in view.subviews {
+            if let found = findFirstResponder(in: sub) { return found }
+        }
+        return nil
+    }
+
+    static func fingerprintSnapshot(wm: WindowManager) -> [String: Any] {
+        let responder = findFirstResponder(in: wm.sceneWindow)
+        let responderClass: Any = responder.map { String(describing: type(of: $0)) } ?? NSNull()
+        return [
+            "activeWorkspace": wm.desk.active + 1,
+            "focusedTileID": wm.currentTile?.id.uuidString ?? NSNull(),
+            "panel": wm.panel ?? NSNull(),
+            "screensaverActive": wm.screensaver.isActive,
+            "pasteboardChangeCount": UIPasteboard.general.changeCount,
+            "firstResponderClass": responderClass,
+            "bgSessionCount": wm.desk.agentSpaces.count
+        ]
+    }
+
+    // MARK: - Hidden Multi-Session Background Agent Spaces (`/v1/bg/*`)
+
+    static func bgSessionsSnapshot(wm: WindowManager) -> [String: Any] {
+        let sessions: [[String: Any]] = wm.desk.agentSessionNames.map { name in
+            let tiles = wm.desk.agentSpaces[name]?.root?.tiles ?? []
+            let titles = tiles.map { tile in
+                tile.isPrivate ? "" : (wm.tileContexts[tile.id]?.title ?? ShellSight.defaultTitle(tile.kind))
+            }
+            return [
+                "name": name,
+                "tileCount": tiles.count,
+                "titles": titles
+            ]
+        }
+        return [
+            "sessions": sessions,
+            "count": sessions.count,
+            "maxSessions": AgentSpacePolicy.maxSessions
+        ]
+    }
+
+    static func bgTilesSnapshot(wm: WindowManager, session: String) -> ControlReply {
+        guard let space = wm.desk.agentSpaces[session] else {
+            return .ok(["session": session, "tiles": [[String: Any]](), "count": 0])
+        }
+        let stageBounds = CGRect(origin: .zero, size: AgentSpacePolicy.stageSize)
+        let frames = Dictionary(uniqueKeysWithValues: (space.root?.layout(in: stageBounds, gap: ShellGeometry.innerGap) ?? []).map { ($0.0.id, $0.1) })
+        let focusedID = space.focus
+        let tiles: [[String: Any]] = (space.root?.tiles ?? []).map { tile in
+            let title = tile.isPrivate ? "" : (wm.tileContexts[tile.id]?.title ?? ShellSight.defaultTitle(tile.kind))
+            let rectVal: Any
+            if let r = frames[tile.id] {
+                rectVal = ["x": Int(r.minX.rounded()), "y": Int(r.minY.rounded()), "width": Int(r.width.rounded()), "height": Int(r.height.rounded())]
+            } else {
+                rectVal = NSNull()
+            }
+            return [
+                "id": tile.id.uuidString,
+                "kind": tile.kind.rawValue,
+                "title": title,
+                "rect": rectVal,
+                "focused": tile.id == focusedID,
+                "private": tile.isPrivate
+            ]
+        }
+        return .ok(["session": session, "tiles": tiles, "count": tiles.count])
+    }
+
+    static func bgTile(wm: WindowManager, session: String, id raw: String?, preferredKind: TileKind?) -> Tile? {
+        guard let tiles = wm.desk.agentSpaces[session]?.root?.tiles, !tiles.isEmpty else { return nil }
+        if let raw, let uuid = UUID(uuidString: raw) {
+            return tiles.first { $0.id == uuid }
+        }
+        if let focused = wm.desk.agentSpaces[session]?.focus,
+           let tile = tiles.first(where: { $0.id == focused }),
+           preferredKind == nil || tile.kind == preferredKind {
+            return tile
+        }
+        if let preferredKind, let match = tiles.last(where: { $0.kind == preferredKind }) {
+            return match
+        }
+        return tiles.last
+    }
+
+    static func bgOpenSync(wm: WindowManager, session: String, spec: ControlAction.Open) -> ControlReply {
+        let tile: Tile
+        switch spec.kind {
+        case .browser:
+            let addr = spec.url ?? "about:blank"
+            tile = Tile(kind: .web, address: addr, private: spec.isPrivate ? true : nil, incognito: spec.isPrivate ? true : nil)
+        case .webapp:
+            let rawName = spec.name ?? ""
+            let preset = wm.availableWebApps.first { $0.name.caseInsensitiveCompare(rawName) == .orderedSame }
+            let url = preset?.url ?? spec.url
+            guard let url else { return .fail(404, "unknown web app \(rawName)") }
+            tile = Tile(kind: .web, address: url, webApp: true)
+        case .terminal:
+            let hostAddr: String?
+            if let wanted = spec.host {
+                guard let host = wm.config.hosts?.first(where: {
+                    $0.name.caseInsensitiveCompare(wanted) == .orderedSame || $0.id.caseInsensitiveCompare(wanted) == .orderedSame
+                }) else { return .fail(404, "unknown host \(wanted)") }
+                hostAddr = host.id
+            } else {
+                hostAddr = nil
+            }
+            tile = Tile(kind: .terminal, address: hostAddr)
+        case .notes:
+            tile = Tile(kind: .notes, address: spec.path)
+        case .files:
+            tile = Tile(kind: .files, address: spec.path)
+        case .calculator:
+            tile = Tile(kind: .calculator)
+        case .sketch:
+            tile = Tile(kind: .pencil)
+        case .viewer:
+            tile = Tile(kind: .viewer, address: spec.path)
+        case .codex:
+            tile = Tile(kind: .codex)
+        case .localLinux:
+            tile = Tile(kind: .terminal, address: OnDeviceLinux.defaultAddress)
+        case .gameStream, .gameVibes, .settings:
+            return .fail(422, "kind \(spec.kind.rawValue) is not supported in hidden bg spaces")
+        }
+
+        switch wm.openInAgentSpace(session, tile: tile) {
+        case .failure(let bad):
+            return .fail(422, bad.message)
+        case .success(let id):
+            let stage = CGRect(origin: .zero, size: AgentSpacePolicy.stageSize)
+            if let root = wm.desk.agentSpaces[session]?.root,
+               let placed = root.layout(in: stage, gap: ShellGeometry.innerGap).first(where: { $0.0.id == id }) {
+                let f = placed.1
+                let norm = CGRect(
+                    x: f.minX / max(1, stage.width),
+                    y: f.minY / max(1, stage.height),
+                    width: f.width / max(1, stage.width),
+                    height: f.height / max(1, stage.height)
+                )
+                wm.recordBgSessionTileOpen(session: session, normalizedRect: norm)
+            }
+            return .ok([
+                "session": session,
+                "id": id.uuidString,
+                "kind": tile.kind.rawValue
+            ])
+        }
+    }
+
+    static func bgOpenAsync(wm: WindowManager, session: String, spec: ControlAction.Open) async -> ControlReply {
+        let reply = bgOpenSync(wm: wm, session: session, spec: spec)
+        guard reply.status < 300,
+              let waitMs = spec.waitReadyMs, waitMs > 0,
+              let idStr = reply.body["id"] as? String,
+              let tileID = UUID(uuidString: idStr) else {
+            return reply
+        }
+        let deadline = Date().addingTimeInterval(Double(waitMs) / 1000.0)
+        var ready = false
+        switch spec.kind {
+        case .browser, .webapp:
+            while Date() < deadline {
+                if let web = wm.webSurfaces.object(forKey: tileID as NSUUID)?.web {
+                    let remaining = max(100, Int(deadline.timeIntervalSinceNow * 1000))
+                    ready = await Self.waitForWebLoad(web, timeoutMs: remaining)
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        case .terminal, .localLinux:
+            while Date() < deadline {
+                if DisplayCoordinator.shared.existingTerminal(for: tileID) != nil {
+                    ready = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        default:
+            ready = true
+        }
+        var out = reply.body
+        out["ready"] = ready
+        return ControlReply(status: reply.status, body: out)
+    }
+
+    static func bgClipGet(wm: WindowManager, session: String) -> ControlReply {
+        .ok([
+            "session": session,
+            "text": wm.agentClipboards[session] ?? ""
+        ])
+    }
+
+    static func bgClipSet(wm: WindowManager, session: String, text: String) -> ControlReply {
+        wm.agentClipboards[session] = text
+        return .ok([
+            "session": session,
+            "bytes": text.utf8.count
+        ])
+    }
+
+    static func bgClean(wm: WindowManager, session: String?, all: Bool) async -> ControlReply {
+        let removed = await wm.cleanAgentSpace(session: session, all: all)
+        return .ok([
+            "cleaned": removed,
+            "bgSessionCount": wm.desk.agentSpaces.count
+        ])
+    }
+
+    func runBgBatch(session: String, request: ControlBatchRequest) async -> ControlReply {
         var results: [[String: Any]] = []
         results.reserveCapacity(request.steps.count)
         var completed = 0
         var allOK = true
 
-        for (index, step) in request.steps.enumerated() {
-            let reply = await drive(step.action)
+        func appendResult(index: Int, step: ControlBatchStep, reply: ControlReply) -> Bool {
             let ok = reply.status < 300
             results.append([
                 "index": index,
@@ -650,10 +1023,167 @@ import UIKit
                 completed += 1
             } else {
                 allOK = false
-                if request.stopOnError { break }
+                if request.stopOnError { return false }
             }
-            if request.delayMs > 0 && index + 1 < request.steps.count {
-                try? await Task.sleep(for: .milliseconds(request.delayMs))
+            return true
+        }
+
+        if request.atomic && request.delayMs == 0 {
+            var i = 0
+            while i < request.steps.count {
+                if let firstSync = driveSyncIfPossible(request.steps[i].action) {
+                    var stopped = false
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        if !appendResult(index: i, step: request.steps[i], reply: firstSync) {
+                            stopped = true
+                            return
+                        }
+                        i += 1
+                        while i < request.steps.count {
+                            guard let nextReply = driveSyncIfPossible(request.steps[i].action) else { break }
+                            if !appendResult(index: i, step: request.steps[i], reply: nextReply) {
+                                stopped = true
+                                return
+                            }
+                            i += 1
+                        }
+                    }
+                    if stopped { break }
+                } else {
+                    let step = request.steps[i]
+                    let reply = await drive(step.action)
+                    if !appendResult(index: i, step: step, reply: reply) { break }
+                    i += 1
+                }
+            }
+        } else {
+            for (index, step) in request.steps.enumerated() {
+                let reply = await drive(step.action)
+                if !appendResult(index: index, step: step, reply: reply) { break }
+                if request.delayMs > 0 && index + 1 < request.steps.count {
+                    try? await Task.sleep(for: .milliseconds(request.delayMs))
+                }
+            }
+        }
+
+        return ControlReply(
+            status: allOK ? 200 : 422,
+            body: [
+                "session": session,
+                "completed": completed,
+                "total": request.steps.count,
+                "atomic": request.atomic,
+                "results": results
+            ]
+        )
+    }
+
+    // MARK: - On-Device Action Chains (`POST /v1/batch`)
+
+    func runBatch(_ request: ControlBatchRequest) async -> ControlReply {
+        var results: [[String: Any]] = []
+        results.reserveCapacity(request.steps.count)
+        var completed = 0
+        var allOK = true
+
+        let prevActive = wm?.desk.active
+        let prevFocusID = wm?.currentTile?.id
+        let shouldRestore = request.effectiveRestoreFocus
+        var touchedWorkspaces: Set<Int> = []
+
+        func appendResult(index: Int, step: ControlBatchStep, reply: ControlReply) -> Bool {
+            let ok = reply.status < 300
+            if ok, let wm {
+                if let ws = reply.body["workspace"] as? Int, (1...9).contains(ws) {
+                    touchedWorkspaces.insert(ws - 1)
+                } else if case .workspace(let n) = step.action, (1...9).contains(n) {
+                    touchedWorkspaces.insert(n - 1)
+                } else if case .open(let spec) = step.action, let ws = spec.workspace, (1...9).contains(ws) {
+                    touchedWorkspaces.insert(ws - 1)
+                } else if case .close(_, let ws) = step.action, let ws, (1...9).contains(ws) {
+                    touchedWorkspaces.insert(ws - 1)
+                } else if case .pencilDraw(let req) = step.action, let ws = req.workspace, (1...9).contains(ws) {
+                    touchedWorkspaces.insert(ws - 1)
+                } else if case .tileMove(_, let ws) = step.action, (1...9).contains(ws) {
+                    touchedWorkspaces.insert(ws - 1)
+                } else {
+                    touchedWorkspaces.insert(wm.desk.active)
+                }
+            }
+            results.append([
+                "index": index,
+                "route": step.route.rawValue,
+                "status": reply.status,
+                "ok": ok,
+                "body": reply.body
+            ])
+            if ok {
+                completed += 1
+            } else {
+                allOK = false
+                if request.stopOnError { return false }
+            }
+            return true
+        }
+
+        if request.atomic && request.delayMs == 0 {
+            var i = 0
+            while i < request.steps.count {
+                // Coalesce every consecutive synchronous WM/settings step into ONE single disabled-animation Transaction (1 frame!).
+                if let firstSync = driveSyncIfPossible(request.steps[i].action) {
+                    var stopped = false
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        if !appendResult(index: i, step: request.steps[i], reply: firstSync) {
+                            stopped = true
+                            return
+                        }
+                        i += 1
+                        while i < request.steps.count {
+                            guard let nextReply = driveSyncIfPossible(request.steps[i].action) else { break }
+                            if !appendResult(index: i, step: request.steps[i], reply: nextReply) {
+                                stopped = true
+                                return
+                            }
+                            i += 1
+                        }
+                    }
+                    if stopped { break }
+                } else {
+                    let step = request.steps[i]
+                    let reply = await drive(step.action)
+                    if !appendResult(index: i, step: step, reply: reply) { break }
+                    i += 1
+                }
+            }
+        } else {
+            for (index, step) in request.steps.enumerated() {
+                let reply = await drive(step.action)
+                if !appendResult(index: index, step: step, reply: reply) { break }
+                if request.delayMs > 0 && index + 1 < request.steps.count {
+                    try? await Task.sleep(for: .milliseconds(request.delayMs))
+                }
+            }
+        }
+
+        var didRestore = false
+        if shouldRestore, let wm, !wm.lock.isLocked, let prevActive {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                Self.switchWorkspace(wm, to: prevActive)
+                if let prevFocusID, ShellSight.current(wm: wm, prevFocusID) != nil {
+                    wm.revealTile(prevFocusID)
+                }
+            }
+            didRestore = true
+        }
+        if let wm {
+            for ws in touchedWorkspaces where ws != wm.desk.active {
+                wm.recordBackgroundWorkspaceActivity(workspaceIndex: ws, label: "Agent")
             }
         }
 
@@ -663,6 +1193,8 @@ import UIKit
             body: [
                 "completed": completed,
                 "total": request.steps.count,
+                "atomic": request.atomic,
+                "restoredFocus": didRestore,
                 "results": results,
                 "what": what
             ]

@@ -87,12 +87,27 @@ import UIKit
             tablet.desk = state
             syncing = false
             persist(tablet)
+        flushPersistence(sync: true)
         }
         manager.remote.finishScene(transferringTo: peer(of: manager)?.remote)
         if manager === monitor { monitor = nil } else { tablet = nil }
         target = tablet
         manager.displays = nil
         releaseClosedTerminals()
+    }
+
+    private lazy var saveScheduler: DesktopSaveScheduler = DesktopSaveScheduler(onError: { [weak self] _ in
+        Task { @MainActor [weak self] in
+            self?.tablet?.notice = "Workspace save failed"
+        }
+    })
+
+    func setPersistencePaused(_ paused: Bool) {
+        saveScheduler.setPaused(paused)
+    }
+
+    func flushPersistence(sync: Bool = false) {
+        saveScheduler.flush(sync: sync)
     }
 
     private func persist(_ manager:WindowManager) {
@@ -102,7 +117,7 @@ import UIKit
             stored.displayMemory?.tabletWorkspace = stored.active
             stored.displayMemory?.externalScratchpad = monitor.desk.scratchpad
         }
-        do { try stored.save(to:manager.stateFile) } catch { manager.notice = "Workspace save failed" }
+        saveScheduler.schedule(stored, to: manager.stateFile)
     }
 
     /// Called synchronously after mutations, before the next keyboard event or scene write.
@@ -190,7 +205,7 @@ extension DisplayCoordinator {
     /// window on iPad and deliver edits to the selected monitor component.
     func relay(_ code: UIKeyboardHIDUsage, text: String, flags: UIKeyModifierFlags, to manager: WindowManager) -> Bool {
         guard manager === monitor else { return false }
-        if manager.panel == nil, let tile = manager.currentTile, tile.kind == .terminal {
+        if manager.panel == nil, let tile = manager.currentTile, tile.kind.isTerminalSurface {
             guard let bytes = Self.terminalBytes(code, text: text, flags: flags) else { return false }
             NotificationCenter.default.post(name: Notification.Name("opad.quickTerminalInput"), object: tile.id, userInfo: ["data": bytes])
             return true

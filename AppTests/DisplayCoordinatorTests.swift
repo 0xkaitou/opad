@@ -43,6 +43,7 @@ extension DisplayCoordinatorTests {
         let remoteID = try XCTUnwrap(monitor.currentTile?.id)
         XCTAssertNotEqual(localID, remoteID)
         XCTAssertEqual(tablet.desk.scratchpad?.tile.id, localID)
+        c.flushPersistence(sync: true)
         let saved = Desktop.restore(from: tablet.stateFile, config: Config())
         XCTAssertEqual(saved.displayMemory?.externalScratchpad?.tile.id, remoteID)
         XCTAssertEqual(saved.displayMemory?.externalWorkspace, 3)

@@ -1,0 +1,4 @@
+module TinyEMUCore {
+    header "opad_temu.h"
+    export *
+}

@@ -4,6 +4,8 @@ import Foundation
 /// on the host, read over SSH and shown as a bar pill with a popover. Pure parsing and formatting; no network here.
 /// Fields OPad has no use for (an account's email or name among them) are never decoded, so they are never kept or shown.
 enum AgentUsage {
+    /// Omarchy Waybar displays ONLY the crisp robot icon (never a trailing `%` readout); quota percentages live inside `AgentsPanel` and `accessibilityValue`.
+    static let showsWaybarText = false
     static let remoteDirectory = "~/.local/state/omarchy/agents/usage"
     /// The bar pill's on/off switch (Settings › Appearance, Omarchy Menu › Style › Bar). On unless turned off.
     static let preference = "bar.agents"
@@ -72,6 +74,7 @@ sh -c 'd="$HOME/.local/state/omarchy/agents/usage"; [ -d "$d" ] || exit 0; n=0; 
         var hasLocalStats = false
         var tierLabel: String?
         var usageStatusText: String?
+        var authHelpText: String?
         var limits: [Limit] = []
         var limitsStale = false
         var todayPrompts = 0
@@ -88,7 +91,7 @@ sh -c 'd="$HOME/.local/state/omarchy/agents/usage"; [ -d "$d" ] || exit 0; n=0; 
         init(id: String, name: String) { self.id = id; self.name = name }
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, updatedAt, ready, hasLocalStats, tierLabel, usageStatusText, limits, limitsStale
+            case id, name, updatedAt, ready, hasLocalStats, tierLabel, usageStatusText, authHelpText, limits, limitsStale
             case todayPrompts, todaySessions, todayTotalTokens, totalPrompts, totalSessions, recentDays, modelUsage, balance
         }
 
@@ -106,6 +109,7 @@ sh -c 'd="$HOME/.local/state/omarchy/agents/usage"; [ -d "$d" ] || exit 0; n=0; 
             hasLocalStats = (try? c.decodeIfPresent(Bool.self, forKey: .hasLocalStats)) ?? false
             tierLabel = AgentUsage.text(c, .tierLabel).map { String($0.prefix(32)) }
             usageStatusText = AgentUsage.text(c, .usageStatusText).map { String($0.prefix(120)) }
+            authHelpText = AgentUsage.text(c, .authHelpText).map { String($0.prefix(160)) }
             limits = ((try? c.decodeIfPresent([Lenient<Limit>].self, forKey: .limits)) ?? []).compactMap(\.value)
             limitsStale = (try? c.decodeIfPresent(Bool.self, forKey: .limitsStale)) ?? false
             todayPrompts = AgentUsage.int(c, .todayPrompts) ?? 0
@@ -119,8 +123,25 @@ sh -c 'd="$HOME/.local/state/omarchy/agents/usage"; [ -d "$d" ] || exit 0; n=0; 
             else if let value = AgentUsage.number(c, .balance) { balance = AgentUsage.plain(value) }
         }
 
-        /// Upstream's rule: an agent counts once it is signed in, has local stats, or reports a limit.
-        var isActive: Bool { ready || hasLocalStats || !limits.isEmpty }
+        /// True when the host reports this provider is awaiting login/authentication rather than connected.
+        var needsAuth: Bool {
+            if let help = authHelpText, !help.isEmpty { return true }
+            if let status = usageStatusText?.lowercased() {
+                let markers = [
+                    "waiting for auth", "not signed in", "not logged in", "not connected",
+                    "unauthenticated", "disconnected", "no credentials", "sign in", "log in"
+                ]
+                if markers.contains(where: { status.contains($0) }) { return true }
+            }
+            return false
+        }
+
+        /// Connected providers only: hides unauthenticated/waiting-for-auth providers (e.g. Codex/Cursor before login)
+        /// while keeping signed-in providers with live limits or local stats visible.
+        var isConnected: Bool { !needsAuth && (ready || hasLocalStats || !limits.isEmpty) }
+
+        /// Active & connected agents shown in the Agents panel, summary counts, and bar pill.
+        var isActive: Bool { isConnected }
         /// The fullest limit, which sets the agent's colour.
         var peakPercent: Double? { limits.map(\.percent).max() }
         var tone: Tone { peakPercent.map(AgentUsage.tone) ?? .fg }

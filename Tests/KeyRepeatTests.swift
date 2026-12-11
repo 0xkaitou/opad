@@ -95,6 +95,11 @@ final class KeyRepeatTests: XCTestCase {
         XCTAssertEqual(RepeatKey.left.terminalBytes(applicationCursor: false), Array("\u{1B}[D".utf8))
         XCTAssertEqual(RepeatKey.right.terminalBytes(applicationCursor: true), Array("\u{1B}OC".utf8))
         XCTAssertEqual(RepeatKey.down.terminalBytes(applicationCursor: true), Array("\u{1B}OB".utf8))
+        XCTAssertEqual(RepeatKey.left.terminalBytes(applicationCursor: false, shift: true), Array("\u{1B}[1;2D".utf8))
+        XCTAssertEqual(RepeatKey.right.terminalBytes(applicationCursor: true, shift: true), Array("\u{1B}[1;2C".utf8))
+        XCTAssertTrue(TileKind.terminal.isTerminalSurface)
+        XCTAssertTrue(TileKind.codex.isTerminalSurface)
+        XCTAssertFalse(TileKind.web.isTerminalSurface)
     }
 
     func testWebScript() throws {

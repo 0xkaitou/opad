@@ -648,9 +648,8 @@ extension AgentUsage.Tone {
     func color(_ t: Theme) -> UIColor { switch self { case .fg: t.fg; case .warn: t.warn; case .err: t.err } }
 }
 
-/// The Agents bar pill: the robot glyph and the fullest limit's percent (else today's tokens), coloured warn at 75%
-/// and err at 90%. It shows once the host reports an active agent or `bar.layout` places `omarchy.agents`, unless
-/// switched off. Tap opens the Agents popover.
+/// The Agents bar icon: clean robot glyph coloured warn at 75% and err at 90% (matching Omarchy's icon-only Waybar
+/// style; full percentages and quota bars live inside `AgentsPanel`). Tap opens the Agents popover.
 struct AgentsPill: View {
     @ObservedObject var wm: WindowManager
     @ObservedObject var usage: AgentUsageController
@@ -659,12 +658,8 @@ struct AgentsPill: View {
             let tone = usage.summary.tone.color(wm.theme)
             let text = AgentUsage.pillText(usage.agents)
             Button { wm.run(BarPanelKind.agents.rawValue) } label: {
-                HStack(spacing: 2) {
-                    BarIcon(glyph: AgentUsage.glyph, color: tone, slot: 22)
-                    if !text.isEmpty { Text(text).lineLimit(1).foregroundStyle(Color(tone)).accessibilityIdentifier("bar-agents-text") }
-                }
-                .padding(.trailing, text.isEmpty ? 0 : 6)
-                .frame(height: ShellGeometry.waybarHeight).contentShape(Rectangle())
+                BarIcon(glyph: AgentUsage.glyph, color: tone)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(BarPressStyle()).barPanelAnchor(.agents, wm: wm)
             .accessibilityLabel("Agents").accessibilityValue(text)

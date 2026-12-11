@@ -69,6 +69,7 @@ enum AppGridRunner {
         case .openCalculator: wm.dismiss(); wm.run("calculator")
         case .openGUILauncher: wm.dismiss(); wm.run("gui-app")
         case .openLocalLinux: wm.dismiss(); wm.run("local-linux")
+        case .openCodex: wm.dismiss(); wm.run("codex")
         case let .openGameStream(preset): wm.dismiss(); wm.openGameStream(preset: preset)
         case let .openGUIApp(name): wm.dismiss(); wm.openGUIApp(named: name)
         case let .openTUI(name, command, host): wm.dismiss(); wm.openTUI(command: command, title: name, hostAlias: host)

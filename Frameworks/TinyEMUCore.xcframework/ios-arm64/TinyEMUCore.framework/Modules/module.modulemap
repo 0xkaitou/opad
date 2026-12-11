@@ -1,0 +1,5 @@
+framework module TinyEMUCore {
+    umbrella header "opad_temu.h"
+    export *
+    module * { export * }
+}

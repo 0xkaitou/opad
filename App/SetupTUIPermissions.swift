@@ -51,12 +51,27 @@ enum SetupTUIPermissions {
             notesAutocorrect: notesAutocorrectEnabled,
             keyboardGuideReviewed: defaults.bool(forKey: SetupTUI.keyboardGuideReviewedKey),
             pairedHostName: wm.config.hosts?.first(where: { !LocalLinuxCompanion.isLocalhostAddress($0.hostname) })?.name ?? wm.config.hosts?.first?.name,
+            onDeviceLinux: onDeviceLinuxState(wm: wm),
             fileServerActive: wm.fileServer.isReady,
             guidedAccessActive: UIAccessibility.isGuidedAccessEnabled,
             activeThemeName: wm.theme.name,
             universalClipboardConfigured: wm.config.clipboardSync?.endpoint != nil,
             universalClipboardEnabled: wm.config.clipboardSync?.isEnabled == true
         )
+    }
+
+    private static func onDeviceLinuxState(wm: WindowManager) -> SetupTUIStatus.OnDeviceLinuxState {
+        if wm.onDeviceLinux.isRunning {
+            return .running
+        }
+        if wm.onDeviceLinux.isDownloading {
+            let pct = Int((wm.onDeviceLinux.downloadProgress.fraction * 100).rounded())
+            return .downloading(percent: min(99, max(0, pct)))
+        }
+        if OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle() {
+            return .ready
+        }
+        return .notInstalled
     }
 
     static func trigger(_ item: SetupTUIItem, state: inout SetupTUIState, wm: WindowManager) async -> Outcome {
@@ -195,6 +210,10 @@ enum SetupTUIPermissions {
                 return .connectHost(host)
             }
             return .startPairing
+
+        case .onDeviceLinux:
+            state.inlineHint = "Opening On-Device Linux (Alpine 3.25 + Codex) — 1-tap download & boot."
+            return .openLocalLinux
 
         case .shareFiles:
             state.inlineHint = wm.fileServer.isReady

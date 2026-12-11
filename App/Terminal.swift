@@ -503,6 +503,21 @@ final class ShellTerminalView: TerminalView {
     var disconnected: (() -> Void)?
     private var notificationScanner = TerminalNotificationScanner()
     private var setupOSCScanner = SetupOSCScanner()
+    @Published var inlineCodexRequest: CodexInlineRequest? = nil
+    @Published private(set) var codexTUIActive: Bool = false
+    private(set) var codexTUIBridge: CodexTUIBridge? = nil
+    private var codexOSCScanner = CodexInlineOSCScanner()
+    private var localLinuxDocuments: URL? = nil
+    private var localLinuxCustomBundle: OnDeviceLinuxImageManager.ResolvedBundle? = nil
+    var codexTUIPalette: OmarchyPalette? = nil
+    var codexExtraConfigOverrides: [String] = []
+    var codexSkipAuthCheck: Bool = false
+    var onOpenCodexURL: ((String) -> Void)?
+    var onCodexNotification: ((AgentNotificationEvent) -> Void)?
+    var onStandaloneCodexExit: (() -> Void)?
+    var onCodexANSIOutputForTests: ((String) -> Void)?
+    var onInlineCodexExited: (() -> Void)?
+    var onLocalLinuxOutput: (([UInt8]) -> Void)?
     private var slashTracker = SetupSlashLineTracker()
     var knownHosts: (() -> [Host])?
     var tailscaleRoute: ((Host) -> TailscaleRoutingDecision)?
@@ -602,6 +617,21 @@ final class ShellTerminalView: TerminalView {
     private var setupTriggerBusy = false
     private var pairingServer: AgentPairingServer?
     private var setupAnimationTimer: Timer?
+    private var surfaceVisible = true
+    private weak var localLinuxController: OnDeviceLinuxController?
+    private var localLinuxProfile: String?
+    private var localLinuxSessionID: UInt32?
+    var isLocalLinux: Bool { localLinuxProfile != nil }
+    private var coalescedOutput: [UInt8] = []
+    private var coalescedFlushTask: Task<Void, Never>?
+    private var lastOutputFlushAt: CFTimeInterval = 0
+    var lastOutputFlushTimestampForTests: CFTimeInterval { lastOutputFlushAt }
+    var hasPendingCoalescedOutputForTests: Bool { !coalescedOutput.isEmpty || coalescedFlushTask != nil }
+    private static let outputCoalesceInterval: CFTimeInterval = 0.016
+    private static let localLinuxCoalesceInterval: CFTimeInterval = 0.004
+    private static let outputCoalesceMaxBytes = 65_536
+    /// ANSI Synchronized Update End (`ESC [ ? 2026 l`): flush immediately so ratatui/codex frames never stall 16ms.
+    private static let syncUpdateEndSeq: [UInt8] = [0x1B, 0x5B, 0x3F, 0x32, 0x30, 0x32, 0x36, 0x6C]
     private var setupAutoWalkTask: Task<Void, Never>?
     private var setupAutoWalkCancelled = false
     private var pendingSSH: DemoShell.SSHTarget?
@@ -636,6 +666,7 @@ final class ShellTerminalView: TerminalView {
         center.addObserver(self, selector: #selector(foreground), name: UIScene.didActivateNotification, object: nil)
         center.addObserver(self, selector: #selector(setupTUISystemStateChanged), name: UIAccessibility.guidedAccessStatusDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(setupTUISystemStateChanged), name: SetupTUIPermissions.guideReviewedNotification, object: nil)
+        center.addObserver(self, selector: #selector(setupTUISystemStateChanged), name: OnDeviceLinux.stateChangedNotification, object: nil)
         // Metal by default: the CoreGraphics path costs ~45 ms of main-thread time per keystroke echo on a 159x48 grid (Metal ~2 ms).
         // Earlier builds saw glyph pitch overflow with Metal on device; Settings > GPU terminal renderer switches back to CoreGraphics.
         try? view.setUseMetal(UserDefaults.standard.object(forKey: "terminal.metal") as? Bool ?? true)
@@ -645,6 +676,7 @@ final class ShellTerminalView: TerminalView {
     deinit {
         setupAnimationTimer?.invalidate()
         setupAutoWalkTask?.cancel()
+        coalescedFlushTask?.cancel()
         let server = pairingServer
         let terminal = view
         Task { @MainActor in
@@ -919,6 +951,234 @@ final class ShellTerminalView: TerminalView {
         let elapsed = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
         return (exitCode, elapsed)
     }
+
+    /// Connects this terminal directly to OPad's in-process TinyEMU (`riscv64`) Linux VM over `virtio-console`.
+    /// Zero SSH overhead, 100% Guided Access & airplane-mode compatible.
+    func connectLocalLinux(
+        profile: String = OnDeviceLinux.defaultProfile,
+        controller: OnDeviceLinuxController,
+        documents: URL,
+        hosts: [Host] = [],
+        customBundle: OnDeviceLinuxImageManager.ResolvedBundle? = nil,
+        hostForward: (hostPort: UInt16, guestPort: UInt16)? = nil
+    ) {
+        stop()
+        localLinuxController = controller
+        localLinuxProfile = profile
+        demo = false
+        stopped = false
+        title = "~"
+        footerNote = ""
+        let imgManager = OnDeviceLinuxImageManager(documents: documents)
+        if customBundle == nil && imgManager.needsUnpack(profile: profile) {
+            status = "Unpacking Linux bundle…"
+            view.feed(text: "\u{1b}[2J\u{1b}[H\u{1b}[36mOPad On-Device Linux\u{1b}[0m — unpacking Alpine riscv64 + Codex bundle (first run only)…\r\n")
+            let profileDir = imgManager.profileDirectory(profile)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    let unpacked = try imgManager.installBundle(from: profileDir, profile: profile, verifyChecksums: true)
+                    await MainActor.run { [weak self] in
+                        guard let self, !self.stopped else { return }
+                        self.connectLocalLinux(
+                            profile: profile,
+                            controller: controller,
+                            documents: documents,
+                            hosts: hosts,
+                            customBundle: unpacked,
+                            hostForward: hostForward
+                        )
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.connected = false
+                        self.localLinuxProfile = nil
+                        self.status = error.localizedDescription
+                        self.view.feed(text: "\u{1b}[31mUnpack failed:\u{1b}[0m \(error.localizedDescription)\r\n")
+                    }
+                }
+            }
+            return
+        }
+        localLinuxDocuments = documents
+        localLinuxCustomBundle = customBundle
+        status = ""
+        view.feed(text: "\u{1b}[2J\u{1b}[H")
+        do {
+            let sid = try controller.openTerminalSession(
+                profile: profile,
+                documents: documents,
+                cols: max(40, grid.columns),
+                rows: max(12, grid.rows),
+                hosts: hosts,
+                customBundle: customBundle,
+                onStdout: { [weak self] bytes in
+                    guard let self, !self.setupTUIActive else { return }
+                    let scanned = self.codexOSCScanner.feed(bytes)
+                    if !scanned.filteredBytes.isEmpty {
+                        self.onLocalLinuxOutput?(scanned.filteredBytes)
+                        self.enqueueRemoteOutput(scanned.filteredBytes)
+                    }
+                    if let req = scanned.requests.last {
+                        self.flushCoalescedRemoteOutput()
+                        self.inlineCodexRequest = req
+                        self.startInlineCodexTUI(request: req)
+                    }
+                },
+                onExit: { [weak self] code, err in
+                    guard let self else { return }
+                    self.flushCoalescedRemoteOutput()
+                    self.codexTUIBridge?.stop()
+                    self.codexTUIBridge = nil
+                    self.codexTUIActive = false
+                    self.inlineCodexRequest = nil
+                    self.codexOSCScanner.reset()
+                    self.connected = false
+                    self.localLinuxProfile = nil
+                    self.localLinuxSessionID = nil
+                    self.status = err ?? ""
+                    if !self.setupTUIActive {
+                        self.view.feed(text: "\r\n[process exited]\r\n")
+                    }
+                }
+            )
+            localLinuxSessionID = sid
+            connected = true
+            status = ""
+        } catch {
+            connected = false
+            localLinuxProfile = nil
+            status = error.localizedDescription
+            view.feed(text: "\u{1b}[33mLocal Linux:\u{1b}[0m \(error.localizedDescription)\r\n")
+        }
+    }
+
+    /// Launches the native ARM64 Swift ANSI Codex TUI directly inside this `TerminalView`
+    /// for standalone App Grid → Codex tiles (`TileKind.codex`).
+    func startStandaloneCodexTUI(
+        controller: OnDeviceLinuxController,
+        documents: URL,
+        profile: String = OnDeviceLinux.defaultProfile,
+        workingDirectory: String = CodexInlineRequest.defaultWorkingDirectory,
+        initialPrompt: String? = nil,
+        initialModel: String? = nil,
+        palette: OmarchyPalette? = nil,
+        customBundle: OnDeviceLinuxImageManager.ResolvedBundle? = nil
+    ) {
+        codexTUIBridge?.stop()
+        codexTUIBridge = nil
+        demo = false
+        stopped = false
+        connected = true
+        title = "Codex"
+        localLinuxController = controller
+        localLinuxDocuments = documents
+        localLinuxCustomBundle = customBundle
+        if let palette { codexTUIPalette = palette }
+
+        let bridge = CodexTUIBridge(
+            linux: controller,
+            documents: documents,
+            profile: profile,
+            workingDirectory: workingDirectory,
+            initialPrompt: initialPrompt,
+            initialModel: initialModel,
+            cols: max(40, grid.columns),
+            rows: max(12, grid.rows),
+            palette: codexTUIPalette,
+            hostsProvider: { [weak self] in self?.knownHosts?() ?? [] },
+            customBundle: customBundle,
+            extraConfigOverrides: codexExtraConfigOverrides,
+            skipAuthCheck: codexSkipAuthCheck,
+            feedANSI: { [weak self] ansi in
+                self?.view.feed(text: ansi)
+            },
+            onOpenURL: { [weak self] url in
+                self?.onOpenCodexURL?(url)
+            },
+            onNotification: { [weak self] event in
+                self?.onCodexNotification?(event)
+            },
+            onExit: { [weak self] in
+                guard let self else { return }
+                self.codexTUIBridge = nil
+                self.codexTUIActive = false
+                self.onStandaloneCodexExit?()
+            }
+        )
+        bridge.onANSIOutputForTests = onCodexANSIOutputForTests
+        codexTUIBridge = bridge
+        codexTUIActive = true
+        bridge.start(clearScreen: true)
+    }
+
+    /// Launches the native ARM64 Swift ANSI Codex TUI inline inside an active local-Linux bash terminal
+    /// when `_opad_codex_inline` emits `OSC 1337;OPadCodex=`.
+    private func startInlineCodexTUI(request: CodexInlineRequest) {
+        guard let controller = localLinuxController, let documents = localLinuxDocuments else { return }
+        codexTUIBridge?.stop()
+        codexTUIBridge = nil
+
+        let bridge = CodexTUIBridge(
+            linux: controller,
+            documents: documents,
+            profile: localLinuxProfile ?? OnDeviceLinux.defaultProfile,
+            workingDirectory: request.cwd,
+            initialPrompt: request.prompt,
+            initialModel: request.model,
+            cols: max(40, grid.columns),
+            rows: max(12, grid.rows),
+            palette: codexTUIPalette,
+            hostsProvider: { [weak self] in self?.knownHosts?() ?? [] },
+            customBundle: localLinuxCustomBundle,
+            extraConfigOverrides: codexExtraConfigOverrides,
+            skipAuthCheck: codexSkipAuthCheck,
+            feedANSI: { [weak self] ansi in
+                self?.view.feed(text: ansi)
+            },
+            onOpenURL: { [weak self] url in
+                self?.onOpenCodexURL?(url)
+            },
+            onNotification: { [weak self] event in
+                self?.onCodexNotification?(event)
+            },
+            onExit: { [weak self] in
+                self?.finishInlineCodexReturnToShell()
+            }
+        )
+        bridge.onANSIOutputForTests = onCodexANSIOutputForTests
+        codexTUIBridge = bridge
+        codexTUIActive = true
+        bridge.start(clearScreen: false)
+    }
+
+    /// Exits the terminal-inline native Codex TUI, erases its live composer cleanly (preserving scrollback),
+    /// wakes the waiting guest shell (`IFS= read -r`), and restores SwiftTerm focus immediately.
+    func exitInlineCodex() {
+        if let bridge = codexTUIBridge {
+            bridge.exitCleanly()
+            return
+        }
+        finishInlineCodexReturnToShell()
+    }
+
+    private func finishInlineCodexReturnToShell() {
+        codexTUIBridge?.stop()
+        codexTUIBridge = nil
+        codexTUIActive = false
+        guard inlineCodexRequest != nil else { return }
+        inlineCodexRequest = nil
+        if let sid = localLinuxSessionID, let controller = localLinuxController {
+            controller.writeSessionInput(sid, bytes: [0x0A])
+        }
+        onInlineCodexExited?()
+    }
+
+    func rethemeCodexTUIIfActive(theme: Theme) {
+        codexTUIPalette = theme.palette
+        codexTUIBridge?.updateTheme(palette: theme.palette)
+    }
+
     func connect() { connect(passwordOnly: false) }
     private func connect(passwordOnly: Bool) {
         guard let host, fingerprint == nil else { return }
@@ -1066,18 +1326,13 @@ final class ShellTerminalView: TerminalView {
                                     self.footerNote = "tmux unavailable — plain shell"
                                 }
                             }
-                            let feedStart = CACurrentMediaTime()
-                            defer { let ms = (CACurrentMediaTime() - feedStart) * 1000; MainActor.assumeIsolated { TermLatency.feeds.append(ms); if TermLatency.feeds.count > 60 { TermLatency.feeds.removeFirst() } } }
                             if !self.setupTUIActive {
-                                self.predictiveEcho.handleRemoteOutput(
-                                    chunk[...],
-                                    feedControl: { seq in self.view.feed(text: seq) },
-                                    feedRaw: { slice in self.view.feed(byteArray: slice) }
-                                )
+                                self.enqueueRemoteOutput(chunk)
                             }
                         }
                     }
                 }
+                flushCoalescedRemoteOutput()
                 if generation == token && !asleep && !reconnecting && !recoverLateDisconnect() {
                     status = "Disconnected — Return to reconnect"
                     disconnectedLine = ""
@@ -1136,7 +1391,25 @@ final class ShellTerminalView: TerminalView {
         recoveryTask?.cancel(); recoveryTask = nil; recoveryAttempts = 0; reconnecting = false
         wakeInput.removeAll(); wakeHost = nil
         pendingKey = nil; pendingTrustHost = nil; fingerprint = nil
-        footerNote = ""; checkingAutoTmux = false; predictiveEcho.reset(); slashTracker.reset(); setupOSCScanner.reset(); setupTUIReturnsToSSH = false
+        if setupTUIActive {
+            SetupTUI.markCompleted()
+            cancelSetupAutoWalk()
+            stopSetupAnimationTimer()
+            stopPairingServer()
+            setupTUIActive = false
+            setupTriggerBusy = false
+            setupPendingHost = nil
+        }
+        codexTUIBridge?.stop(); codexTUIBridge = nil; codexTUIActive = false
+        footerNote = ""; checkingAutoTmux = false; predictiveEcho.reset(); slashTracker.reset(); setupOSCScanner.reset(); setupTUIReturnsToSSH = false; inlineCodexRequest = nil; codexOSCScanner.reset()
+        if localLinuxProfile != nil {
+            if let sid = localLinuxSessionID {
+                localLinuxController?.closeSession(sid)
+            }
+            localLinuxSessionID = nil
+            localLinuxController = nil
+            localLinuxProfile = nil
+        }
         stopped = true; wasLiveAtBackground = false; retryAfterWorker = false; connected = false
         outbound?.finish(); outbound = nil; worker?.cancel(); worker = nil
         if let jump = jumpChain { Task { await jump.close() }; jumpChain = nil }
@@ -1151,7 +1424,10 @@ final class ShellTerminalView: TerminalView {
     }
     // MARK: - Interactive ANSI Setup TUI
 
-    func startSetupTUI(wm: WindowManager, pendingHost: Host? = nil, preserveLiveSSH: Bool = false) {
+    func startSetupTUI(wm: WindowManager, pendingHost: Host? = nil, preserveLiveSSH: Bool = false, autoStarted: Bool = false) {
+        if autoStarted {
+            SetupTUI.markCompleted()
+        }
         setupWM = wm
         setupPendingHost = preserveLiveSSH ? nil : pendingHost
         setupTUIReturnsToSSH = preserveLiveSSH && outbound != nil && connected
@@ -1194,7 +1470,7 @@ final class ShellTerminalView: TerminalView {
         let targetHost = connectHost ?? setupPendingHost
         setupPendingHost = nil
         slashTracker.reset()
-        UserDefaults.standard.set(true, forKey: SetupTUI.dismissedKey)
+        SetupTUI.markCompleted()
         view.feed(text: SetupTUI.showCursor + SetupTUI.clearHome)
         if command == nil {
             setupWM?.notifications.post(
@@ -1261,8 +1537,90 @@ final class ShellTerminalView: TerminalView {
         renderSetupTUI()
     }
 
+
+    /// Leading-edge + 16 ms / 64 KiB frame-paced output coalescer: keeps interactive single-keystroke echo
+    /// at <1 ms latency while preventing `cat`/build floods from saturating `@MainActor` with tiny redraws.
+    private static func containsSyncUpdateEnd(_ bytes: [UInt8]) -> Bool {
+        let needle = syncUpdateEndSeq
+        guard bytes.count >= needle.count else { return false }
+        let lastStart = bytes.count - needle.count
+        var i = 0
+        while i <= lastStart {
+            if bytes[i] == needle[0] {
+                var match = true
+                for j in 1..<needle.count {
+                    if bytes[i + j] != needle[j] { match = false; break }
+                }
+                if match { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private func enqueueRemoteOutput(_ chunk: [UInt8]) {
+        guard !chunk.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        let interval = isLocalLinux ? Self.localLinuxCoalesceInterval : Self.outputCoalesceInterval
+        let completesSyncFrame = Self.containsSyncUpdateEnd(chunk)
+        if coalescedOutput.isEmpty && (completesSyncFrame || (now - lastOutputFlushAt) >= interval) {
+            feedRemoteChunkNow(chunk)
+            return
+        }
+        coalescedOutput.append(contentsOf: chunk)
+        let tailLen = min(coalescedOutput.count, chunk.count + Self.syncUpdateEndSeq.count)
+        let splitSyncEnd = !completesSyncFrame && tailLen >= Self.syncUpdateEndSeq.count
+            && Self.containsSyncUpdateEnd(Array(coalescedOutput.suffix(tailLen)))
+        if completesSyncFrame || splitSyncEnd || coalescedOutput.count >= Self.outputCoalesceMaxBytes {
+            flushCoalescedRemoteOutput()
+            return
+        }
+        guard coalescedFlushTask == nil else { return }
+        let capMs = isLocalLinux ? 4 : 16
+        let remainingMs = max(1, Int(((interval - (now - lastOutputFlushAt)) * 1000).rounded(.up)))
+        coalescedFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(min(remainingMs, capMs)))
+            guard !Task.isCancelled else { return }
+            self?.flushCoalescedRemoteOutput()
+        }
+    }
+
+    private func flushCoalescedRemoteOutput() {
+        coalescedFlushTask?.cancel()
+        coalescedFlushTask = nil
+        guard !coalescedOutput.isEmpty else { return }
+        let batch = coalescedOutput
+        coalescedOutput.removeAll(keepingCapacity: batch.count <= Self.outputCoalesceMaxBytes)
+        if !setupTUIActive {
+            feedRemoteChunkNow(batch)
+        }
+    }
+
+    private func feedRemoteChunkNow(_ bytes: [UInt8]) {
+        let feedStart = CACurrentMediaTime()
+        lastOutputFlushAt = feedStart
+        predictiveEcho.handleRemoteOutput(
+            bytes[...],
+            feedControl: { seq in self.view.feed(text: seq) },
+            feedRaw: { slice in self.view.feed(byteArray: slice) }
+        )
+        let ms = (CACurrentMediaTime() - feedStart) * 1000
+        TermLatency.feeds.append(ms)
+        if TermLatency.feeds.count > 60 { TermLatency.feeds.removeFirst() }
+    }
+
+    func setSurfaceVisible(_ visible: Bool) {
+        guard surfaceVisible != visible else { return }
+        surfaceVisible = visible
+        if visible {
+            startSetupAnimationTimerIfNeeded()
+        } else {
+            stopSetupAnimationTimer()
+        }
+    }
+
     private func startSetupAnimationTimerIfNeeded() {
-        guard setupTUIActive, !asleep, StockMotion.enabled, NSClassFromString("XCTestCase") == nil else {
+        guard setupTUIActive, surfaceVisible, !asleep, StockMotion.enabled, NSClassFromString("XCTestCase") == nil else {
             stopSetupAnimationTimer()
             return
         }
@@ -1283,7 +1641,7 @@ final class ShellTerminalView: TerminalView {
     }
 
     private func tickSetupTUIAnimation() {
-        guard setupTUIActive, !asleep else {
+        guard setupTUIActive, surfaceVisible, !asleep else {
             stopSetupAnimationTimer()
             return
         }
@@ -1622,8 +1980,22 @@ final class ShellTerminalView: TerminalView {
             handleSetupTUIInput(Data(data))
             return
         }
+        if let codex = codexTUIBridge {
+            codex.handleInput(Data(data))
+            return
+        }
         if reconnecting, wakeHost == host?.id {
             wakeInput.append(contentsOf: data)
+            return
+        }
+        if localLinuxProfile != nil, let sid = localLinuxSessionID, let vm = localLinuxController {
+            let inAltScreen = view.terminalInputStateSnapshot()?.isAlternateBuffer ?? false
+            if slashTracker.consume(data, inAlternateScreen: inAltScreen) {
+                vm.writeSessionInput(sid, bytes: [0x15])
+                onStartLiveSSHSetupTUI?()
+                return
+            }
+            vm.writeSessionInput(sid, bytes: Array(data))
             return
         }
         if let outbound {
@@ -1759,6 +2131,10 @@ final class ShellTerminalView: TerminalView {
         guard newSize != grid else { return }
         grid = newSize
         if setupTUIActive { renderSetupTUI() }
+        codexTUIBridge?.scheduleResize(cols: newCols, rows: newRows)
+        if localLinuxProfile != nil, let sid = localLinuxSessionID {
+            localLinuxController?.resizeSession(sid, cols: newCols, rows: newRows)
+        }
         scheduleResize()
     }
 
@@ -2083,6 +2459,7 @@ struct TerminalSurface: UIViewRepresentable {
         (view as? ShellTerminalView)?.shellKey = shellKey
         (view as? ShellTerminalView)?.shellFocused = focused
         if let shell = view as? ShellTerminalView { shell.metalShown = shown } else { MetalPause.apply(shown: shown, to: view) }
+        session.setSurfaceVisible(shown)
         // Addressed by tile id, so it stays set while a panel (Clipboard, Emoji) has taken focus: the panel's Enter posts its text
         // before the panel is gone and the terminal is `focused` again.
         session.quickInputTile = TerminalFocusPolicy.quickInputOwner(tileID: tileID, focused: focused)
@@ -2111,6 +2488,7 @@ struct TerminalSurface: UIViewRepresentable {
             theme.apply(to:view); context.coordinator.theme = theme
             session.rethemeFirstRunHint(color: theme.fgMuted)
             session.rerenderSetupTUIIfActive(theme: theme)
+            session.rethemeCodexTUIIfActive(theme: theme)
         }
     }
 }

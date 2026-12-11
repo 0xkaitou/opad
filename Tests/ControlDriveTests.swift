@@ -297,4 +297,34 @@ final class ControlDriveTests: XCTestCase {
         XCTAssertEqual(ControlWebScript.decode(#"{"ok":true,"tag":"a"}"#)?["tag"] as? String, "a")
         XCTAssertNil(ControlWebScript.decode(nil))
     }
+
+    func testWebElementsScriptFiltersOffscreenViewportAndReturnsViewportSize() {
+        let script = ControlWebScript.elements
+        XCTAssertTrue(script.contains("viewportW"))
+        XCTAssertTrue(script.contains("viewportH"))
+        XCTAssertTrue(script.contains("viewportOffsetX"))
+        XCTAssertTrue(script.contains("viewportOffsetY"))
+        XCTAssertTrue(script.contains("r.bottom <= vy || r.top >= vy + vh || r.right <= vx || r.left >= vx + vw"))
+    }
+
+    func testCloseRouteAliasAndSilentWorkspaceParsing() {
+        XCTAssertEqual(ControlRoute.find("/v1/close"), .tileClose)
+        XCTAssertEqual(ControlRoute.find("/v1/tile/close"), .tileClose)
+
+        XCTAssertEqual(
+            try? ControlAction.parse(.tileClose, query: "", body: Data(#"{"workspace":7}"#.utf8)).get(),
+            .close(id: nil, workspace: 7)
+        )
+        XCTAssertEqual(
+            try? ControlAction.parse(.tileClose, query: "", body: Data(#"{"id":"tile-1"}"#.utf8)).get(),
+            .close(id: "tile-1", workspace: nil)
+        )
+        for badBody in [#"{"workspace":0}"#, #"{"workspace":10}"#, #"{"workspace":"abc"}"#] {
+            if case .failure(let bad) = ControlAction.parse(.tileClose, query: "", body: Data(badBody.utf8)) {
+                XCTAssertEqual(bad.message, "workspace must be 1..9")
+            } else {
+                XCTFail("Expected workspace validation error for \(badBody)")
+            }
+        }
+    }
 }

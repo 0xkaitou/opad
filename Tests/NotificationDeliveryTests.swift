@@ -198,7 +198,140 @@ final class NotificationDeliveryTests: XCTestCase {
 
         XCTAssertEqual(ControlRoute.find("/v1/notify"), .notify)
         XCTAssertEqual(ControlRoute.notify.methods, ["POST"])
+        let sampleTile = UUID()
+        let withJump = try NotifyRequest.parse([
+            "summary": "Build finished",
+            "body": "All tests green",
+            "app": "Codex",
+            "workspace": 2,
+            "tile": sampleTile.uuidString,
+        ]).get()
+        XCTAssertEqual(withJump.workspace, 2)
+        XCTAssertEqual(withJump.workspaceIndex, 1)
+        XCTAssertEqual(withJump.tile, sampleTile)
+        XCTAssertEqual(message(["summary": "x", "workspace": 0]), "workspace must be 1..9")
+        XCTAssertEqual(message(["summary": "x", "workspace": 10]), "workspace must be 1..9")
+        XCTAssertEqual(message(["summary": "x", "workspace": "nope"]), "workspace must be 1..9")
+        XCTAssertEqual(message(["summary": "x", "tile": "not-a-uuid"]), "tile must be a valid UUID")
+
         XCTAssertEqual(ControlAction.parse(.notify, query: "", body: Data(#"{"summary":"Hi"}"#.utf8)),
                        .success(.notify(NotifyRequest(summary: "Hi"))))
+    }
+
+    func testAgentNotificationPolicyRoutingUrgentSuppressionAndMarkdownCondensation() {
+        let codexTile = UUID()
+        let siblingTile = UUID()
+
+        // 1. Background workspace -> delivers, marks urgent, condenses markdown reply cleanly
+        let mdReply = """
+        ## Build Result
+        ```swift
+        let x = 1
+        ```
+        - Fixed **layout** in [Guide](https://example.com/guide) with `opad-ctl`
+        """
+        let bg = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnCompleted(summary: mdReply),
+            tileWorkspace: 1,
+            activeWorkspace: 0,
+            focusedTileID: siblingTile,
+            tileID: codexTile,
+            hasActivePanel: false
+        )
+        XCTAssertTrue(bg.shouldNotify)
+        XCTAssertTrue(bg.markUrgent)
+        XCTAssertEqual(bg.title, "Codex finished")
+        XCTAssertEqual(bg.kind, .confirmation)
+        XCTAssertEqual(bg.body, "Build Result let x = 1 Fixed layout in Guide with opad-ctl")
+
+        // Empty summary falls back to workspace number
+        let fallback = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnCompleted(summary: "   \n```\n```\n"),
+            tileWorkspace: 2,
+            activeWorkspace: 0,
+            focusedTileID: siblingTile,
+            tileID: codexTile,
+            hasActivePanel: false
+        )
+        XCTAssertEqual(fallback.body, "Ready on Workspace 3")
+
+        // Long body truncates at maxLength with ellipsis
+        let longBody = AgentNotificationPolicy.condenseBody(String(repeating: "word ", count: 40), maxLength: 40)
+        XCTAssertEqual(longBody?.count, 40)
+        XCTAssertTrue(longBody?.hasSuffix("…") == true)
+
+        // 2. Unfocused sibling tile on same workspace -> delivers, NOT urgent
+        let sibling = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnCompleted(summary: "Done"),
+            tileWorkspace: 0,
+            activeWorkspace: 0,
+            focusedTileID: siblingTile,
+            tileID: codexTile,
+            hasActivePanel: false
+        )
+        XCTAssertTrue(sibling.shouldNotify)
+        XCTAssertFalse(sibling.markUrgent)
+
+        // 3. Actively focused agent tile with no panel -> SUPPRESSED
+        let focused = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnCompleted(summary: "Done"),
+            tileWorkspace: 0,
+            activeWorkspace: 0,
+            focusedTileID: codexTile,
+            tileID: codexTile,
+            hasActivePanel: false
+        )
+        XCTAssertFalse(focused.shouldNotify)
+        XCTAssertFalse(focused.markUrgent)
+
+        // 4. Actively focused agent tile covered by a panel -> delivers
+        let underPanel = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnFailed(error: "Network timeout"),
+            tileWorkspace: 0,
+            activeWorkspace: 0,
+            focusedTileID: codexTile,
+            tileID: codexTile,
+            hasActivePanel: true
+        )
+        XCTAssertTrue(underPanel.shouldNotify)
+        XCTAssertFalse(underPanel.markUrgent)
+        XCTAssertEqual(underPanel.kind, .error)
+        XCTAssertEqual(underPanel.title, "Codex hit an error")
+        XCTAssertEqual(underPanel.body, "Network timeout")
+
+        // 5. User-cancelled turn -> ALWAYS suppressed (even on background workspace)
+        let cancelled = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .turnCompleted(summary: "Partial"),
+            tileWorkspace: 3,
+            activeWorkspace: 0,
+            focusedTileID: siblingTile,
+            tileID: codexTile,
+            hasActivePanel: false,
+            wasCancelled: true
+        )
+        XCTAssertFalse(cancelled.shouldNotify)
+        XCTAssertFalse(cancelled.markUrgent)
+
+        // 6. Auth required -> warning kind + helpful copy
+        let auth = AgentNotificationPolicy.evaluate(
+            agent: "Codex",
+            event: .needsAuth,
+            tileWorkspace: 1,
+            activeWorkspace: 0,
+            focusedTileID: siblingTile,
+            tileID: codexTile,
+            hasActivePanel: false
+        )
+        XCTAssertTrue(auth.shouldNotify)
+        XCTAssertTrue(auth.markUrgent)
+        XCTAssertEqual(auth.kind, .warning)
+        XCTAssertEqual(auth.title, "Codex needs sign-in")
+        XCTAssertEqual(auth.body, "Open Codex to finish login")
     }
 }

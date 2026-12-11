@@ -20,6 +20,17 @@ struct HTTPRequest: Equatable, Sendable {
     /// The socket peer's IP address, set by the listener from the connection (never from a header). Nil in tests
     /// that build a request by hand, and for any peer the listener cannot name.
     var peer: String? = nil
+    var httpVersion: String = "HTTP/1.1"
+    var wantsKeepAlive: Bool {
+        let tokens = (headers["connection"] ?? "")
+            .lowercased()
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if httpVersion == "HTTP/1.0" {
+            return tokens.contains("keep-alive")
+        }
+        return !tokens.contains("close")
+    }
     var path: String {
         let raw = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? target
         return raw.removingPercentEncoding ?? raw
@@ -46,14 +57,16 @@ struct HTTPRequest: Equatable, Sendable {
             case .need: return .need
             case .invalid: return .invalid
             case let .done(body, nextIndex):
-                return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body), consumed: nextIndex)
+                let ver = first.count >= 3 ? first[2].uppercased() : "HTTP/1.1"
+                return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body, httpVersion: ver), consumed: nextIndex - buffer.startIndex)
             }
         }
         let length = headers["content-length"].flatMap { Int($0) } ?? 0
         guard length >= 0, length <= maxBody else { return .invalid }
-        guard buffer.count - bodyStart >= length else { return .need }
+        guard buffer.endIndex - bodyStart >= length else { return .need }
         let body = buffer.subdata(in: bodyStart..<(bodyStart + length))
-        return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body), consumed: bodyStart + length)
+        let ver = first.count >= 3 ? first[2].uppercased() : "HTTP/1.1"
+        return .request(HTTPRequest(method: first[0].uppercased(), target: first[1], headers: headers, body: body, httpVersion: ver), consumed: (bodyStart + length) - buffer.startIndex)
     }
 
     private enum ChunkParse { case need, invalid, done(Data, Int) }
@@ -107,18 +120,25 @@ struct HTTPResponse: Equatable, Sendable {
     var status: Int
     var headers: [String: String] = [:]
     var body: Data = Data()
-    static let reasons = [200: "OK", 201: "Created", 204: "No Content", 206: "Partial Content", 207: "Multi-Status", 400: "Bad Request",
-                          401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 412: "Precondition Failed",
-                          416: "Range Not Satisfiable", 423: "Locked", 500: "Internal Server Error", 503: "Service Unavailable", 507: "Insufficient Storage"]
-    func serialized(head: Bool = false) -> Data {
+    static let reasons = [200: "OK", 201: "Created", 204: "No Content", 206: "Partial Content", 207: "Multi-Status", 304: "Not Modified",
+                          400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+                          412: "Precondition Failed", 416: "Range Not Satisfiable", 422: "Unprocessable Entity", 423: "Locked",
+                          500: "Internal Server Error", 503: "Service Unavailable", 504: "Gateway Timeout", 507: "Insufficient Storage"]
+    func serialized(head: Bool = false, keepAlive: Bool = false) -> Data {
         var h = headers
-        h["Content-Length"] = String(body.count)
-        h["Connection"] = "close"
+        let noBody = head || status == 204 || status == 304
+        if status != 304 {
+            h["Content-Length"] = String(body.count)
+        }
+        h["Connection"] = keepAlive ? "keep-alive" : "close"
+        if keepAlive {
+            h["Keep-Alive"] = "timeout=30"
+        }
         var out = "HTTP/1.1 \(status) \(Self.reasons[status] ?? "Status")\r\n"
         for (k, v) in h.sorted(by: { $0.key < $1.key }) { out += "\(k): \(v)\r\n" }
         out += "\r\n"
         var data = Data(out.utf8)
-        if !head { data.append(body) }
+        if !noBody { data.append(body) }
         return data
     }
     static func json(_ status: Int, _ object: Any) -> HTTPResponse {

@@ -140,4 +140,55 @@ final class ControlSightTests: XCTestCase {
         XCTAssertTrue(ControlSightResult.locked.response(host: "t").body.count < 64, "no pixels when locked")
         XCTAssertEqual(ControlSightResult.privateWindow.response(host: "t").status, 403)
     }
+
+    func testSOMMappingScalesViewportOffsetsURLBarAndOccludesBehindFloatingTiles() throws {
+        // 1. Zoomed / non-1:1 viewport scaling (e.g. 1.28x zoom: viewportW=1000 rendered into 1280x800 bg stage)
+        let bgWebFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let loginCSS = CGRect(x: 890, y: 10, width: 40, height: 18)
+        let mappedBg = try XCTUnwrap(ControlSightSOM.mapWebBox(
+            box: loginCSS, viewportWidth: 1000, viewportHeight: 625, webFrame: bgWebFrame
+        ))
+        XCTAssertEqual(mappedBg.minX, 890 * 1.28, accuracy: 0.5)
+        XCTAssertEqual(mappedBg.minY, 10 * 1.28, accuracy: 0.5)
+        XCTAssertEqual(mappedBg.width, 40 * 1.28, accuracy: 0.5)
+        XCTAssertEqual(mappedBg.height, 18 * 1.28, accuracy: 0.5)
+
+        // 2. Live half-screen web tile below URL bar (minY=84) with 980px mobile viewport scaled to 680pt
+        let liveWebFrame = CGRect(x: 10, y: 84, width: 680, height: 820)
+        let linkCSS = CGRect(x: 490, y: 100, width: 98, height: 24)
+        let mappedLive = try XCTUnwrap(ControlSightSOM.mapWebBox(
+            box: linkCSS, viewportWidth: 980, viewportHeight: 1180, webFrame: liveWebFrame
+        ))
+        let scaleX = 680.0 / 980.0
+        let scaleY = 820.0 / 1180.0
+        XCTAssertEqual(mappedLive.minX, 10 + 490 * scaleX, accuracy: 0.5)
+        XCTAssertEqual(mappedLive.minY, 84 + 100 * scaleY, accuracy: 0.5)
+        XCTAssertEqual(mappedLive.width, 98 * scaleX, accuracy: 0.5)
+
+        // 3. Visual viewport offset + offscreen rejection
+        let offscreen = ControlSightSOM.mapWebBox(
+            box: CGRect(x: 10, y: -200, width: 80, height: 20),
+            viewportWidth: 1000, viewportHeight: 625, webFrame: bgWebFrame
+        )
+        XCTAssertNil(offscreen)
+
+        // 4. Floating window occlusion (floating Calculator z=20 over tiled Browser z=0)
+        let floatingCalc = CGRect(x: 400, y: 200, width: 320, height: 420)
+        let layers: [(id: String, frame: CGRect, z: Int)] = [
+            (id: "browser", frame: CGRect(x: 0, y: 0, width: 700, height: 900), z: 0),
+            (id: "calc", frame: floatingCalc, z: 20)
+        ]
+        let visibleMark = ControlSightMark(ref: 1, rect: CGRect(x: 40, y: 220, width: 120, height: 24), role: "link", label: "Visible", tileId: "browser")
+        let coveredMark = ControlSightMark(ref: 2, rect: CGRect(x: 450, y: 300, width: 120, height: 24), role: "link", label: "Under Calc", tileId: "browser")
+        let kept = ControlSightSOM.filterOccluded([visibleMark, coveredMark], atZ: 0, tileLayers: layers, excludingTileID: "browser")
+        XCTAssertEqual(kept.map(\.ref), [1])
+
+        // 5. X-OPad-Refs header includes both box AND cx/cy center coords
+        let header = try XCTUnwrap(ControlSightMark.encodeRefsHeader([visibleMark]))
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(header.utf8)) as? [[String: Any]])
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded[0]["cx"] as? Int, 100)
+        XCTAssertEqual(decoded[0]["cy"] as? Int, 232)
+        XCTAssertEqual(decoded[0]["box"] as? [Int], [40, 220, 120, 24])
+    }
 }

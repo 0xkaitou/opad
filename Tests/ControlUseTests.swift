@@ -128,7 +128,10 @@ final class ControlUseTests: XCTestCase {
             "lockBiometric": false,
             "lockOnScreensaverWake": true,
             "gameStreamBitrateMbps": 80,
-            "gameStreamResolution": "1600p"
+            "gameStreamResolution": "1600p",
+            "onDeviceLinuxKeepAlive": true,
+            "onDeviceLinuxRamMB": 512,
+            "defaultTerminalLocalLinux": true
         ]
         guard case let .success(patch) = ControlSettingsPatch.parse(payload) else {
             return XCTFail("Expected valid full settings patch")

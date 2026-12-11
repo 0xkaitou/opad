@@ -9,6 +9,7 @@ pub mod themes;
 pub mod ui_catalog;
 pub mod wm;
 pub mod workspace_preview;
+pub mod zstd_util;
 
 /// Returns the semantic version of the shared OPad Rust core.
 #[uniffi::export]

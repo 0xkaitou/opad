@@ -236,4 +236,78 @@ final class DesktopTests: XCTestCase {
         desktop.active = 8; desktop.current.add(c, in: landscape); try desktop.save(to: url)
         XCTAssertEqual(Desktop.restore(from: url, config: Config()), desktop)
     }
+
+    func testDesktopSaveSchedulerCoalescesRapidDragUpdatesAndFlushesOnDragEnd() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("desk-debounce-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("desktop.json")
+
+        let lock = NSLock()
+        var writeCount = 0
+        var lastSavedActive = -1
+        let writtenExp = expectation(description: "debounced write lands")
+
+        let scheduler = DesktopSaveScheduler(
+            delay: 0.08,
+            writer: { desktop, url in
+                try desktop.save(to: url)
+                lock.lock()
+                writeCount += 1
+                lastSavedActive = desktop.active
+                let count = writeCount
+                lock.unlock()
+                if count == 1 { writtenExp.fulfill() }
+            }
+        )
+
+        // 1. Rapid drag updates while paused must produce ZERO disk writes.
+        scheduler.setPaused(true)
+        var desk = Desktop(config: Config())
+        for step in 0..<40 {
+            desk.active = step % 9
+            scheduler.schedule(desk, to: file)
+        }
+        Thread.sleep(forTimeInterval: 0.12)
+        lock.lock()
+        let writesWhilePaused = writeCount
+        lock.unlock()
+        XCTAssertEqual(writesWhilePaused, 0, "Paused drag frames must not write to disk")
+
+        // 2. Unpausing (drag end) immediately flushes ONE write with the final state.
+        scheduler.setPaused(false)
+        wait(for: [writtenExp], timeout: 1.0)
+        lock.lock()
+        let writesAfterDragEnd = writeCount
+        let savedActive = lastSavedActive
+        lock.unlock()
+        XCTAssertEqual(writesAfterDragEnd, 1)
+        XCTAssertEqual(savedActive, 39 % 9)
+        XCTAssertEqual(Desktop.restore(from: file, config: Config()).active, 39 % 9)
+
+        // 3. Rapid unpaused burst within debounce window coalesces into 1 write.
+        let burstExp = expectation(description: "burst write lands")
+        let scheduler2 = DesktopSaveScheduler(
+            delay: 0.08,
+            writer: { desktop, url in
+                try desktop.save(to: url)
+                lock.lock()
+                writeCount += 1
+                let total = writeCount
+                lock.unlock()
+                if total == 2 { burstExp.fulfill() }
+            }
+        )
+        for step in 0..<25 {
+            desk.active = step % 5
+            scheduler2.schedule(desk, to: file)
+        }
+        wait(for: [burstExp], timeout: 1.0)
+        Thread.sleep(forTimeInterval: 0.12)
+        lock.lock()
+        let totalWrites = writeCount
+        lock.unlock()
+        XCTAssertEqual(totalWrites, 2, "25 rapid burst schedules should coalesce into 1 write")
+        XCTAssertEqual(Desktop.restore(from: file, config: Config()).active, 24 % 5)
+    }
 }

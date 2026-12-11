@@ -131,6 +131,8 @@ final class R24ResponsiveTileTests: XCTestCase {
         XCTAssertEqual(WebLayoutPolicy.mode(forWidth: 1194), .desktop)
         XCTAssertEqual(WebLayoutPolicy.mode(forWidth: 501, host: "accounts.google.com"), .desktop)
         XCTAssertEqual(WebLayoutPolicy.mode(forWidth: 501, host: "open.spotify.com"), .mobile)
+        XCTAssertEqual(WebLayoutPolicy.mode(forWidth: 501, host: "chatgpt.com"), .mobile)
+        XCTAssertEqual(WebLayoutPolicy.mode(forWidth: 501, host: "claude.ai"), .mobile)
         XCTAssertFalse(WebLayoutPolicy.needsDesktopUA(host: "evilaccounts.google.com.example"))
         XCTAssertFalse(WebLayoutPolicy.needsDesktopUA(host: "notdiscord.com"))
         for host in ["web.whatsapp.com", "messages.google.com", "discord.com", "ptb.discord.com"] {
@@ -146,6 +148,21 @@ final class R24ResponsiveTileTests: XCTestCase {
         XCTAssertTrue(WebLayoutPolicy.needsReload(laidOutAs: .desktop, nowWidth: 500, host: "open.spotify.com"))
         XCTAssertTrue(WebLayoutPolicy.needsReload(laidOutAs: .mobile, nowWidth: 1000, host: "open.spotify.com"))
         XCTAssertFalse(WebLayoutPolicy.needsReload(laidOutAs: .desktop, nowWidth: 500, host: "accounts.google.com"))
+        XCTAssertFalse(WebLayoutPolicy.animatesFrameResize(for: .web), "web tiles snap straight to target frame to avoid WKWebView IPC backlog")
+        XCTAssertTrue(WebLayoutPolicy.animatesFrameResize(for: .terminal))
+        XCTAssertTrue(WebLayoutPolicy.animatesFrameResize(for: .notes))
+
+        // WebPageSurfaceProbe: CSS color parsing + zero-redundancy 100% zoom skip on responsive pages
+        let spotify = WebPageSurfaceProbe.parseCSSColor("rgb(18, 18, 18)")
+        XCTAssertNotNil(spotify)
+        XCTAssertEqual(spotify?.r ?? -1, 18.0 / 255.0, accuracy: 0.001)
+        XCTAssertNil(WebPageSurfaceProbe.parseCSSColor("rgba(0, 0, 0, 0)"))
+        XCTAssertNil(WebPageSurfaceProbe.parseCSSColor("transparent"))
+        XCTAssertFalse(WebPageSurfaceProbe.needsZoomRenderOnResize(storedZoom: 1, appliedZoom: 1, pageHasFixedViewportWidth: false))
+        XCTAssertTrue(WebPageSurfaceProbe.needsZoomRenderOnResize(storedZoom: 1, appliedZoom: 1, pageHasFixedViewportWidth: true))
+        XCTAssertTrue(WebPageSurfaceProbe.needsZoomRenderOnResize(storedZoom: 1, appliedZoom: 1, pageHasFixedViewportWidth: nil))
+        XCTAssertTrue(WebPageSurfaceProbe.needsZoomRenderOnResize(storedZoom: 1.25, appliedZoom: 1, pageHasFixedViewportWidth: false))
+        XCTAssertTrue(WebPageSurfaceProbe.needsZoomRenderOnResize(storedZoom: 1, appliedZoom: 1.25, pageHasFixedViewportWidth: false))
     }
 
     // MARK: P1-9 floating terminals are opaque in stock

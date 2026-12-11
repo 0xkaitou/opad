@@ -197,9 +197,16 @@ final class SetupTUITests: XCTestCase {
         XCTAssertFalse(SetupTUI.shouldAutoStart(defaults: defaults, environment: ["XCTestConfigurationFilePath": "/x"], isXCTest: false))
         XCTAssertTrue(SetupTUI.shouldAutoStart(defaults: defaults, environment: [:], isXCTest: false))
 
-        defaults.set(true, forKey: SetupTUI.dismissedKey)
-        XCTAssertFalse(SetupTUI.shouldAutoStart(defaults: defaults, environment: [:], isXCTest: false))
-        XCTAssertTrue(SetupTUI.shouldAutoStart(defaults: defaults, environment: ["OPAD_FORCE_SETUP_TUI": "1"], isXCTest: true))
+        // Configured SSH hosts must never be hijacked into auto-setup unless explicitly forced.
+        XCTAssertFalse(SetupTUI.shouldAutoStart(hasConfiguredHosts: true, defaults: defaults, environment: [:], isXCTest: false))
+        XCTAssertTrue(SetupTUI.shouldAutoStart(hasConfiguredHosts: true, defaults: defaults, environment: ["OPAD_FORCE_SETUP_TUI": "1"], isXCTest: false))
+
+        // First-run without hosts returns true once, then false after markCompleted() even without Esc.
+        XCTAssertTrue(SetupTUI.shouldAutoStart(hasConfiguredHosts: false, defaults: defaults, environment: [:], isXCTest: false))
+        SetupTUI.markCompleted(defaults: defaults)
+        XCTAssertTrue(defaults.bool(forKey: SetupTUI.dismissedKey))
+        XCTAssertFalse(SetupTUI.shouldAutoStart(hasConfiguredHosts: false, defaults: defaults, environment: [:], isXCTest: false))
+        XCTAssertTrue(SetupTUI.shouldAutoStart(hasConfiguredHosts: false, defaults: defaults, environment: ["OPAD_FORCE_SETUP_TUI": "1"], isXCTest: true))
     }
 
     func testDemoShellAndMenuIntegration() {
@@ -584,8 +591,8 @@ final class SetupTUITests: XCTestCase {
     }
 
     func testLaunchThemeRowDisplaysActiveThemeAndUpdatesLive() {
-        XCTAssertEqual(SetupTUIItem.allCases.count, 12)
-        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .shareFiles, .guidedAccess, .theme])
+        XCTAssertEqual(SetupTUIItem.allCases.count, 13)
+        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .onDeviceLinux, .shareFiles, .guidedAccess, .theme])
         XCTAssertEqual(SetupTUIItem.allCases.last, .theme)
         XCTAssertEqual(SetupTUIItem.theme.title, "Theme")
         XCTAssertEqual(SetupTUIItem.theme.description, "Pick from 24 Omarchy themes")
@@ -604,7 +611,7 @@ final class SetupTUITests: XCTestCase {
         XCTAssertTrue(firstPlain.contains("TOKYO NIGHT"), firstPlain)
         // Compact height fits comfortably with bottom live prompt visible.
         let renderedLines = firstPlain.split(separator: "\r\n", omittingEmptySubsequences: false)
-        XCTAssertLessThanOrEqual(renderedLines.count, 31, "Setup TUI should stay compact on iPad screens")
+        XCTAssertLessThanOrEqual(renderedLines.count, 32, "Setup TUI should stay compact on iPad screens")
         XCTAssertTrue(firstPlain.hasSuffix("~ > "), firstPlain)
 
         // Pressing Enter on Theme row activates .theme (which opens OPad's Theme Picker).
@@ -651,5 +658,43 @@ final class SetupTUITests: XCTestCase {
         XCTAssertTrue(plain.contains("[✓] Universal Clipboard"), plain)
         XCTAssertTrue(plain.contains("ON"), plain)
         XCTAssertEqual(state.handleInput(Data([0x0D])), .activate(.universalClipboard))
+    }
+
+    func testOnDeviceLinuxLaunchRowBadgesCursorOrderAnd80ColWidth() {
+        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .onDeviceLinux, .shareFiles, .guidedAccess, .theme])
+        XCTAssertEqual(SetupTUIItem.onDeviceLinux.rawValue, SetupTUIItem.sshHost.rawValue + 1)
+        XCTAssertEqual(SetupTUIItem.onDeviceLinux.title, "On-Device Linux")
+        XCTAssertEqual(SetupTUIItem.onDeviceLinux.description, "Alpine 3.25 + Codex (~71 MB)")
+
+        let notInstalled = SetupTUIStatus(onDeviceLinux: .notInstalled)
+        XCTAssertEqual(notInstalled.badge(for: .onDeviceLinux), .guide("~71 MB"))
+
+        let downloading = SetupTUIStatus(onDeviceLinux: .downloading(percent: 42))
+        XCTAssertEqual(downloading.badge(for: .onDeviceLinux), .pending("42%"))
+
+        let ready = SetupTUIStatus(onDeviceLinux: .ready)
+        XCTAssertEqual(ready.badge(for: .onDeviceLinux), .granted("READY"))
+
+        let running = SetupTUIStatus(onDeviceLinux: .running)
+        XCTAssertEqual(running.badge(for: .onDeviceLinux), .granted("RUNNING"))
+
+        // Cursor navigation from SSH Host & Agent steps directly onto On-Device Linux
+        var state = SetupTUIState(selectedIndex: SetupTUIItem.sshHost.rawValue, status: notInstalled)
+        XCTAssertEqual(state.handleInput(Data([0x1B, 0x5B, 0x42])), .move)
+        XCTAssertEqual(state.selectedItem, .onDeviceLinux)
+        XCTAssertEqual(state.handleInput(Data([0x0D])), .activate(.onDeviceLinux))
+
+        // Verify zero wrap and zero description clipping at 80 columns across every badge state
+        for status in [notInstalled, downloading, ready, running] {
+            var renderState = SetupTUIState(selectedIndex: SetupTUIItem.onDeviceLinux.rawValue, status: status)
+            let plain = SetupTUI.stripANSI(renderState.render(cols: 80, rows: 34))
+            let lines = plain.components(separatedBy: "\r\n")
+            guard let row = lines.first(where: { $0.contains("On-Device Linux") }) else {
+                return XCTFail("Missing On-Device Linux row")
+            }
+            XCTAssertTrue(row.contains("Alpine 3.25 + Codex (~71 MB)"), "Description clipped at 80 cols: \(row)")
+            XCTAssertTrue(row.contains(status.badge(for: .onDeviceLinux).statusPlain), "Badge missing: \(row)")
+            XCTAssertLessThanOrEqual(row.count, 80, "Row exceeds 80 columns: \(row.count)")
+        }
     }
 }

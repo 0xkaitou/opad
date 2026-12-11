@@ -60,6 +60,7 @@ struct TileView: View {
         case .files: return wm.tileContexts[tile.id]?.title ?? "Files"
         case .calculator: return "Calculator"
         case .viewer: return wm.tileContexts[tile.id]?.title ?? ViewerTile.title(for: tile)
+        case .codex: return "Codex"
         }
     }
     var body: some View {
@@ -110,6 +111,7 @@ struct TileView: View {
             case .files: FilesTile(wm:wm, tile:tile, focused:current)
             case .calculator: CalculatorTile(wm:wm, tile:tile, focused:current)
             case .viewer: ViewerTile(wm:wm, tile:tile, focused:current)
+            case .codex: TerminalTile(wm:wm, tile:tile, shown:shown)
             }
         }
         .onAppear {
@@ -134,7 +136,7 @@ struct TileView: View {
         // sRGB channels are the theme's own, never blended with the wallpaper behind the window.
         // compositingGroup: the opaque grid over the opaque tile background must dim as ONE layer, or the padding band
         // (one layer) and the grid (two) differ and a visible inner frame appears around every terminal.
-        .compositingGroup()
+        .modifier(ConditionalCompositingGroup(active: contentOpacity < 0.999))
         .opacity(contentOpacity)
         .overlay {
             // True fullscreen (Hyprland SUPER+F) has no border, no gap and square corners: flush with the display.
@@ -215,7 +217,7 @@ struct TileView: View {
         .simultaneousGesture(TapGesture().onEnded { focus() })
         // R22j w-J4: a terminal takes the keys the moment a finger lands on it. Its tap waited for the terminal's own
         // double-tap to fail (~300 ms), and keys typed in that window reached neither tile.
-        .gesture(TouchDownFocus(enabled: tile.kind == .terminal && !current) {
+        .gesture(TouchDownFocus(enabled: tile.kind.isTerminalSurface && !current) {
             // R24k w-L1: `focus()` claims for whichever tile ended up current (this one, or the pop-out covering it).
             focus()
         })
@@ -384,7 +386,7 @@ struct TileView: View {
                 }.keyboardShortcut(.return, modifiers:[])
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
-        BrowserTile(surfaces:surfaces,address:wm.remote.address(for:tile),preset:preset,tileID:tile.id,ephemeral:tile.isIncognito,palette:theme,focus:focus,newTile:{ url in
+        BrowserTile(surfaces:surfaces,address:wm.remote.address(for:tile),preset:preset,tileID:tile.id,ephemeral:tile.isIncognito,dataStoreIdentifier:wm.agentDataStoreID(for:tile.id),palette:theme,focus:focus,newTile:{ url in
             // Hidden workspaces stay mounted; a background popup belongs to its originating tile.
             if let i = workspaceIndex { wm.desk.active = i }
             else if wm.desk.scratchpad?.tile.id != tile.id { return }
@@ -400,6 +402,12 @@ struct TileView: View {
                 wm.desk.scratchpad?.tile.address = url
             } else if url.hasPrefix("http"), url != tile.address, let i = workspaceIndex {
                 wm.desk.spaces[i].root = wm.desk.spaces[i].root?.replacing(tile.id) {
+                    var updated = $0
+                    updated.address = url
+                    return .leaf(updated)
+                }
+            } else if url.hasPrefix("http"), url != tile.address, let bg = wm.desk.agentSpace(containing: tile.id) {
+                wm.desk.agentSpaces[bg.session]?.root = wm.desk.agentSpaces[bg.session]?.root?.replacing(tile.id) {
                     var updated = $0
                     updated.address = url
                     return .leaf(updated)
@@ -743,21 +751,19 @@ struct TerminalTile: View {
     var tile: Tile
     var shown = true
     @StateObject private var session: TerminalSession
-    @ObservedObject private var dictation: VoiceDictationController
 
     init(wm: WindowManager, tile: Tile, shown: Bool = true) {
         self.wm = wm
         self.tile = tile
         self.shown = shown
         _session = StateObject(wrappedValue: wm.displays?.terminal(for: tile.id) ?? TerminalSession())
-        _dictation = ObservedObject(wrappedValue: wm.dictation)
     }
 
     private func publishTitle() {
         // A local tile that has not connected to SSH keeps the plain "Terminal" title (no pre-filled user@host).
         let title = (session.connected && !session.demo) || tile.tuiCommand != nil ? session.title.trimmingCharacters(in:.whitespacesAndNewlines) : ""
         let host = session.host
-        let fallback = tile.tuiTitle ?? "Terminal"
+        let fallback = (tile.kind == .codex || session.codexTUIActive) ? "Codex" : (tile.tuiTitle ?? "Terminal")
         wm.setContext(TileContext(title:title.isEmpty ? fallback : title,
                                   host:host?.name ?? "local",
                                   tmux:session.connected && tile.tuiCommand == nil ? TileContext.tmuxSession(title:title,attach:host?.effectiveAttachCommand) : nil), for:tile.id)
@@ -803,24 +809,30 @@ struct TerminalTile: View {
                 guard let binding = wm.match(key.keyCode, flags: flags) else { return false }
                 wm.run(binding.action,hardware:true); return true
             }.padding(ShellGeometry.terminalPadding)
+            .overlay {
+                if tile.kind == .codex {
+                    let profile = OnDeviceLinux.defaultProfile
+                    if !session.codexTUIActive && !OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle(profile: profile) {
+                        OnDeviceLinuxInlinePrompt(wm: wm, linux: wm.onDeviceLinux, profile: profile) {
+                            session.startStandaloneCodexTUI(
+                                controller: wm.onDeviceLinux,
+                                documents: wm.documents,
+                                profile: profile,
+                                palette: wm.theme.palette
+                            )
+                        }
+                    }
+                } else if OnDeviceLinux.isLocalLinuxAddress(tile.address) {
+                    let profile = OnDeviceLinux.profileName(for: tile.address)
+                    if !session.isLocalLinux && !OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle(profile: profile) {
+                        OnDeviceLinuxInlinePrompt(wm: wm, linux: wm.onDeviceLinux, profile: profile) {
+                            session.connectLocalLinux(profile: profile, controller: wm.onDeviceLinux, documents: wm.documents, hosts: wm.config.hosts ?? [])
+                        }
+                    }
+                }
+            }
             if let progress = session.uploadProgress {
                 ProgressView(value: progress).tint(Color(wm.theme.accent)).accessibilityLabel("Image upload")
-            }
-            if wm.currentTile?.id == tile.id && dictation.state.isListening {
-                HStack(spacing: 6) {
-                    Circle().fill(Color(wm.theme.err)).frame(width: 6, height: 6)
-                    Text(dictation.state.partialTranscript.isEmpty ? "Listening…" : dictation.state.partialTranscript)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                    Spacer(minLength: 0)
-                    Text("Esc to stop").foregroundStyle(Color(wm.theme.fgMuted))
-                }
-                .font(StockAppearance.font(size: 11, weight: .regular))
-                .foregroundStyle(Color(wm.theme.fgMuted))
-                .padding(.horizontal, 12)
-                .frame(height: 22)
-                .background(Color(wm.theme.surface))
-                .accessibilityIdentifier("dictation-partial-footer")
             }
             if let footer = session.tuiExitFooter {
                 HStack {
@@ -861,12 +873,31 @@ struct TerminalTile: View {
             session.onNotification = { [weak manager] event in
                 manager?.deliverTerminalNotification(event, tile: sourceID)
             }
+            session.onCodexNotification = { [weak manager] event in
+                manager?.deliverAgentNotification(agent: "Codex", event: event, tile: sourceID)
+            }
             session.onUploadComplete = { [weak manager] path in
                 manager?.notifications.post(title: "Uploaded to terminal", body: path, kind: .confirmation)
             }
             session.openLink = { [weak manager] raw in Task { await manager?.remote.open(raw, from: sourceID) } }
             session.disconnected = { [weak manager] in manager?.remote.detach(sourceID) }
             session.onDemoCommand = { [weak manager] command in manager?.runTerminalOnboarding(command) ?? [] }
+            session.codexTUIPalette = wm.theme.palette
+            session.onOpenCodexURL = { [weak manager] url in
+                manager?.open(.web, url)
+            }
+            session.onStandaloneCodexExit = { [weak manager] in
+                manager?.closeTile(id: sourceID)
+            }
+            session.onInlineCodexExited = { [weak manager, weak session] in
+                DispatchQueue.main.async {
+                    if let manager, let session {
+                        manager.setContext(TileContext(title: session.title, host: session.host?.name ?? "local"), for: sourceID)
+                    }
+                    _ = manager?.tileResponders.claimNow(sourceID)
+                    NotificationCenter.default.post(name: TerminalFocusPolicy.refocusNotification, object: nil)
+                }
+            }
             session.onSoftKeyAction = { [weak manager] action in manager?.run(action) }
             session.onStartSetupTUI = { [weak manager, weak session] in
                 guard let manager, let session else { return }
@@ -885,7 +916,17 @@ struct TerminalTile: View {
                 guard let manager else { throw CancellationError() }
                 return try manager.saveTerminalHost(target, password: password, tile: sourceID)
             }
-            if let cmd = tile.tuiCommand {
+            if tile.kind == .codex {
+                let profile = OnDeviceLinux.defaultProfile
+                if !session.codexTUIActive && OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle(profile: profile) {
+                    session.startStandaloneCodexTUI(
+                        controller: wm.onDeviceLinux,
+                        documents: wm.documents,
+                        profile: profile,
+                        palette: wm.theme.palette
+                    )
+                }
+            } else if let cmd = tile.tuiCommand {
                 session.tuiCommand = cmd
                 session.onAutoClose = { [weak manager] in manager?.closeTile(id: sourceID) }
                 if session.host == nil {
@@ -901,22 +942,29 @@ struct TerminalTile: View {
             } else if wm.pendingSetupTUITile == tile.id {
                 wm.pendingSetupTUITile = nil
                 session.startSetupTUI(wm: wm, pendingHost: nil)
+            } else if OnDeviceLinux.isLocalLinuxAddress(tile.address) {
+                let profile = OnDeviceLinux.profileName(for: tile.address)
+                if !session.isLocalLinux && OnDeviceLinuxImageManager(documents: wm.documents).hasInstalledOrStagedBundle(profile: profile) {
+                    session.connectLocalLinux(profile: profile, controller: wm.onDeviceLinux, documents: wm.documents, hosts: wm.config.hosts ?? [])
+                }
             } else if tile.onboardingLocal == true {
-                if SetupTUI.shouldAutoStart() {
-                    session.startSetupTUI(wm: wm, pendingHost: nil)
+                let hasConfiguredHosts = !(wm.config.hosts ?? []).isEmpty
+                if SetupTUI.shouldAutoStart(hasConfiguredHosts: hasConfiguredHosts) {
+                    session.startSetupTUI(wm: wm, pendingHost: nil, autoStarted: true)
                 } else {
                     session.firstRunHint(leader: wm.leader, color: wm.theme.fgMuted)
                 }
             } else if session.host == nil, let host = wm.config.hosts?.first(where: { $0.id == tile.address }) ?? wm.config.hosts?.first {
-                if SetupTUI.shouldAutoStart() {
-                    session.startSetupTUI(wm: wm, pendingHost: host)
+                if SetupTUI.shouldAutoStart(hasConfiguredHosts: true) {
+                    session.startSetupTUI(wm: wm, pendingHost: host, autoStarted: true)
                 } else {
                     session.host = host
                     session.connect()
                 }
             } else if session.host == nil {
-                if SetupTUI.shouldAutoStart() {
-                    session.startSetupTUI(wm: wm, pendingHost: nil)
+                let hasConfiguredHosts = !(wm.config.hosts ?? []).isEmpty
+                if SetupTUI.shouldAutoStart(hasConfiguredHosts: hasConfiguredHosts) {
+                    session.startSetupTUI(wm: wm, pendingHost: nil, autoStarted: true)
                 } else {
                     session.localBanner(leader: wm.leader)
                 }
@@ -929,6 +977,7 @@ struct TerminalTile: View {
         }
         .onChange(of: session.title) { publishTitle() }
         .onChange(of: session.connected) { publishTitle() }
+        .onChange(of: session.codexTUIActive) { publishTitle() }
         .task(id: syncToken) {
             guard session.connected, let host = wm.config.hosts?.first(where: { $0.id == session.host?.id }), host.syncTheme == true else { return }
             if wm.currentTile?.id != tile.id && session.didInitialThemeSync { return }
@@ -1146,5 +1195,18 @@ private struct UnavailableTile: View {
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(wm.theme.bg))
+    }
+}
+
+
+/// Avoids forcing an offscreen CoreAnimation backing buffer on opaque tiles (notably `WKWebView`).
+private struct ConditionalCompositingGroup: ViewModifier {
+    let active: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if active {
+            content.compositingGroup()
+        } else {
+            content
+        }
     }
 }

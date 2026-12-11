@@ -11,8 +11,8 @@ final class CaptureCardTests: XCTestCase {
     }
 
     func testModesAndTheirKeys() {
-        XCTAssertEqual(CaptureMode.allCases.map(\.key), ["W", "F", "L", "R"])
-        XCTAssertEqual(CaptureMode.available(hostEnabled: false), [.window, .full])
+        XCTAssertEqual(CaptureMode.allCases.map(\.key), ["W", "F", "S", "L", "R"])
+        XCTAssertEqual(CaptureMode.available(hostEnabled: false), [.window, .full, .screenRecord])
         XCTAssertEqual(CaptureMode.available(hostEnabled: true), CaptureMode.allCases)
         XCTAssertEqual(CaptureMode.window.action, "capture-annotate")
         XCTAssertEqual(CaptureMode.full.action, "capture-workspace")

@@ -80,6 +80,7 @@ struct BindingKey {
             .init(code:.keyboardOpenBracket,input:"[",action:"cycle-prev"),
             // Capture and delight
             .init(code:.keyboardC,input:"c",action:"capture-annotate",flags:[.alternate,.shift]),
+            .init(code:.keyboardR,input:"r",action:"capture-record",flags:[.alternate,.shift]),
             .init(code:.keyboardA,input:"a",action:"capture-pencil",flags:[.alternate,.shift]),
             .init(code:.keyboardD,input:"d",action:"toggle-dnd",flags:[.alternate,.shift]),
             .init(code:.keyboardN,input:"n",action:"replay-notifications",flags:[.alternate,.shift]),
@@ -151,5 +152,27 @@ enum GraveEscapePolicy {
         if relevant.isEmpty { return .escape }
         if relevant == .alternate { return .literalBacktick }
         return .passThrough
+    }
+}
+
+
+/// Fixed `⌘⇧3`, `⌘⇧4`, and `⌘⇧5` capture & screen-recording hotkeys intercepted with
+/// `wantsPriorityOverSystemBehavior = true` regardless of `WMLeader` mode.
+enum SystemCaptureShortcut {
+    static let keyCommands: [BindingKey] = [
+        .init(code: .keyboard3, input: "3", action: "capture-workspace", flags: [.command, .shift]),
+        .init(code: .keyboard4, input: "4", action: "capture-window", flags: [.command, .shift]),
+        .init(code: .keyboard5, input: "5", action: "capture-record", flags: [.command, .shift])
+    ]
+
+    static func action(code: UIKeyboardHIDUsage, flags: UIKeyModifierFlags) -> String? {
+        let relevant = flags.intersection([.shift, .control, .alternate, .command])
+        guard relevant == [.command, .shift] else { return nil }
+        switch code {
+        case .keyboard3: return "capture-workspace"
+        case .keyboard4: return "capture-window"
+        case .keyboard5: return "capture-record"
+        default: return nil
+        }
     }
 }

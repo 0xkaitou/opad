@@ -336,6 +336,7 @@ enum BrowserZoom {
     /// Zoom is relative to the page's own 100%: a fixed `width=N` viewport page lays out at N, anything else at the tile.
     static func render(_ zoom: CGFloat, in web: WKWebView) {
         if web.pageZoom != 1 { web.pageZoom = 1 }
+        (web as? TileWebView)?.appliedZoom = zoom
         web.evaluateJavaScript(script(zoom, in: web), completionHandler: nil)
     }
 

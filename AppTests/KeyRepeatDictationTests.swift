@@ -1,3 +1,4 @@
+import SwiftUI
 import AVFoundation
 import SwiftTerm
 import UIKit
@@ -649,5 +650,192 @@ import XCTest
         XCTAssertTrue(controller.armedByUse, "dictation that actually starts arms the after-use standby")
         controller.cancel()
         controller.suspendStandby(reason: "test-end")
+    }
+
+    /// Guard gaps in `finishHTTPDictation()` (missing `engineConfig` or `capture`) must never leave `state.isActive` stuck true.
+    func testFinishHTTPDictationMissingConfigOrCaptureNeverOrphansState() {
+        let controller = VoiceDictationController()
+        controller.postReleaseTailOverride = 0
+
+        // Case 1: engineConfig == nil
+        controller.engineConfig = nil
+        controller.seedListeningCaptureForTesting(nil, partial: "stuck?")
+        XCTAssertTrue(controller.state.isActive)
+        controller.finishHTTPDictation()
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertEqual(controller.state.phase, .idle)
+
+        // Case 2: engineConfig set, capture == nil
+        controller.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        controller.seedListeningCaptureForTesting(nil, partial: "orphan?")
+        XCTAssertTrue(controller.state.isActive)
+        controller.finishHTTPDictation()
+        let deadline = Date().addingTimeInterval(1.0)
+        while controller.state.isActive, Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertEqual(controller.state.phase, .idle)
+    }
+
+    /// `dictationOSD` must never mutate `transients.osd` synchronously inside `dictation.$state`'s `willSet`,
+    /// yet must clear `osd.content` immediately once `state` settles to `.idle`.
+    func testDictationOSDNeverMutatesInsidePublishedWillSet() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opad-dict-osd-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wm = WindowManager(storage: dir)
+        wm.dictation.postReleaseTailOverride = 0
+        wm.dictation.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        var httpCalled = false
+        wm.dictation.httpTransport = { req in
+            httpCalled = true
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"text":"hello world"}"#.utf8), resp)
+        }
+
+        let cap = DictationAudioCapture()
+        cap.seedUtteranceSamplesForTesting(Array(repeating: Int16(8000), count: 8000)) // 0.5s @ 16 kHz, peak ~0.24
+        wm.dictation.seedListeningCaptureForTesting(cap, partial: "hello")
+        XCTAssertTrue(wm.dictation.state.isActive)
+        XCTAssertEqual(wm.osd.content?.persistent, true)
+
+        var osdClearedDuringWillSet = false
+        var sawIdleWillSet = false
+        let sub = wm.dictation.$state.dropFirst().sink { incoming in
+            if incoming.phase == .idle {
+                sawIdleWillSet = true
+                // Inside @Published willSet, wm.osd.content must STILL be the listening pill (zero re-entrancy!).
+                if wm.osd.content == nil {
+                    osdClearedDuringWillSet = true
+                }
+            }
+        }
+        defer { sub.cancel() }
+
+        wm.dictation.stopAndCommit()
+        let deadline = Date().addingTimeInterval(2.0)
+        while wm.dictation.state.isActive, Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(httpCalled, "Expected real finishHTTPDictation HTTP transport to fire")
+        XCTAssertTrue(sawIdleWillSet, "Expected @Published willSet for .idle")
+        XCTAssertFalse(osdClearedDuringWillSet, "OSD must NOT be mutated re-entrantly inside dictation.$state willSet")
+        XCTAssertFalse(wm.dictation.state.isActive)
+        XCTAssertNil(wm.osd.content, "OSD must clear immediately after state settles to .idle")
+    }
+
+    /// Real `ShellView` + `UIHostingController` + `.codex` `TerminalTile` E2E regression test:
+    /// finishing an HTTP dictation commits text into the Codex ANSI TUI AND immediately clears the
+    /// rendered `DictationOverlayBar` pixels, `Waybar` indicator, and `OSD` without waiting for Waybar's 60s clock tick!
+    func testHTTPDictationFinishIntoCodexTileClearsShellViewOverlayImmediately() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opad-dict-shell-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wm = WindowManager(storage: dir)
+        let codexTileID = try XCTUnwrap(wm.open(.codex))
+
+        let session = TerminalSession()
+        defer { session.stop() }
+        session.codexSkipAuthCheck = true
+        session.quickInputTile = codexTileID
+        wm.remote.sessions[codexTileID] = session
+        session.startStandaloneCodexTUI(
+            controller: wm.onDeviceLinux,
+            documents: dir,
+            workingDirectory: "/workspace"
+        )
+        let bridge = try XCTUnwrap(session.codexTUIBridge)
+
+        let host = UIHostingController(rootView: ShellView(wm: wm))
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+
+        /// Captures RGBA bytes of the bottom-center strip where `DictationOverlayBar` renders (520×40pt at bottom center).
+        func snapshotBottomStrip() -> [UInt8] {
+            let bounds = host.view.bounds
+            let stripRect = CGRect(x: max(0, (bounds.width - 520) / 2), y: max(0, bounds.height - 44), width: min(520, bounds.width), height: 44)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let img = UIGraphicsImageRenderer(size: bounds.size, format: format).image { _ in
+                host.view.drawHierarchy(in: bounds, afterScreenUpdates: true)
+            }
+            guard let cg = img.cgImage,
+                  let cropped = cg.cropping(to: stripRect) else { return [] }
+            let w = cropped.width, h = cropped.height
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return bytes
+        }
+
+
+        func diffPixels(_ a: [UInt8], _ b: [UInt8]) -> Int {
+            guard a.count == b.count else { return max(a.count, b.count) / 4 }
+            var changed = 0
+            var i = 0
+            while i + 3 < a.count {
+                if abs(Int(a[i]) - Int(b[i])) > 8 || abs(Int(a[i+1]) - Int(b[i+1])) > 8 || abs(Int(a[i+2]) - Int(b[i+2])) > 8 {
+                    changed += 1
+                }
+                i += 4
+            }
+            return changed
+        }
+
+        // 1. Baseline idle pixels (no dictation overlay)
+        _ = snapshotBottomStrip()
+        let idleStrip = snapshotBottomStrip()
+        XCTAssertFalse(idleStrip.isEmpty)
+
+        wm.dictation.postReleaseTailOverride = 0
+        wm.dictation.engineConfig = DictationEngineConfig(engine: "http", endpointURL: "http://127.0.0.1:1/inference")
+        wm.dictation.httpTransport = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"text":"check workspace 3"}"#.utf8), resp)
+        }
+
+        // 2. Active dictation -> overlay visibly renders in the bottom-center strip!
+        let cap = DictationAudioCapture()
+        cap.seedUtteranceSamplesForTesting(Array(repeating: Int16(12000), count: 8000))
+        wm.dictation.seedListeningCaptureForTesting(cap, partial: "check workspace")
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+        host.view.layoutIfNeeded()
+
+        let listeningStrip = snapshotBottomStrip()
+        let activeDiff = diffPixels(idleStrip, listeningStrip)
+        XCTAssertGreaterThan(activeDiff, 500, "Expected DictationOverlayBar to visibly paint in bottom strip while listening (diff=\(activeDiff))")
+
+        // 3. Finish HTTP dictation -> commits text into Codex TUI & clears rendered overlay immediately (no 60s timer!)
+        wm.dictation.stopAndCommit()
+        let deadline = Date().addingTimeInterval(2.0)
+        while wm.dictation.state.isActive, Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.45))
+        host.view.layoutIfNeeded()
+
+        XCTAssertFalse(wm.dictation.state.isActive)
+        XCTAssertNil(wm.osd.content)
+        XCTAssertTrue(bridge.state.editor.value.contains("check workspace 3"), "Expected dictated text in Codex composer; got: \(bridge.state.editor.value)")
+
+        _ = snapshotBottomStrip()
+        let clearedStrip = snapshotBottomStrip()
+        let residualDiff = diffPixels(idleStrip, clearedStrip)
+        XCTAssertLessThan(residualDiff, 50, "Expected DictationOverlayBar pixels to vanish immediately after finish (residualDiff=\(residualDiff), activeDiff=\(activeDiff))")
     }
 }

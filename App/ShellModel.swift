@@ -38,13 +38,126 @@ struct TileContext: Equatable {
     var isExternal = false
     var isCompactLayout = false
     @Published var visibleSpaces = Array(0..<9)
+    /// Per-session in-memory clipboards for hidden background agent spaces (`/v1/bg/clip`).
+    /// Never reads or writes `UIPasteboard.general`.
+    var agentClipboards: [String: String] = [:]
+    /// Non-focus-stealing Waybar peek card for active background agent spaces & workspaces.
+    @Published var agentBgPeekOpen = false
+    /// Active background workspaces mutated by Control API / agents (key = 0-based workspace index).
+    @Published private(set) var activeAgentWorkspaces: [Int: BackgroundWorkspaceActivity] = [:]
+    /// Live motion snapshots read by `AgentBgPeekOverlay`'s 30 FPS preview canvas while open (non-`@Published` so
+    /// high-rate API bursts never force redundant full-shell SwiftUI body invalidations).
+    var agentPeekMotion: [AgentPeekMotionKey: AgentPeekMotionState] = [:]
+    private var backgroundWorkspaceStore = BackgroundWorkspaceActivityStore()
+    private var backgroundWorkspacePruneTask: Task<Void, Never>?
+
+    var hasAnyAgentActivity: Bool {
+        desk.totalAgentTileCount > 0 || !activeAgentWorkspaces.isEmpty
+    }
+
+    func recordBackgroundWorkspaceActivity(workspaceIndex: Int, label: String, now: Date = Date()) {
+        guard desk.spaces.indices.contains(workspaceIndex), workspaceIndex != desk.active else { return }
+        let count = desk.spaces[workspaceIndex].root?.tiles.count ?? 0
+        backgroundWorkspaceStore.record(
+            workspaceIndex: workspaceIndex,
+            activeWorkspace: desk.active,
+            label: label,
+            tileCount: count,
+            now: now
+        )
+        activeAgentWorkspaces = backgroundWorkspaceStore.entries
+        scheduleBackgroundWorkspacePrune()
+    }
+
+    func recordAgentPeekStrokes(
+        workspaceIndex: Int,
+        strokes: [(points: [CGPoint], colorHex: String?)],
+        now: Date = Date()
+    ) {
+        guard (0..<9).contains(workspaceIndex) else { return }
+        var state = agentPeekMotion[.workspace(workspaceIndex)] ?? AgentPeekMotionState()
+        state.recordStrokes(strokes, now: now)
+        agentPeekMotion[.workspace(workspaceIndex)] = state
+    }
+
+    func recordAgentPeekTileOpen(workspaceIndex: Int, normalizedRect: CGRect, now: Date = Date()) {
+        guard (0..<9).contains(workspaceIndex) else { return }
+        var state = agentPeekMotion[.workspace(workspaceIndex)] ?? AgentPeekMotionState()
+        state.recordTileOpen(normalizedRect: normalizedRect, now: now)
+        agentPeekMotion[.workspace(workspaceIndex)] = state
+    }
+
+    func recordBgSessionTileOpen(session: String, normalizedRect: CGRect, now: Date = Date()) {
+        var state = agentPeekMotion[.bgSession(session)] ?? AgentPeekMotionState()
+        state.recordTileOpen(normalizedRect: normalizedRect, now: now)
+        agentPeekMotion[.bgSession(session)] = state
+    }
+
+    func clearBackgroundWorkspaceActivity(workspaceIndex: Int) {
+        agentPeekMotion.removeValue(forKey: .workspace(workspaceIndex))
+        guard backgroundWorkspaceStore.entries[workspaceIndex] != nil else { return }
+        backgroundWorkspaceStore.clear(workspaceIndex: workspaceIndex)
+        activeAgentWorkspaces = backgroundWorkspaceStore.entries
+        if activeAgentWorkspaces.isEmpty {
+            backgroundWorkspacePruneTask?.cancel()
+            backgroundWorkspacePruneTask = nil
+        }
+    }
+
+    func pruneExpiredBackgroundWorkspaceActivity(now: Date = Date(), hoverPaused: Bool? = nil) {
+        let paused = hoverPaused ?? (agentBgPeekOpen || AgentBgHoverCoordinator.shared.isHovering)
+        if paused {
+            // Never expire background workspace activity while the user is hovering the eye icon or viewing the peek card.
+            return
+        }
+        if backgroundWorkspaceStore.pruneExpired(now: now) {
+            for ws in Array(agentPeekMotion.keys) {
+                if case .workspace(let idx) = ws, backgroundWorkspaceStore.entries[idx] == nil {
+                    agentPeekMotion.removeValue(forKey: ws)
+                }
+            }
+            activeAgentWorkspaces = backgroundWorkspaceStore.entries
+        }
+        if activeAgentWorkspaces.isEmpty {
+            backgroundWorkspacePruneTask?.cancel()
+            backgroundWorkspacePruneTask = nil
+        }
+    }
+
+    private func scheduleBackgroundWorkspacePrune() {
+        backgroundWorkspacePruneTask?.cancel()
+        guard let delay = backgroundWorkspaceStore.nextExpiryDelay() else {
+            backgroundWorkspacePruneTask = nil
+            return
+        }
+        let ms = max(1_000, Int((delay * 1000.0).rounded()))
+        backgroundWorkspacePruneTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self else { return }
+            self.pruneExpiredBackgroundWorkspaceActivity()
+            if !self.activeAgentWorkspaces.isEmpty {
+                // If paused by hover/peek, recheck cleanly every 2s until the user leaves.
+                let retryMs: UInt64 = (self.agentBgPeekOpen || AgentBgHoverCoordinator.shared.isHovering) ? 2_000 : 1_000
+                try? await Task.sleep(for: .milliseconds(retryMs))
+                guard !Task.isCancelled else { return }
+                self.scheduleBackgroundWorkspacePrune()
+            }
+        }
+    }
+
     @Published var desk: Desktop {
         didSet {
+            // Pure background-agent space mutations never persist to disk or disturb live workspaces/focus.
+            if desk.withoutAgentSpaces == oldValue.withoutAgentSpaces {
+                remote.reconcile(desk)
+                return
+            }
             remote.reconcile(desk)
             guiStream.reconcile(desk)
             gameStream.reconcile(desk)
             if desk.active != oldValue.active {
                 urgent.remove(desk.active)
+                clearBackgroundWorkspaceActivity(workspaceIndex: desk.active)
                 contextBarOpen = false
                 // Batch B r4 P1: the outgoing workspace's text-selection pill (Copy / Share) never stays on screen.
                 EditMenus.dismissAll(in: sceneWindow)
@@ -53,7 +166,7 @@ struct TileContext: Equatable {
             }
             noteTerminalArrowProgress()
             if let displays { displays.changed(self); return }
-            do { try desk.save(to:stateFile) } catch { notice = "Workspace save failed" }
+            deskSaveScheduler.schedule(desk, to: stateFile)
         }
     }
     /// The first-run arrow over the Dock's Terminal slot has gone for good (`TerminalOnboarding`).
@@ -122,24 +235,23 @@ struct TileContext: Equatable {
         }
         return false
     }()
+    /// High-frequency transients isolated from `WindowManager.objectWillChange` to prevent 53-view SwiftUI fanout.
+    let transients = ShellTransientState()
     /// The bar message shown in place of the clock. R22b p-N5: every message clears itself (`BarNotice.lifetime`).
-    @Published var notice = "" { didSet { scheduleNoticeClear() } }
-    private var noticeClear: Task<Void, Never>?
-    private func scheduleNoticeClear() {
-        noticeClear?.cancel()
-        guard let life = BarNotice.lifetime(for: notice) else { return }
-        let shown = notice
-        noticeClear = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(life))
-            guard !Task.isCancelled, let self, self.notice == shown else { return }
-            self.notice = ""
-        }
+    var notice: String {
+        get { transients.notice }
+        set { transients.notice = newValue }
     }
-    @Published var osd = OSDState()
-    private var dictationOSD: AnyCancellable?
+    var osd: OSDState {
+        get { transients.osd }
+        set { transients.osd = newValue }
+    }
     private var dictationStandbyCancellable: AnyCancellable?
     @Published var urgent: Set<Int> = []
-    @Published var bellToast: String?
+    var bellToast: String? {
+        get { transients.bellToast }
+        set { transients.bellToast = newValue }
+    }
     @Published var reconnecting: Set<UUID> = []
     let notifications = NotificationCenterController()
     /// The bottom-right capture card (iPad and host captures).
@@ -165,6 +277,8 @@ struct TileContext: Equatable {
     let control = ControlController()
     let clipboard = ClipboardHistoryStore.shared
     let pluginStore = PluginStoreController()
+    let onDeviceLinux = OnDeviceLinuxController()
+    let screenRecorder = ScreenRecorderController()
     let workspaceSnapshots = WorkspaceSnapshotCache()
     let workspaceHover = WorkspaceHoverController()
     private var toastExpiry: Task<Void,Never>?
@@ -184,7 +298,10 @@ struct TileContext: Equatable {
     @Published var fontEpoch = 0
     @Published var webCommand: (UUID, String)?
     /// Live 3-finger touchscreen drag offset (pt) of the workspace strip; 0 when no drag is in flight.
-    @Published var workspaceDrag: CGFloat = 0
+    var workspaceDrag: CGFloat {
+        get { transients.workspaceDrag }
+        set { transients.workspaceDrag = newValue }
+    }
     @Published var guidedAccessEnabled: Bool = UIAccessibility.isGuidedAccessEnabled
     @Published var keyEvent: (UUID, String)?
     var editAddressID: UUID?
@@ -194,12 +311,48 @@ struct TileContext: Equatable {
     }
     var documents: URL
     var stateFile: URL
+    private final class ThemeCacheBox {
+        struct Key: Equatable {
+            let generation: Int
+            let preview: String?
+            let deskTheme: String
+            let hostStorageID: String?
+        }
+        var key: Key?
+        var theme: Theme?
+    }
+    private let themeCache = ThemeCacheBox()
+
     var theme: Theme {
-        if let preview { return Theme.current(preview) }
-        if let id = currentTile?.id, let session = remote.sessions[id], session.connected,
-           let host = config.hosts?.first(where: { $0.id == session.host?.id }), host.syncTheme == true, host.followTheme == true,
-           let synced = Theme.all.first(where: { $0.hostStorageID == RemoteFiles.storageID(host.id) }) { return synced }
-        return Theme.current(desk.theme)
+        let generation = Theme.generation
+        let key: ThemeCacheBox.Key
+        if let preview {
+            key = ThemeCacheBox.Key(generation: generation, preview: preview, deskTheme: "", hostStorageID: nil)
+        } else {
+            var hostStorageID: String?
+            if !remote.sessions.isEmpty,
+               let id = currentTile?.id,
+               let session = remote.sessions[id], session.connected,
+               let host = config.hosts?.first(where: { $0.id == session.host?.id }),
+               host.syncTheme == true, host.followTheme == true {
+                hostStorageID = RemoteFiles.storageID(host.id)
+            }
+            key = ThemeCacheBox.Key(generation: generation, preview: nil, deskTheme: desk.theme, hostStorageID: hostStorageID)
+        }
+        if themeCache.key == key, let cached = themeCache.theme {
+            return cached
+        }
+        let resolved: Theme
+        if let preview = key.preview {
+            resolved = Theme.current(preview)
+        } else if let storageID = key.hostStorageID, let synced = Theme.syncedHostTheme(storageID: storageID) {
+            resolved = synced
+        } else {
+            resolved = Theme.current(key.deskTheme)
+        }
+        themeCache.key = key
+        themeCache.theme = resolved
+        return resolved
     }
     var setupAgain: (() -> Void)?
     let remote = RemoteWorkspace()
@@ -289,15 +442,17 @@ struct TileContext: Equatable {
         dictation.onCommitText = { [weak self] text in
             self?.insertDictation(text)
         }
-        dictationOSD = dictation.$state.map(\.phase).removeDuplicates().sink { [weak self] phase in
+        dictation.onPhaseChange = { [weak self] phase in
             guard let self else { return }
-            withAnimation(StockMotion.fadeIn) {
-                switch phase {
-                case .listening: self.showOSD(.dictation(.listening))
-                case .idle where self.osd.content?.persistent == true: self.osd.clear()
-                case let .error(reason), let .unavailable(reason): self.showOSD(.dictation(.failed(reason)))
-                default: break
-                }
+            switch phase {
+            case .listening:
+                withAnimation(StockMotion.fadeIn) { self.showOSD(.dictation(.listening)) }
+            case .idle where self.osd.content?.persistent == true:
+                withAnimation(StockMotion.fadeOut) { self.osd.clear() }
+            case let .error(reason), let .unavailable(reason):
+                withAnimation(StockMotion.fadeIn) { self.showOSD(.dictation(.failed(reason))) }
+            default:
+                break
             }
         }
         dictation.onNotify = { [weak self] message, kind in
@@ -365,6 +520,7 @@ struct TileContext: Equatable {
         case .files: return TileContext(title:"Files", host:"files")
         case .calculator: return TileContext(title:"Calculator", host:"calculator")
         case .viewer: return TileContext(title:ViewerTile.title(for: tile), host:"viewer")
+        case .codex: return TileContext(title:"Codex", host:"local")
         }
     }
     var currentTile: Tile? { desk.focusedTile }
@@ -746,6 +902,7 @@ struct TileContext: Equatable {
         let data = try JSONEncoder().encode(config)
         try data.write(to: configFile, options: [.atomic, .completeFileProtection])
         configDiskBytes = data
+        onDeviceLinux.syncSSHHosts(config.hosts ?? [])
     }
 
     /// Applies the config file as it is on disk now (a PUT through the file server, or an edit saveConfig found).
@@ -834,6 +991,32 @@ struct TileContext: Equatable {
         Task { try? await Task.sleep(for: .milliseconds(600)); if notice == "No room for another tile" { notice = "" } }
         return nil
     }
+
+    /// Inserts `tile` directly into `desk.spaces[index]` WITHOUT switching `desk.active`, dismissing panels,
+    /// or stealing keyboard focus. If the focused leaf is too narrow to split again, splits the largest tile
+    /// in that workspace so up to 7-8 tiled windows fit cleanly on any iPad display size.
+    @discardableResult func placeSilently(_ tile: Tile, inWorkspace index: Int) -> UUID? {
+        guard desk.spaces.indices.contains(index) else { return nil }
+        let targetArea = (area.width >= 160 && area.height >= 100) ? area : CGRect(x: 0, y: 0, width: 1366, height: 1024)
+        if desk.spaces[index].root == nil, WorkspaceLayoutMode.parse(config.wm?.workspaceLayout) == .floating, !isCompactLayout {
+            desk.spaces[index].setMode(.floating, in: targetArea)
+        }
+        if desk.spaces[index].add(tile, in: targetArea) {
+            desk.spaces[index].floatNewTile(tile.id, in: targetArea)
+            return tile.id
+        }
+        // Fallback: split the largest splittable tile in the target workspace so 7-8 tiles fit cleanly in a balanced grid.
+        let orderedByArea = desk.spaces[index].tiledFrames(in: targetArea)
+            .sorted { ($0.1.width * $0.1.height) > ($1.1.width * $1.1.height) }
+        for (candidate, _) in orderedByArea {
+            desk.spaces[index].focus = candidate.id
+            if desk.spaces[index].add(tile, in: targetArea) {
+                desk.spaces[index].floatNewTile(tile.id, in: targetArea)
+                return tile.id
+            }
+        }
+        return nil
+    }
     /// R24k w-L5: launches the configured GUI preset `name` (menu and AppGrid rows), as the Search list does.
     func openGameStream(preset: GameStreamPreset, directHost: String? = nil, directPort: UInt16? = nil, testPattern: Bool = false) {
         let hosts = config.hosts ?? []
@@ -906,7 +1089,30 @@ struct TileContext: Equatable {
     var shellFrame = CGRect.zero
     var shellOrigin: CGPoint { shellFrame.origin }
     var dockFrame: CGRect?
-    var dividerDragging = false
+    private lazy var deskSaveScheduler: DesktopSaveScheduler = DesktopSaveScheduler(onError: { [weak self] _ in
+        Task { @MainActor [weak self] in
+            self?.notice = "Workspace save failed"
+        }
+    })
+
+    func flushDeskPersistence(sync: Bool = false) {
+        if let displays {
+            displays.flushPersistence(sync: sync)
+        } else {
+            deskSaveScheduler.flush(sync: sync)
+        }
+    }
+
+    var dividerDragging = false {
+        didSet {
+            guard dividerDragging != oldValue else { return }
+            if let displays {
+                displays.setPersistencePaused(dividerDragging)
+            } else {
+                deskSaveScheduler.setPaused(dividerDragging)
+            }
+        }
+    }
     /// Live Web tiles' surfaces (weak), so key routing knows whether Esc belongs to our chrome or to the page.
     let webSurfaces = NSMapTable<NSUUID, TileSurfaces>.strongToWeakObjects()
     /// Esc on the focused Web tile closes our address/find/console bar or a popup; otherwise WebKit gets it.
@@ -959,14 +1165,14 @@ struct TileContext: Equatable {
     func handles(_ key: BindingKey) -> Bool {
         if leader == .cmdOption && unavailableChords.contains(key.signature)
             && !(panel == "Keybindings" && chordProbe == key.signature) { return false }
-        if leader != .cmdOption && currentTile?.kind == .terminal && UserDefaults.standard.bool(forKey:"keyboard.optionArrows") {
+        if leader != .cmdOption && currentTile?.kind.isTerminalSurface == true && UserDefaults.standard.bool(forKey:"keyboard.optionArrows") {
             return ![UIKeyCommand.inputLeftArrow,UIKeyCommand.inputDownArrow,UIKeyCommand.inputUpArrow,UIKeyCommand.inputRightArrow].contains(key.input)
         }
         return true
     }
     func pasteTextIntoFocusedTile(_ text: String) {
         guard !text.isEmpty else { return }
-        if let tile = currentTile, tile.kind == .terminal {
+        if let tile = currentTile, tile.kind.isTerminalSurface {
             NotificationCenter.default.post(
                 name: Notification.Name("opad.quickTerminalInput"),
                 object: tile.id,
@@ -1002,10 +1208,12 @@ struct TileContext: Equatable {
 
     func insertTextIntoFocusedTile(_ text: String, dictated: Bool = false) {
         guard !text.isEmpty else { return }
-        if panel == nil, let tile = currentTile, tile.kind == .terminal {
+        if panel == nil, let tile = currentTile, tile.kind.isTerminalSurface {
             // A dictation is spaced by the session, which reads the character left of the terminal's cursor.
             var info: [String: Any] = ["data": Data(text.utf8)]
-            if dictated { info["dictated"] = text }
+            if dictated {
+                info["dictated"] = text
+            }
             NotificationCenter.default.post(name: Notification.Name("opad.quickTerminalInput"), object: tile.id, userInfo: info)
             return
         }
@@ -1054,7 +1262,7 @@ struct TileContext: Equatable {
         let label = noticeLabel ?? text
         let targetTile = currentTile
         dismiss()
-        if let tile = targetTile, tile.kind == .terminal {
+        if let tile = targetTile, tile.kind.isTerminalSurface {
             tileResponders.claimNow(tile.id)
             NotificationCenter.default.post(
                 name: Notification.Name("opad.quickTerminalInput"),
@@ -1165,6 +1373,26 @@ struct TileContext: Equatable {
             return
         }
         captureAndAnnotate { [weak self] _ in self?.performCaptureAction(.annotate) }
+    }
+
+    /// ⌘⇧5 / ⌥⇧R: Start or stop native in-app OPad H.264 screen recording (zero system popups, Guided Access safe).
+    func toggleScreenRecording() {
+        screenRecorder.onFinished = { [weak self] media in
+            guard let self else { return }
+            self.notifications.post(title: "Screen recording saved", body: media.name, kind: .confirmation)
+            self.showCapture(media)
+        }
+        screenRecorder.onError = { [weak self] message in
+            self?.notifications.post(title: "Screen recording error", body: message, kind: .error)
+        }
+        if !screenRecorder.isRecording {
+            if capturePreview.shape != .hidden { capturePreview.dismiss() }
+            if screenRecorder.start(window: sceneWindow, documents: documents) {
+                notifications.post(title: "Recording screen", body: "Press ⌘⇧5 or tap ● REC to stop", kind: .info)
+            }
+        } else {
+            screenRecorder.stop()
+        }
     }
 
     private func takeShot(wholeWorkspace: Bool, then: ((CapturedMedia) -> Void)?) {
@@ -1314,7 +1542,7 @@ struct TileContext: Equatable {
             }
             return
         }
-        if action == "terminal-clear", let tile = currentTile, tile.kind == .terminal {
+        if action == "terminal-clear", let tile = currentTile, tile.kind.isTerminalSurface {
             NotificationCenter.default.post(
                 name: Notification.Name("opad.quickTerminalInput"),
                 object: tile.id,
@@ -1324,8 +1552,9 @@ struct TileContext: Equatable {
         }
         if action.hasPrefix("modal-") { keyEvent = (UUID(), action); return }
         if action.hasPrefix("web-") { webCommand = (UUID(), action); return }
-        if action == "capture-annotate" { dismiss(); captureAndAnnotate(wholeWorkspace: false); return }
+        if action == "capture-annotate" || action == "capture-window" { dismiss(); captureAndAnnotate(wholeWorkspace: false); return }
         if action == "capture-workspace" { dismiss(); captureAndAnnotate(wholeWorkspace: true); return }
+        if action == ScreenRecorderPolicy.actionName { dismiss(); toggleScreenRecording(); return }
         if action == "capture-pencil" { dismiss(); captureToPencil(); return }
         if action == "capture-modes" { dismiss(); openCaptureModes(); return }
         if action == "cycle-wallpaper" { WallpaperCycler.cycle(wm: self); return }
@@ -1427,10 +1656,19 @@ struct TileContext: Equatable {
         case "Settings / Hosts":
             if let settings = desk.current.root?.layout(in:area).first(where:{ $0.0.kind == .settings }) { desk.scratchpad?.visible = false; desk.current.focus = settings.0.id; dismiss() } else { open(.settings) }
         case "setup-tui": openSetupTUI()
-        case "terminal": if (config.hosts?.count ?? 0) > 1 { panel = "Connect" } else { open(.terminal, config.hosts?.first?.id) }
+        case "terminal":
+            if OnDeviceLinux.shouldOpenNewTerminalInLocalLinux(documents: documents, config: config) {
+                dismiss()
+                open(.terminal, OnDeviceLinux.defaultAddress)
+            } else if (config.hosts?.count ?? 0) > 1 {
+                panel = "Connect"
+            } else {
+                open(.terminal, config.hosts?.first?.id)
+            }
         case "web": open(.web)
         case PrivateBrowsing.action: place(PrivateBrowsing.tile(), overflow: false)
         case "pencil": open(.pencil)
+        case "codex": open(.codex)
         case "files": open(.files)
         case "calculator": openCalculator()
         case GameVibes.panel:
@@ -1441,7 +1679,14 @@ struct TileContext: Equatable {
         case "gui-app":
             if panel == "Linux GUI app" { dismiss() } else { preview = nil; panel = "Linux GUI app" }
         case "local-linux":
-            if panel == LocalLinuxCompanion.panelName { dismiss() } else { preview = nil; panel = LocalLinuxCompanion.panelName }
+            if OnDeviceLinuxImageManager(documents: documents).hasInstalledOrStagedBundle() {
+                dismiss()
+                open(.terminal, OnDeviceLinux.defaultAddress)
+            } else if panel == LocalLinuxCompanion.panelName {
+                dismiss()
+            } else {
+                preview = nil; panel = LocalLinuxCompanion.panelName
+            }
         case "game-stream":
             openGameStream(preset: .custom)
         case "game-stream-steam":
@@ -1582,7 +1827,7 @@ final class ShellController: UIHostingController<AnyView> {
             listening: manager.dictation.state.isListening,
             capture: manager.currentTile.map(CaptureAnnotate.isCaptureTile) == true,
             fullscreenEscapable: manager.panel == nil && FullscreenEscape.takes(fullscreen: manager.desk.current.isFullscreen,
-                terminal: manager.currentTile?.kind == .terminal, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape),
+                terminal: manager.currentTile?.kind.isTerminalSurface == true, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape),
             webWantsEscape: manager.webWantsEscape, graveAsEscape: manager.graveAsEscape)
         if let cache = keyCommandCache, cache.state == state { return cache.commands }
         let commands = buildKeyCommands(manager)
@@ -1598,9 +1843,11 @@ final class ShellController: UIHostingController<AnyView> {
             result.flags = key.effectiveFlags(manager.leader)
             return result
         }
+        // Always claim ⌘⇧3, ⌘⇧4, and ⌘⇧5 with wantsPriorityOverSystemBehavior = true regardless of leader mode.
+        bindings.append(contentsOf: SystemCaptureShortcut.keyCommands)
         let captureActive = manager.currentTile.map(CaptureAnnotate.isCaptureTile) == true
         let fullscreenEscapable = manager.panel == nil && FullscreenEscape.takes(fullscreen: manager.desk.current.isFullscreen,
-            terminal: manager.currentTile?.kind == .terminal, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape)
+            terminal: manager.currentTile?.kind.isTerminalSurface == true, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape)
         if manager.panel != nil || manager.contextBarOpen || manager.dictation.state.isListening || captureActive || fullscreenEscapable || manager.webWantsEscape {
             let escAction: String
             if manager.panel == "Omarchy Menu" || manager.panel == "Clipboard" || manager.panel.map(PickerPanels.names.contains) == true {
@@ -1637,7 +1884,7 @@ final class ShellController: UIHostingController<AnyView> {
                          .init(code:.keyboardG,input:"g",action:"web-find-next",flags:.command),
                          .init(code:.keyboardG,input:"g",action:"web-find-prev",flags:[.command,.shift])]
         }
-        if manager.currentTile?.kind == .terminal && manager.panel == nil {
+        if manager.currentTile?.kind.isTerminalSurface == true && manager.panel == nil {
             bindings.append(contentsOf: TerminalZoomShortcut.keyCommands)
         }
         if manager.graveAsEscape {
@@ -1664,7 +1911,7 @@ final class ShellController: UIHostingController<AnyView> {
     static func escapeCommandStands(action: String?, input: String?, manager: WindowManager) -> Bool {
         guard action == "fullscreen", input == UIKeyCommand.inputEscape else { return true }
         return manager.panel == nil && FullscreenEscape.takes(fullscreen: manager.desk.current.isFullscreen,
-            terminal: manager.currentTile?.kind == .terminal, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape)
+            terminal: manager.currentTile?.kind.isTerminalSurface == true, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape)
     }
 
     @objc func chord(_ cmd: UIKeyCommand) {
@@ -1906,7 +2153,7 @@ final class ShellWindow: UIWindow {
         if manager?.lock.isLocked == true { return false }
         guard let manager, manager.panel == nil, !manager.screensaver.isActive,
               let tile = manager.currentTile else { return true }
-        let registers = [.notes, .terminal, .web].contains(tile.kind)
+        let registers = [.notes, .terminal, .codex, .web].contains(tile.kind)
         guard HeldReplay.step(registers: registers, claimed: registers && manager.tileResponders.claimNow(tile.id), waited: 0) == .deliver
         else { return false }
         return !webSettling
@@ -2015,7 +2262,7 @@ final class ShellWindow: UIWindow {
     }
 
     func performKey(_ key: ShellKeyTyper.Key, shift: Bool = false) {
-        let terminal = manager?.panel == nil && manager?.currentTile?.kind == .terminal
+        let terminal = manager?.panel == nil && manager?.currentTile?.kind.isTerminalSurface == true
         // R24i f-P0-1: SwiftTerm may still hold the dead key's accent as marked text, and its deleteBackward then only
         // drops that. Clear it and send DEL to the shell itself.
         if terminal, key == .backspace, let tile = manager?.currentTile, !hasNativeTextFieldFirstResponder(in: self) {
@@ -2081,7 +2328,7 @@ final class ShellWindow: UIWindow {
             case .text(let text):
                 rest.removeFirst()
                 if byTileRoute {
-                    let terminal = manager?.panel == nil && manager?.currentTile?.kind == .terminal
+                    let terminal = manager?.panel == nil && manager?.currentTile?.kind.isTerminalSurface == true
                     manager?.insertTextIntoFocusedTile(terminal ? text : text.replacingOccurrences(of: "\r", with: "\n"))
                 } else if text == "\r" || text == "\n" { performKey(.newline) }
                 else if text == "\t" { performKey(.tab) }
@@ -2168,6 +2415,7 @@ final class ShellWindow: UIWindow {
         case .keyboardEscape: return .escape
         case .keyboardW: return .letter("W")
         case .keyboardF: return .letter("F")
+        case .keyboardS: return .letter("S")
         case .keyboardL: return .letter("L")
         case .keyboardR: return .letter("R")
         default: return .other
@@ -2425,7 +2673,7 @@ final class ShellWindow: UIWindow {
             // pending accent, so it ends the arm too; only a key whose text carries the accent is performed by the shell.
             let deadFollow: DeadKeyFollow = press.phase == .began && !modifierKey
                 ? DeadKeyReset.takeNext(code, key: key, flags: flags,
-                                        terminal: destination.panel == nil && destination.currentTile?.kind == .terminal) : .passThrough
+                                        terminal: destination.panel == nil && destination.currentTile?.kind.isTerminalSurface == true) : .passThrough
             if code == .keyboardCapsLock && flags.isEmpty && destination.dictationHotkey == .capsLock {
                 let fresh = intercepted.press(code)
                 if fresh {
@@ -2502,7 +2750,7 @@ final class ShellWindow: UIWindow {
                 }
                 let fresh = intercepted.press(code)
                 if fresh {
-                    manager.run(destination.currentTile?.kind == .terminal ? "terminal-escape" : "escape", hardware: true)
+                    manager.run(destination.currentTile?.kind.isTerminalSurface == true ? "terminal-escape" : "escape", hardware: true)
                 }
                 consumed = true
                 continue
@@ -2538,7 +2786,7 @@ final class ShellWindow: UIWindow {
                 continue
             }
             let command = action(code, flags, destination, rightOption: rightOptionHeldNow)
-            if command == "capture-annotate" {
+            if command == "capture-annotate" && code == .keyboardC {
                 // Tap to capture, hold for the mode list: decided at key-up or at the hold threshold.
                 if intercepted.press(code) { startCaptureHold(code, manager: manager) }
                 if press.phase == .began, flags.contains(.alternate) { DeadKeyReset.chordFired(code) }
@@ -2722,6 +2970,7 @@ final class ShellWindow: UIWindow {
         remoteKeys.removeAll()
     }
     private func action(_ code: UIKeyboardHIDUsage, _ flags: UIKeyModifierFlags, _ manager: WindowManager, rightOption: Bool) -> String? {
+        if let sysCapture = SystemCaptureShortcut.action(code: code, flags: flags) { return sysCapture }
         let escapeAlias = (code == .keyboardOpenBracket && flags == .control) || (code == .keyboardPeriod && flags == .command)
         if escapeAlias {
             if manager.panel == "Omarchy Menu" || manager.panel == "Clipboard" || manager.panel.map(PickerPanels.names.contains) == true { return "modal-escape" }
@@ -2732,7 +2981,7 @@ final class ShellWindow: UIWindow {
                 // Cmd+. stops a load (Safari); Ctrl+[ with nothing of ours open reaches the page.
                 return code == .keyboardPeriod ? "web-stop" : nil
             }
-            return manager.currentTile?.kind == .terminal ? "terminal-escape" : "escape"
+            return manager.currentTile?.kind.isTerminalSurface == true ? "terminal-escape" : "escape"
         }
         if let panel = manager.panel {
             if code == .keyboardEscape { return Self.escapeAction(panel: panel) }
@@ -2759,7 +3008,7 @@ final class ShellWindow: UIWindow {
         } else if FullscreenEscape.takes(fullscreen: manager.desk.current.isFullscreen, terminal: manager.currentTile?.kind == .terminal,
                                          chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape) && code == .keyboardEscape && flags.isEmpty {
             return "fullscreen"
-        } else if manager.currentTile?.kind == .terminal, let zoomAction = TerminalZoomShortcut.action(code: code, flags: flags) {
+        } else if manager.currentTile?.kind.isTerminalSurface == true, let zoomAction = TerminalZoomShortcut.action(code: code, flags: flags) {
             return zoomAction
         } else if manager.currentTile?.kind == .web {
             // Esc goes to the page (site modals, video fullscreen) unless our address/find/console bar or a popup is up.
@@ -2841,15 +3090,22 @@ final class ShellScene: UIResponder, UIWindowSceneDelegate {
     }
     func sceneDidBecomeActive(_ scene: UIScene) {
         WaybarPower.shared.sceneActive(scene, true)
+        (window as? ShellWindow)?.manager?.onDeviceLinux.handleDidBecomeActive()
         if ProcessInfo.processInfo.environment["OPAD_PARITY_LANDSCAPE"] == "1",
            let windowScene = scene as? UIWindowScene {
             windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
         }
     }
     func sceneDidEnterBackground(_ scene: UIScene) {
+        (window as? ShellWindow)?.manager?.flushDeskPersistence(sync: true)
+        (window as? ShellWindow)?.manager?.screenRecorder.stop()
+        (window as? ShellWindow)?.manager?.onDeviceLinux.handleDidEnterBackground()
         WaybarPower.shared.sceneActive(scene, false)
     }
     func sceneWillResignActive(_ scene: UIScene) {
+        (window as? ShellWindow)?.manager?.flushDeskPersistence(sync: false)
+        (window as? ShellWindow)?.manager?.screenRecorder.stop()
+        (window as? ShellWindow)?.manager?.onDeviceLinux.handleWillResignActive()
         WaybarPower.shared.sceneActive(scene, false)
         (window as? ShellWindow)?.resetModifiers()
         HardwareDictationMonitor.shared.reset()
@@ -2964,5 +3220,82 @@ final class ShellScene: UIResponder, UIWindowSceneDelegate {
             hidden.add(display)
         }
         for subview in view.subviews { hideSelections(in: subview) }
+    }
+}
+
+
+// MARK: - Hidden Multi-Session Agent Spaces (`opad-ctl bg`)
+
+extension WindowManager {
+    /// Returns the deterministic per-session `WKWebsiteDataStore` identifier for a tile inside an agent space, or `nil` for user tiles.
+    func agentDataStoreID(for tileID: UUID) -> UUID? {
+        guard let hit = desk.agentSpace(containing: tileID) else { return nil }
+        return AgentSpacePolicy.storeUUID(for: hit.session)
+    }
+
+    /// Silently inserts a tile into a hidden agent session without touching `desk.active`, `desk.scratchpad`,
+    /// `wm.panel`, `firstResponder`, or the screensaver.
+    func openInAgentSpace(_ session: String, tile: Tile) -> Result<UUID, ControlAction.Bad> {
+        guard let norm = AgentSpacePolicy.normalizeSession(session) else {
+            return .failure(.init(message: "session must match [a-z0-9_-]{1,24}"))
+        }
+        if desk.agentSpaces[norm] == nil && desk.agentSpaces.count >= AgentSpacePolicy.maxSessions {
+            return .failure(.init(message: "at most \(AgentSpacePolicy.maxSessions) concurrent bg sessions allowed"))
+        }
+        var space = desk.agentSpaces[norm] ?? Workspace()
+        let existingCount = space.root?.tiles.count ?? 0
+        guard existingCount < AgentSpacePolicy.maxTilesPerSession else {
+            return .failure(.init(message: "bg session \(norm) already has \(AgentSpacePolicy.maxTilesPerSession) tiles"))
+        }
+        let stageBounds = CGRect(origin: .zero, size: AgentSpacePolicy.stageSize)
+        if !space.add(tile, in: stageBounds) {
+            let frames = space.root?.layout(in: stageBounds, gap: ShellGeometry.innerGap) ?? []
+            var placed = false
+            for (candidate, _) in frames.sorted(by: { $0.1.width * $0.1.height > $1.1.width * $1.1.height }) {
+                space.focus = candidate.id
+                if space.add(tile, in: stageBounds) { placed = true; break }
+            }
+            if !placed {
+                return .failure(.init(message: "could not place tile in bg session \(norm)"))
+            }
+        }
+        space.focus = tile.id
+        desk.agentSpaces[norm] = space
+        return .success(tile.id)
+    }
+
+    /// Closes all tiles in one or all hidden agent sessions, tears down their live WebViews/terminals,
+    /// clears in-memory agent clipboards, and wipes their isolated `WKWebsiteDataStore`s.
+    func cleanAgentSpace(session: String?, all: Bool) async -> [String] {
+        let targets: [String]
+        if all {
+            targets = desk.agentSessionNames
+        } else if let session, let norm = AgentSpacePolicy.normalizeSession(session) {
+            targets = desk.agentSpaces[norm] != nil || agentClipboards[norm] != nil ? [norm] : []
+        } else {
+            targets = []
+        }
+        for name in targets {
+            if let tiles = desk.agentSpaces[name]?.root?.tiles {
+                for tile in tiles {
+                    if let web = webSurfaces.object(forKey: tile.id as NSUUID)?.web {
+                        web.stopLoading()
+                    }
+                    webSurfaces.removeObject(forKey: tile.id as NSUUID)
+                    if let term = DisplayCoordinator.shared.existingTerminal(for: tile.id) {
+                        term.stop()
+                    }
+                    notesBuffers.close(tile.id) { id, content in _ = try NotesStore.save(id: id, content: content, in: documents) }
+                    tileContexts.removeValue(forKey: tile.id)
+                }
+            }
+            desk.agentSpaces.removeValue(forKey: name)
+            agentClipboards.removeValue(forKey: name)
+            if #available(iOS 17.0, *) {
+                let storeID = AgentSpacePolicy.storeUUID(for: name)
+                try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
+            }
+        }
+        return targets
     }
 }

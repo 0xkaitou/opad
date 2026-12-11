@@ -40,6 +40,12 @@ enum WebLayoutPolicy {
         guard let previous, width > 0 else { return false }
         return previous != mode(forWidth: width, host: host)
     }
+
+    /// Whether a tile kind interpolates intermediate `place.frame` steps on split/close/resize.
+    /// `WKWebView` (`.web`) cannot keep up with 36-frame 120 Hz `SetFrame` IPC storms — snapping straight
+    /// to the target frame gives WebKit ONE immediate layout pass with zero blank-half backlog while
+    /// open/close scale+fade transitions stay smooth.
+    static func animatesFrameResize(for kind: TileKind) -> Bool { kind != .web }
 }
 
 /// w-NEW-1: a 768 pt crossing used to reload the page unconditionally, wiping typed form text and the scroll.
@@ -83,14 +89,29 @@ enum WebModeReload {
               else if (el.type !== 'hidden' && el.type !== 'file' && el.value !== el.defaultValue) { editing = true; break; }
             }
           }
-          return { editing: editing, x: window.scrollX || 0, y: window.scrollY || 0 };
+          let playingMedia = !!(navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
+          if (!playingMedia) {
+            for (const m of document.querySelectorAll('audio, video')) {
+              if (!m.paused && !m.ended && m.readyState > 0) { playingMedia = true; break; }
+            }
+          }
+          const vp = document.querySelector('meta[name="viewport"]');
+          const vpContent = vp ? (vp.getAttribute('content') || '').toLowerCase() : '';
+          const hasDeviceWidth = vpContent.includes('width=device-width');
+          const docEl = document.documentElement;
+          const overflows = docEl ? (docEl.scrollWidth > window.innerWidth + 24) : false;
+          const responsiveFit = hasDeviceWidth && !overflows;
+          return { editing: editing, playingMedia: playingMedia, responsiveFit: responsiveFit, x: window.scrollX || 0, y: window.scrollY || 0 };
         })();
         """
 
     /// No answer (a page that blocks scripts, a failed call) counts as editing: never risk typed text.
-    /// A page capturing the microphone or camera (a call) is never reloaded: the reload would drop the call.
+    /// A page capturing the microphone/camera (a call), playing audio/video, or already reflowing cleanly
+    /// via responsive CSS (`width=device-width` with no horizontal overflow) is never reloaded on resize.
     static func decision(probe: Any?, capturing: Bool = false) -> Decision {
         guard !capturing, let dict = probe as? [String: Any], let editing = dict["editing"] as? Bool, !editing else { return .skip }
+        if (dict["playingMedia"] as? Bool) == true { return .skip }
+        if (dict["responsiveFit"] as? Bool) == true { return .skip }
         let x = (dict["x"] as? NSNumber)?.doubleValue ?? 0
         let y = (dict["y"] as? NSNumber)?.doubleValue ?? 0
         return .reload(scrollX: max(0, x), scrollY: max(0, y))
@@ -707,4 +728,67 @@ enum CloudGamingPWAShim {
           } catch (_) {}
         })();
         """
+}
+
+
+/// Extracts the page's real painted background color (`rgb(...)` / `rgba(...)`) and fixed-viewport flag
+/// so `WKWebView` matches the page canvas during resizes (eliminating blank gray flashes) and skips
+/// redundant 100%-zoom viewport JS on responsive pages.
+enum WebPageSurfaceProbe {
+    struct RGBA: Equatable, Sendable {
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+        let a: CGFloat
+    }
+
+    static let script = """
+    (() => {
+      const pick = (el) => {
+        if (!el) return '';
+        const bg = getComputedStyle(el).backgroundColor || '';
+        if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return '';
+        return bg;
+      };
+      const bg = pick(document.body) || pick(document.documentElement) || pick(document.querySelector('#main, #root, #__next, #app, main')) || '';
+      const metas = Array.from(document.querySelectorAll('meta[name="viewport"]'));
+      const pageMeta = metas.find((m) => m.dataset.opadOriginal !== '__opad_none__') || metas[0] || null;
+      const orig = pageMeta ? (pageMeta.dataset.opadOriginal ?? pageMeta.getAttribute('content') ?? '') : '';
+      const fixedWidth = /width\\s*=\\s*\\d+/.test(orig);
+      return { bg: bg, fixedWidth: fixedWidth };
+    })();
+    """
+
+    static func parseCSSColor(_ raw: String?) -> RGBA? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inner: Substring
+        if trimmed.hasPrefix("rgba("), trimmed.hasSuffix(")") {
+            inner = trimmed.dropFirst(5).dropLast()
+        } else if trimmed.hasPrefix("rgb("), trimmed.hasSuffix(")") {
+            inner = trimmed.dropFirst(4).dropLast()
+        } else {
+            return nil
+        }
+        let parts = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 3 || parts.count == 4,
+              let r = Double(parts[0]), let g = Double(parts[1]), let b = Double(parts[2]) else {
+            return nil
+        }
+        let a = parts.count == 4 ? (Double(parts[3]) ?? 1) : 1
+        guard a >= 0.5 else { return nil }
+        return RGBA(
+            r: min(1, max(0, CGFloat(r / 255.0))),
+            g: min(1, max(0, CGFloat(g / 255.0))),
+            b: min(1, max(0, CGFloat(b / 255.0))),
+            a: min(1, max(0, CGFloat(a)))
+        )
+    }
+
+    /// Whether a `layoutSubviews` resize needs to dispatch `BrowserZoom.render` JS.
+    /// Skips redundant 100%-zoom JS on responsive pages that were never zoomed.
+    static func needsZoomRenderOnResize(storedZoom: CGFloat, appliedZoom: CGFloat, pageHasFixedViewportWidth: Bool?) -> Bool {
+        if abs(storedZoom - 1) > 0.001 || abs(appliedZoom - 1) > 0.001 { return true }
+        return pageHasFixedViewportWidth != false
+    }
 }

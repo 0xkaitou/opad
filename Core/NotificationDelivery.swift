@@ -172,6 +172,122 @@ struct NotificationCountdown: Equatable {
     }
 }
 
+/// Pure lifecycle event emitted by an embedded agent (e.g., Codex) for shell notification routing.
+enum AgentNotificationEvent: Equatable, Sendable {
+    case turnCompleted(summary: String?)
+    case turnFailed(error: String)
+    case needsAuth
+}
+
+/// Pure, unit-tested routing & copy rules for embedded agent notifications.
+/// Suppresses redundant toasts when the user is already focused on that agent tile on the active workspace,
+/// highlights the tile's workspace in the Waybar (`urgent`) when on another workspace, and strips markdown
+/// noise down to a clean single-line summary.
+enum AgentNotificationPolicy {
+    struct Decision: Equatable, Sendable {
+        var shouldNotify: Bool
+        var markUrgent: Bool
+        var title: String
+        var body: String?
+        var kind: NotificationKind
+        var urgency: NotificationUrgency
+    }
+
+    static func shouldNotify(
+        tileWorkspace: Int?,
+        activeWorkspace: Int,
+        focusedTileID: UUID?,
+        tileID: UUID,
+        hasActivePanel: Bool
+    ) -> Bool {
+        tileWorkspace != activeWorkspace || focusedTileID != tileID || hasActivePanel
+    }
+
+    static func shouldMarkUrgent(tileWorkspace: Int?, activeWorkspace: Int) -> Bool {
+        guard let ws = tileWorkspace, (0..<9).contains(ws) else { return false }
+        return ws != activeWorkspace
+    }
+
+    static func condenseBody(_ raw: String?, maxLength: Int = 120) -> String? {
+        guard let raw else { return nil }
+        var lines: [String] = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("```") { continue }
+            while line.hasPrefix("#") { line.removeFirst() }
+            while line.hasPrefix(">") { line.removeFirst() }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") { line.removeFirst(2) }
+            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { lines.append(line) }
+        }
+        var text = lines.joined(separator: " ")
+        // Strip markdown links `[label](url)` -> `label`
+        if let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^\)]+\)"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = linkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1")
+        }
+        // Strip inline code ticks & emphasis markers
+        text = text.replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+        // Collapse repeated whitespace
+        let collapsed = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        let limit = max(8, maxLength)
+        if collapsed.count <= limit { return collapsed }
+        return String(collapsed.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    static func evaluate(
+        agent: String,
+        event: AgentNotificationEvent,
+        tileWorkspace: Int?,
+        activeWorkspace: Int,
+        focusedTileID: UUID?,
+        tileID: UUID,
+        hasActivePanel: Bool,
+        wasCancelled: Bool = false
+    ) -> Decision {
+        let title: String
+        let body: String?
+        let kind: NotificationKind
+        switch event {
+        case .turnCompleted(let summary):
+            title = "\(agent) finished"
+            if let clean = condenseBody(summary) {
+                body = clean
+            } else if let ws = tileWorkspace, (0..<9).contains(ws) {
+                body = "Ready on Workspace \(ws + 1)"
+            } else {
+                body = "Ready"
+            }
+            kind = .confirmation
+        case .turnFailed(let error):
+            title = "\(agent) hit an error"
+            body = condenseBody(error) ?? "Turn failed"
+            kind = .error
+        case .needsAuth:
+            title = "\(agent) needs sign-in"
+            body = "Open \(agent) to finish login"
+            kind = .warning
+        }
+
+        guard !wasCancelled else {
+            return Decision(shouldNotify: false, markUrgent: false, title: title, body: body, kind: kind, urgency: .normal)
+        }
+        let notify = shouldNotify(
+            tileWorkspace: tileWorkspace,
+            activeWorkspace: activeWorkspace,
+            focusedTileID: focusedTileID,
+            tileID: tileID,
+            hasActivePanel: hasActivePanel
+        )
+        let urgent = notify && shouldMarkUrgent(tileWorkspace: tileWorkspace, activeWorkspace: activeWorkspace)
+        return Decision(shouldNotify: notify, markUrgent: urgent, title: title, body: body, kind: kind, urgency: .normal)
+    }
+}
+
 /// A checked `POST /v1/notify` body (the fields of `notify-send` / `omarchy-notification-send`).
 struct NotifyRequest: Equatable, Sendable {
     var app: String?
@@ -184,6 +300,13 @@ struct NotifyRequest: Equatable, Sendable {
     var replacesId: String?
     var groupKey: String?
     var glyph: String?
+    /// Optional 1-based workspace number (1..9) to jump to when the toast is tapped.
+    var workspace: Int? = nil
+    /// Optional tile UUID to reveal and focus when the toast is tapped.
+    var tile: UUID? = nil
+
+    /// Zero-based workspace index (`0..<9`) corresponding to `workspace`.
+    var workspaceIndex: Int? { workspace.map { $0 - 1 } }
 
     static func parse(_ object: [String: Any]) -> Result<NotifyRequest, ControlAction.Bad> {
         func str(_ k: String) -> String? {
@@ -197,13 +320,13 @@ struct NotifyRequest: Equatable, Sendable {
         var out = NotifyRequest(summary: String(summary.prefix(200)))
         out.app = str("app").map { String($0.prefix(60)) }
         out.body = str("body").map { String($0.prefix(1000)) }
-        if object["urgency"] != nil {
-            guard let u = NotificationUrgency.parse(object["urgency"]) else { return .failure(.init(message: "urgency must be low, normal or critical (0, 1, 2)")) }
+        if let rawU = object["urgency"], !(rawU is NSNull) {
+            guard let u = NotificationUrgency.parse(rawU) else { return .failure(.init(message: "urgency must be low, normal or critical (0, 1, 2)")) }
             out.urgency = u
         }
         out.sticky = object["sticky"] as? Bool ?? false
         out.transient = object["transient"] as? Bool ?? false
-        if let t = object["timeout"] {
+        if let t = object["timeout"], !(t is NSNull) {
             guard let ms = (t as? Int) ?? (t as? Double).map({ Int($0) }), ms >= 0 else { return .failure(.init(message: "timeout must be milliseconds, 0 or more")) }
             out.timeoutMs = ms
         }
@@ -212,6 +335,27 @@ struct NotifyRequest: Equatable, Sendable {
         if let g = str("glyph") {
             guard g.count <= 2 else { return .failure(.init(message: "glyph must be one character")) }
             out.glyph = g
+        }
+        if let rawWS = object["workspace"], !(rawWS is NSNull) {
+            let wsNum: Int?
+            if let n = rawWS as? Int {
+                wsNum = n
+            } else if let s = rawWS as? String, let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                wsNum = n
+            } else {
+                wsNum = nil
+            }
+            guard let ws = wsNum, (1...9).contains(ws) else {
+                return .failure(.init(message: "workspace must be 1..9"))
+            }
+            out.workspace = ws
+        }
+        if let rawTile = object["tile"], !(rawTile is NSNull) {
+            guard let rawStr = (rawTile as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let parsedTile = UUID(uuidString: rawStr) else {
+                return .failure(.init(message: "tile must be a valid UUID"))
+            }
+            out.tile = parsedTile
         }
         return .success(out)
     }

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import WebKit
 @testable import OPad
@@ -237,6 +238,122 @@ final class BrowserZoomTests: XCTestCase {
         web.frame.size.width = 900
         web.layoutIfNeeded()
         XCTAssertEqual(web.customUserAgent, WebLayoutPolicy.desktopSafariUserAgent)
+    }
+
+    func testRapidResizeCoalescesZoomRenderAndSkipsRedundant100PercentJS() async throws {
+        let cfg = WKWebViewConfiguration()
+        cfg.defaultWebpagePreferences.preferredContentMode = .desktop
+        let web = TileWebView(frame: CGRect(x: 0, y: 0, width: 500, height: 700), configuration: cfg)
+        let host = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first)
+        host.addSubview(web)
+        defer { web.removeFromSuperview() }
+
+        let loader = LoadWaiter()
+        web.navigationDelegate = loader
+        await loader.load(web, html: "<html><head><meta name=viewport content='width=1120'></head><body>ok</body></html>")
+        web.pageHasFixedViewportWidth = true
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let beforeFixed = web.layoutZoomRenderCount
+
+        // 1. Fixed-width page: 25 rapid ticks coalesce into 1 debounced BrowserZoom.render pass.
+        for step in 1...25 {
+            web.frame.size.width = 500 + CGFloat(step * 24)
+            web.setNeedsLayout()
+            web.layoutIfNeeded()
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(web.layoutZoomRenderCount - beforeFixed, 1,
+                       "25 rapid width ticks must coalesce into 1 debounced BrowserZoom.render pass")
+
+        // 2. Responsive page at 100% zoom: 25 rapid ticks dispatch 0 redundant JS passes.
+        web.pageHasFixedViewportWidth = false
+        web.appliedZoom = 1
+        let beforeResponsive = web.layoutZoomRenderCount
+        for step in 1...25 {
+            web.frame.size.width = 1100 - CGFloat(step * 20)
+            web.setNeedsLayout()
+            web.layoutIfNeeded()
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(web.layoutZoomRenderCount - beforeResponsive, 0,
+                       "100% responsive page must skip redundant BrowserZoom.render JS on resize")
+    }
+
+    func testSplitAndCloseWebTileUsesSingleWidthChangeResponsiveReflowAndZeroGrayFlash() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opad-web-close-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wm = WindowManager(storage: dir)
+        wm.desk.current = Workspace()
+        let leftID = try XCTUnwrap(wm.open(.web, "about:blank"))
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let host = UIHostingController(rootView: ShellView(wm: wm))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 1389, height: 980)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var leftContainer: BrowserContainerView?
+        while leftContainer == nil, Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            leftContainer = ShellSight.tileView(wm: wm, leftID) as? BrowserContainerView
+        }
+        let container = try XCTUnwrap(leftContainer, "left BrowserContainerView mounted")
+        let responsiveHTML = """
+        <!doctype html><html><head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+          html, body { margin:0; padding:0; width:100%; height:100%; background:#00cc44; }
+          @media (max-width: 768px) { html, body { background:#ffaa00; } }
+        </style></head><body>Responsive SPA</body></html>
+        """
+        container.webView.loadHTMLString(responsiveHTML, baseURL: URL(string: "https://example.com/"))
+        try await Task.sleep(nanoseconds: 450_000_000)
+
+        var reloads = 0
+        container.webView.layoutMode = .desktop
+        container.webView.onLoadIssued = { reloads += 1 }
+
+        // 1. Split: open right tile -> left tile receives EXACTLY 1 width change, enters @media(max-width:768px), 0 zoom JS, 0 reloads.
+        container.webView.resetLayoutMetrics()
+        let rightID = try XCTUnwrap(wm.open(.web, "about:blank"))
+        try await Task.sleep(nanoseconds: 450_000_000)
+
+        XCTAssertEqual(container.webView.layoutWidthChangeCount, 1, "split must issue exactly 1 WKWebView width change")
+        XCTAssertEqual(container.webView.layoutZoomRenderCount, 0, "100% responsive page skips redundant zoom JS on split")
+        let splitCompact = try await container.webView.evaluateJavaScript("window.matchMedia('(max-width: 768px)').matches") as? Bool
+        XCTAssertEqual(splitCompact, true, "responsive @media(max-width:768px) must activate immediately in half window")
+        let splitWidth = container.webView.bounds.width
+        XCTAssertLessThan(splitWidth, 720)
+        XCTAssertEqual(reloads, 0, "responsive page with zero overflow must not reload on split")
+
+        // 2. Close right tile -> left tile receives EXACTLY 1 width change, exits @media(max-width:768px), 0 zoom JS, 0 reloads, and right half paints page color (never theme gray).
+        container.webView.resetLayoutMetrics()
+        wm.desk.current.focus = rightID
+        wm.desk.current.close()
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        XCTAssertEqual(container.webView.layoutWidthChangeCount, 1, "close must issue exactly 1 WKWebView width change")
+        XCTAssertEqual(container.webView.layoutZoomRenderCount, 0, "100% responsive page skips redundant zoom JS on close")
+        XCTAssertGreaterThan(container.webView.bounds.width, splitWidth + 500, "surviving WebView expands immediately to full width")
+        let fullCompact = try await container.webView.evaluateJavaScript("window.matchMedia('(max-width: 768px)').matches") as? Bool
+        XCTAssertEqual(fullCompact, false, "responsive @media(max-width:768px) must revert immediately at full width")
+
+        let renderer = UIGraphicsImageRenderer(size: window.bounds.size)
+        let snap = renderer.image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: false) }
+        let cg = try XCTUnwrap(snap.cgImage)
+        var px = [UInt8](repeating: 0, count: 4)
+        let sx = Int(1050 * snap.scale), sy = Int(490 * snap.scale)
+        let ctx = try XCTUnwrap(CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(cg, in: CGRect(x: -sx, y: -(cg.height - 1 - sy), width: cg.width, height: cg.height))
+        XCTAssertGreaterThan(px[1], 180, "right half must paint page green (#00cc44), never theme gray (got #\(String(format: "%02x%02x%02x", px[0], px[1], px[2])))")
+
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(reloads, 0, "closing sibling must not reload responsive page")
     }
 }
 

@@ -116,7 +116,7 @@ import WebKit
         route = nil; code = nil; manager = nil; tile = nil; panel = nil; gcUpSince = nil
     }
 
-    private static func route(for key: RepeatKey, flags: UIKeyModifierFlags, characters: String, destination: WindowManager,
+    static func route(for key: RepeatKey, flags: UIKeyModifierFlags, characters: String, destination: WindowManager,
                               window: UIWindow?) -> Route? {
         guard destination.capturePreview.picker == nil, !destination.lock.isLocked,
               !destination.screensaver.isActive else { return nil }
@@ -136,7 +136,7 @@ import WebKit
         switch tile.kind {
         case .remoteDisplay:
             return .remote(tile: tile.id, characters: characters, flags: flags)
-        case .terminal:
+        case .terminal, .codex:
             guard let view = heldTerminal(from: responder, in: destination.sceneWindow ?? window) else { return nil }
             return .terminal(tile: tile.id, view: view)
         default:
@@ -218,7 +218,7 @@ import WebKit
             guard let script = WebKeyRepeat.script(key, shift: shift) else { return false }
             web.evaluateJavaScript(script, completionHandler: nil)
         case .terminal(let id, let view):
-            let bytes = key.terminalBytes(applicationCursor: view.terminalInputStateSnapshot()?.applicationCursor ?? false)
+            let bytes = key.terminalBytes(applicationCursor: view.terminalInputStateSnapshot()?.applicationCursor ?? false, shift: shift)
             NotificationCenter.default.post(name: Notification.Name("opad.quickTerminalInput"), object: id,
                                             userInfo: ["data": Data(bytes)])
         case .remote(let id, let characters, let flags):

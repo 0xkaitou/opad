@@ -17,7 +17,7 @@ final class AppIconResolverTests: XCTestCase {
 
     func testEveryStockAppHasARealIconNeverTheGenericGlobeOrTerminal() {
         let apps = Self.stockApps(bundle: Bundle(for: Self.self))
-        XCTAssertEqual(apps.count, 14 + 8 + 21, "built-ins (with Game Vibes + 4 Game Stream presets + Local Linux) + stock TUI + stock web apps")
+        XCTAssertEqual(apps.count, 15 + 8 + 21, "built-ins (with Codex + Game Vibes + 4 Game Stream presets + Local Linux) + stock TUI + stock web apps")
         for app in apps {
             switch AppIconResolver.icon(for: app) {
             case .image(let name)?:

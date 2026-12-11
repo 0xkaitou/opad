@@ -512,4 +512,41 @@ final class GameStreamProtocolTests: XCTestCase {
         XCTAssertEqual(afterReset.ptsUS, 0)
         XCTAssertEqual(afterReset.action, .anchor(timebaseUS: -8_000))
     }
+
+    func testPCMFloatRingBufferReadTryLockNeverBlocksUnderContention() {
+        let ring = PCMFloatRingBuffer(capacity: 1024, prefillFrames: 4, maxBufferedFrames: 512)
+        var pcm = Data(capacity: 16 * 4)
+        for _ in 0..<16 {
+            var sample: Int16 = 16384
+            withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
+            withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
+        }
+        ring.writePCM16LE(pcm, sampleFrames: 16)
+
+        var left = [Float](repeating: 0.75, count: 8)
+        var right = [Float](repeating: -0.75, count: 8)
+
+        // Hold the internal lock on the current thread; if `read` used blocking `os_unfair_lock_lock`,
+        // calling it here would deadlock immediately. With `trylock`, it returns 0 and writes silence!
+        var readCount = -1
+        ring.withLockHeldForTesting {
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    readCount = ring.read(frameCount: 8, intoLeft: lBuf.baseAddress!, intoRight: rBuf.baseAddress!)
+                }
+            }
+        }
+        XCTAssertEqual(readCount, 0)
+        XCTAssertTrue(left.allSatisfy { $0 == 0 }, "Contended real-time audio pull must output silence on left channel")
+        XCTAssertTrue(right.allSatisfy { $0 == 0 }, "Contended real-time audio pull must output silence on right channel")
+
+        // Once lock is released, buffered audio pulls cleanly.
+        let uncontended = left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                ring.read(frameCount: 8, intoLeft: lBuf.baseAddress!, intoRight: rBuf.baseAddress!)
+            }
+        }
+        XCTAssertEqual(uncontended, 8)
+        XCTAssertGreaterThan(left[0], 0.4)
+    }
 }

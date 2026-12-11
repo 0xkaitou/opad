@@ -48,6 +48,11 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
     case gameStreamBitrateMbps
     case gameStreamResolution
 
+    // On-Device Linux (MIT TinyEMU riscv64)
+    case onDeviceLinuxKeepAlive
+    case onDeviceLinuxRamMB
+    case defaultTerminalLocalLinux
+
     var section: String {
         switch self {
         case .screensaverIdleSeconds, .stayAwake:
@@ -64,12 +69,14 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
             return "lock"
         case .gameStreamBitrateMbps, .gameStreamResolution:
             return "gameStream"
+        case .onDeviceLinuxKeepAlive, .onDeviceLinuxRamMB, .defaultTerminalLocalLinux:
+            return "onDeviceLinux"
         }
     }
 
     var valueType: String {
         switch self {
-        case .screensaverIdleSeconds, .wallpaperIndex, .terminalFontSize, .lockIdleSeconds, .gameStreamBitrateMbps:
+        case .screensaverIdleSeconds, .wallpaperIndex, .terminalFontSize, .lockIdleSeconds, .gameStreamBitrateMbps, .onDeviceLinuxRamMB:
             return "int"
         case .theme, .superKey, .dictationHotkey, .searchEngine, .gameStreamResolution:
             return "string"
@@ -101,6 +108,10 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
             out["allowed"] = GameStreamBitrate.tiers
         case .gameStreamResolution:
             out["allowed"] = GameStreamResolution.allCases.map(\.rawValue)
+        case .onDeviceLinuxRamMB:
+            out["min"] = Int(OnDeviceLinux.minRAMMiB)
+            out["max"] = Int(OnDeviceLinux.maxRAMMiB)
+            out["clamped"] = true
         default:
             break
         }
@@ -143,7 +154,7 @@ struct ControlSettingsPatch: Equatable, Sendable {
             case .stayAwake, .animations, .showTileHeaders, .hostStats, .agentsPill, .doNotDisturb,
                  .graveAsEscape, .instantDictation, .focusFollowsPointer, .passOptionArrows,
                  .allowRemoteClipboardWrite, .persistClipboard, .gpuTerminal, .predictiveEcho,
-                 .bellNotifications, .cleanupUploads, .adBlock, .lockBiometric, .lockOnScreensaverWake:
+                 .bellNotifications, .cleanupUploads, .adBlock, .lockBiometric, .lockOnScreensaverWake, .onDeviceLinuxKeepAlive, .defaultTerminalLocalLinux:
                 guard let b = ControlJSONType.strictBool(raw) else {
                     return .failure(.init(message: "\(rawKey) must be a boolean"))
                 }
@@ -164,6 +175,12 @@ struct ControlSettingsPatch: Equatable, Sendable {
                     return .failure(.init(message: "\(rawKey) must be an integer"))
                 }
                 parsed[key] = .int(TerminalZoom.clamp(n))
+
+            case .onDeviceLinuxRamMB:
+                guard let n = ControlJSONType.strictInt(raw) else {
+                    return .failure(.init(message: "\(rawKey) must be an integer"))
+                }
+                parsed[key] = .int(Int(OnDeviceLinux.clampRAMMiB(n)))
 
             case .gameStreamBitrateMbps:
                 guard let n = ControlJSONType.strictInt(raw) else {
@@ -275,6 +292,7 @@ enum ControlShellAction: String, CaseIterable, Sendable {
     case wake = "wake"
     case startScreensaver = "start-screensaver"
     case cycleWallpaper = "cycle-wallpaper"
+    case captureRecord = "capture-record"
     case toggleDND = "toggle-dnd"
     case toggleStayAwake = "toggle-stay-awake"
     case terminalZoomIn = "terminal-zoom-in"
@@ -346,11 +364,19 @@ enum ControlTerminalKey: String, CaseIterable, Sendable {
 }
 
 struct ControlTerminalInput: Equatable, Sendable {
+    static let minWaitIdleMs = 50
+    static let maxWaitIdleMs = 3_000
+    static let defaultTimeoutMs = 3_000
+    static let minTimeoutMs = 100
+    static let maxTimeoutMs = 10_000
+
     var id: String?
     var text: String?
     var key: ControlTerminalKey?
     var newline: Bool
     var reconnect: Bool
+    var waitIdleMs: Int? = nil
+    var timeoutMs: Int = defaultTimeoutMs
 
     var payloadBytes: Data {
         var data = Data()
@@ -414,11 +440,61 @@ struct ControlTerminalInput: Equatable, Sendable {
             reconnect = false
         }
 
+        let waitIdleMs: Int?
+        if let rawWaitIdle = object["waitIdleMs"] {
+            guard let n = ControlJSONType.strictInt(rawWaitIdle), n > 0 else {
+                return .failure(.init(message: "waitIdleMs must be a positive integer"))
+            }
+            waitIdleMs = min(maxWaitIdleMs, max(minWaitIdleMs, n))
+        } else {
+            waitIdleMs = nil
+        }
+
+        let timeoutMs: Int
+        if let rawTimeout = object["timeoutMs"] {
+            guard let n = ControlJSONType.strictInt(rawTimeout), n > 0 else {
+                return .failure(.init(message: "timeoutMs must be a positive integer"))
+            }
+            timeoutMs = min(maxTimeoutMs, max(minTimeoutMs, n))
+        } else {
+            timeoutMs = defaultTimeoutMs
+        }
+
         guard text != nil || key != nil || newline || reconnect else {
             return .failure(.init(message: "text, key, newline, or reconnect is required"))
         }
 
-        return .success(ControlTerminalInput(id: id, text: text, key: key, newline: newline, reconnect: reconnect))
+        return .success(ControlTerminalInput(id: id, text: text, key: key, newline: newline, reconnect: reconnect,
+                                             waitIdleMs: waitIdleMs, timeoutMs: timeoutMs))
+    }
+}
+
+/// Pure Foundation helper computing newly produced terminal lines between a pre-send snapshot and a post-idle snapshot.
+enum ControlTerminalDiff {
+    static func newLines(before: String, after: String) -> [String] {
+        let a = normalizeLines(before)
+        let b = normalizeLines(after)
+        if a == b { return [] }
+        if a.isEmpty { return b }
+        let maxOverlap = min(a.count, b.count)
+        for overlap in stride(from: maxOverlap, through: 1, by: -1) {
+            if Array(a.suffix(overlap)) == Array(b.prefix(overlap)) {
+                return Array(b.dropFirst(overlap))
+            }
+        }
+        var common = 0
+        while common < a.count && common < b.count && a[common] == b[common] {
+            common += 1
+        }
+        return Array(b.dropFirst(common))
+    }
+
+    private static func normalizeLines(_ text: String) -> [String] {
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        return lines
     }
 }
 
@@ -492,8 +568,31 @@ struct ControlBatchRequest: Equatable, Sendable {
     var steps: [ControlBatchStep]
     var stopOnError: Bool
     var delayMs: Int
+    var atomic: Bool = true
+    var restoreFocus: Bool? = nil
 
-    static func parse(_ object: [String: Any]) -> Result<ControlBatchRequest, ControlAction.Bad> {
+    /// True when every step is a pure synchronous WM/settings/chrome action (no web/terminal/wait I/O).
+    var isPureWMBatch: Bool {
+        steps.allSatisfy { step in
+            switch step.action {
+            case .workspace, .focus, .close, .layout, .tileMove, .tileFullscreen, .tileResize,
+                 .patchSettings, .shellAction, .toast, .barWidget, .notify, .configReload, .getSettings, .themes, .what,
+                 .fingerprint, .bgSessions, .bgTiles, .bgClipGet, .bgClipSet, .bgClean, .pencilDraw:
+                return true
+            case .open(let spec), .bgOpen(_, let spec):
+                return (spec.waitReadyMs ?? 0) == 0
+            case .web, .bgWeb, .tileContent, .bgContent, .terminalInput, .bgTerminalInput, .batch, .bgBatch:
+                return false
+            }
+        }
+    }
+
+    /// Effective restore-focus policy: explicit `restoreFocus` if provided, else `true` for pure WM atomic batches.
+    var effectiveRestoreFocus: Bool {
+        restoreFocus ?? (atomic && isPureWMBatch)
+    }
+
+    static func parse(_ object: [String: Any], defaultSession: String? = nil) -> Result<ControlBatchRequest, ControlAction.Bad> {
         guard let rawSteps = object["steps"] as? [Any], !rawSteps.isEmpty else {
             return .failure(.init(message: "steps must be a non-empty array"))
         }
@@ -521,6 +620,26 @@ struct ControlBatchRequest: Equatable, Sendable {
             delayMs = 0
         }
 
+        let atomic: Bool
+        if let rawAtomic = object["atomic"] {
+            guard let b = ControlJSONType.strictBool(rawAtomic) else {
+                return .failure(.init(message: "atomic must be a boolean"))
+            }
+            atomic = b
+        } else {
+            atomic = true
+        }
+
+        let restoreFocus: Bool?
+        if let rawRestore = object["restoreFocus"] {
+            guard let b = ControlJSONType.strictBool(rawRestore) else {
+                return .failure(.init(message: "restoreFocus must be a boolean"))
+            }
+            restoreFocus = b
+        } else {
+            restoreFocus = nil
+        }
+
         var parsedSteps: [ControlBatchStep] = []
         parsedSteps.reserveCapacity(rawSteps.count)
 
@@ -537,8 +656,8 @@ struct ControlBatchRequest: Equatable, Sendable {
             guard let route = ControlRoute.find(path) else {
                 return .failure(.init(message: "step \(index): unknown route \(path)"))
             }
-            if route == .batch {
-                return .failure(.init(message: "step \(index): recursive /v1/batch is not allowed"))
+            if route == .batch || route == .bgBatch {
+                return .failure(.init(message: "step \(index): recursive batch is not allowed"))
             }
 
             let method: String
@@ -572,7 +691,30 @@ struct ControlBatchRequest: Equatable, Sendable {
                 bodyData = Data()
             }
 
-            switch ControlAction.parse(route, method: method, query: query, body: bodyData) {
+            var effectiveRoute = route
+            var effectiveQuery = query
+            var effectiveBody = bodyData
+            if let defaultSession {
+                switch route {
+                case .tileOpen: effectiveRoute = .bgOpen
+                case .web: effectiveRoute = .bgWeb
+                case .terminalInput: effectiveRoute = .bgTerminalInput
+                case .tileContent: effectiveRoute = .bgContent
+                default: break
+                }
+                if effectiveRoute == .bgOpen || effectiveRoute == .bgWeb || effectiveRoute == .bgTerminalInput || effectiveRoute == .bgContent || effectiveRoute == .bgClip || effectiveRoute == .bgClean || effectiveRoute == .bgTiles {
+                    if !effectiveQuery.contains("session=") {
+                        effectiveQuery = effectiveQuery.isEmpty ? "session=\(defaultSession)" : "\(effectiveQuery)&session=\(defaultSession)"
+                    }
+                    if var bObj = (try? JSONSerialization.jsonObject(with: effectiveBody) as? [String: Any]), bObj["session"] == nil {
+                        bObj["session"] = defaultSession
+                        if let encoded = try? JSONSerialization.data(withJSONObject: bObj) {
+                            effectiveBody = encoded
+                        }
+                    }
+                }
+            }
+            switch ControlAction.parse(effectiveRoute, method: method, query: effectiveQuery, body: effectiveBody) {
             case .failure(let bad):
                 return .failure(.init(message: "step \(index) (\(route.rawValue)): \(bad.message)"))
             case .success(let action):
@@ -580,7 +722,7 @@ struct ControlBatchRequest: Equatable, Sendable {
             }
         }
 
-        return .success(ControlBatchRequest(steps: parsedSteps, stopOnError: stopOnError, delayMs: delayMs))
+        return .success(ControlBatchRequest(steps: parsedSteps, stopOnError: stopOnError, delayMs: delayMs, atomic: atomic, restoreFocus: restoreFocus))
     }
 }
 

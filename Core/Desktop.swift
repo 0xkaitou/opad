@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import CoreGraphics
 
@@ -29,6 +30,12 @@ enum TileKind: String, Codable, CaseIterable {
     case files
     case calculator
     case viewer
+    case codex
+
+    /// True for tile kinds backed by a live `TerminalTile` / SwiftTerm surface (`.terminal` and native ANSI `.codex`).
+    var isTerminalSurface: Bool {
+        self == .terminal || self == .codex
+    }
 }
 struct Tile: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -328,8 +335,13 @@ struct PluginsConfig: Codable, Equatable {
     var workspacePreviewEnabled: Bool?
     var emojiShortcodesEnabled: Bool?
 }
+struct TerminalPreferences: Codable, Equatable, Sendable {
+    /// When true (the default), `Super + Enter` and the Dock Terminal open On-Device Linux once installed.
+    var defaultTerminalLocalLinux: Bool?
+}
 struct Config: Codable {
     var wm: WMPreferences?
+    var terminal: TerminalPreferences?
     var font: FontPreferences?
     var bar: BarPreferences?
     var pointer: PointerPreferences?
@@ -402,6 +414,41 @@ struct Config: Codable {
         try effectiveTailscale?.validate()
     }
 }
+/// Rules and deterministic identifiers for hidden multi-session background agent workspaces (`opad-ctl bg`).
+/// Pure Foundation — zero private/device coupling; sessions are transient (never persisted across app restarts).
+enum AgentSpacePolicy {
+    static let defaultSession = "default"
+    static let maxSessions = 4
+    static let maxTilesPerSession = 8
+    /// Fixed offscreen virtual viewport so WebKit renders and runs JS/timers without throttling.
+    static let stageSize = CGSize(width: 1280, height: 800)
+
+    /// Validates and normalizes a session name (`[a-z0-9_-]{1,24}`). Nil or blank defaults to `"default"`.
+    static func normalizeSession(_ raw: String?) -> String? {
+        guard let raw else { return defaultSession }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return defaultSession }
+        guard trimmed.count <= 24 else { return nil }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v == 0x5F || v == 0x2D
+            if !ok { return nil }
+        }
+        return trimmed
+    }
+
+    /// Deterministic UUIDv5-style identifier for per-session `WKWebsiteDataStore(forIdentifier:)`.
+    static func storeUUID(for session: String) -> UUID {
+        let norm = normalizeSession(session) ?? defaultSession
+        let digest = Array(SHA256.hash(data: Data("org.omarchypad.agentSpace.\(norm)".utf8)))
+        var b = Array(digest.prefix(16))
+        b[6] = (b[6] & 0x0F) | 0x50
+        b[8] = (b[8] & 0x3F) | 0x80
+        return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+    }
+}
+
 struct Desktop: Codable, Equatable {
     var spaces = Array(repeating: Workspace(), count: 9)
     var active = 0
@@ -410,6 +457,35 @@ struct Desktop: Codable, Equatable {
     var theme: String
     /// R22g N-P1: a pinned pop-out from another workspace holding the keys on the active one.
     var guest: GuestFocus?
+    /// Transient hidden workspaces for background agents (`opad-ctl bg`), excluded from persistence and Waybar `1...9`.
+    var agentSpaces: [String: Workspace] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case spaces, active, displayMemory, scratchpad, theme, guest
+    }
+
+    /// Copy with transient `agentSpaces` cleared, used to avoid unnecessary disk persistence on bg-only updates.
+    var withoutAgentSpaces: Desktop {
+        var copy = self
+        copy.agentSpaces = [:]
+        return copy
+    }
+
+    var agentSessionNames: [String] { agentSpaces.keys.sorted() }
+
+    var totalAgentTileCount: Int {
+        agentSpaces.values.reduce(0) { $0 + ($1.root?.tiles.count ?? 0) }
+    }
+
+    func agentSpace(containing id: UUID) -> (session: String, tile: Tile)? {
+        for name in agentSpaces.keys.sorted() {
+            if let tile = agentSpaces[name]?.root?.tiles.first(where: { $0.id == id }) {
+                return (name, tile)
+            }
+        }
+        return nil
+    }
+
     var current: Workspace {
         get { spaces[active] }
         set { spaces[active] = newValue }
@@ -446,4 +522,345 @@ struct Desktop: Codable, Equatable {
         return state
     }
     func save(to file: URL) throws { try JSONEncoder().encode(self).write(to: file, options: .atomic) }
+}
+
+
+/// Debounces `Desktop` persistence off `@MainActor` onto a dedicated serial `.utility` queue so
+/// 60–120 Hz drags and rapid focus changes never stall frames on synchronous APFS `.atomic` writes.
+/// Pauses disk writes while `isPaused == true` (e.g. during divider/floating drags) and flushes
+/// immediately when unpaused or on app background/resign.
+final class DesktopSaveScheduler: @unchecked Sendable {
+    typealias Writer = @Sendable (Desktop, URL) throws -> Void
+
+    static let defaultDelay: TimeInterval = 0.30
+
+    private let delay: TimeInterval
+    private let writeQueue: DispatchQueue
+    private let writer: Writer
+    private let onError: (@Sendable (Error) -> Void)?
+    private let lock = NSLock()
+    private var pending: (desktop: Desktop, file: URL)?
+    private var workItem: DispatchWorkItem?
+    private var paused = false
+
+    init(
+        delay: TimeInterval = DesktopSaveScheduler.defaultDelay,
+        writeQueue: DispatchQueue = DispatchQueue(label: "org.omarchypad.desk.save", qos: .utility),
+        writer: @escaping Writer = { desktop, file in try desktop.save(to: file) },
+        onError: (@Sendable (Error) -> Void)? = nil
+    ) {
+        self.delay = max(0, delay)
+        self.writeQueue = writeQueue
+        self.writer = writer
+        self.onError = onError
+    }
+
+    var isPaused: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return paused
+    }
+
+    func setPaused(_ paused: Bool) {
+        let shouldFlush: Bool
+        lock.lock()
+        let wasPaused = self.paused
+        self.paused = paused
+        if paused {
+            workItem?.cancel()
+            workItem = nil
+            shouldFlush = false
+        } else {
+            shouldFlush = wasPaused && pending != nil
+        }
+        lock.unlock()
+        if shouldFlush {
+            flush(sync: false)
+        }
+    }
+
+    func schedule(_ desktop: Desktop, to file: URL) {
+        lock.lock()
+        pending = (desktop, file)
+        workItem?.cancel()
+        workItem = nil
+        guard !paused else {
+            lock.unlock()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.drainPending()
+        }
+        workItem = item
+        let wait = delay
+        lock.unlock()
+
+        if wait <= 0 {
+            writeQueue.async(execute: item)
+        } else {
+            writeQueue.asyncAfter(deadline: .now() + wait, execute: item)
+        }
+    }
+
+    /// Flushes any pending snapshot immediately. Use `sync: true` on app background/disconnect or tests.
+    func flush(sync: Bool = false) {
+        lock.lock()
+        workItem?.cancel()
+        workItem = nil
+        let hasPending = pending != nil
+        lock.unlock()
+        guard hasPending else { return }
+
+        if sync {
+            writeQueue.sync {
+                self.drainPending()
+            }
+        } else {
+            writeQueue.async {
+                self.drainPending()
+            }
+        }
+    }
+
+    private func drainPending() {
+        lock.lock()
+        guard let next = pending else {
+            workItem = nil
+            lock.unlock()
+            return
+        }
+        pending = nil
+        workItem = nil
+        lock.unlock()
+
+        do {
+            try writer(next.desktop, next.file)
+        } catch {
+            onError?(error)
+        }
+    }
+}
+
+
+/// Transient agent activity recorded when Control API mutates a non-active workspace
+/// (e.g. silent `POST /v1/open`, background `POST /v1/pencil/draw`, or `POST /v1/batch`).
+/// Drives the Waybar eye indicator (`AgentBgPill`) and live hover-peek without stealing focus.
+struct BackgroundWorkspaceActivity: Equatable, Sendable {
+    static let defaultIdleTTL: TimeInterval = 90.0
+
+    /// Zero-based workspace index (`0..<9`).
+    var workspaceIndex: Int
+    var label: String
+    var lastActivity: Date
+    var tileCount: Int
+}
+
+/// Pure, unit-tested tracker for active background workspace agent mutations.
+struct BackgroundWorkspaceActivityStore: Equatable, Sendable {
+    var entries: [Int: BackgroundWorkspaceActivity] = [:]
+
+    var isEmpty: Bool { entries.isEmpty }
+    var sortedWorkspaceIndices: [Int] { entries.keys.sorted() }
+
+    mutating func record(
+        workspaceIndex: Int,
+        activeWorkspace: Int,
+        label: String,
+        tileCount: Int,
+        now: Date = Date()
+    ) {
+        guard (0..<9).contains(workspaceIndex), workspaceIndex != activeWorkspace else { return }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        entries[workspaceIndex] = BackgroundWorkspaceActivity(
+            workspaceIndex: workspaceIndex,
+            label: trimmed.isEmpty ? "Workspace \(workspaceIndex + 1)" : trimmed,
+            lastActivity: now,
+            tileCount: max(0, tileCount)
+        )
+    }
+
+    mutating func clear(workspaceIndex: Int) {
+        entries.removeValue(forKey: workspaceIndex)
+    }
+
+    @discardableResult
+    mutating func pruneExpired(now: Date = Date(), ttl: TimeInterval = BackgroundWorkspaceActivity.defaultIdleTTL) -> Bool {
+        var removed = false
+        for (ws, entry) in entries where now.timeIntervalSince(entry.lastActivity) >= ttl {
+            entries.removeValue(forKey: ws)
+            removed = true
+        }
+        return removed
+    }
+
+    func nextExpiryDelay(now: Date = Date(), ttl: TimeInterval = BackgroundWorkspaceActivity.defaultIdleTTL) -> TimeInterval? {
+        guard !entries.isEmpty else { return nil }
+        let earliest = entries.values.map(\.lastActivity).min()!
+        return max(0.05, ttl - now.timeIntervalSince(earliest))
+    }
+}
+
+
+/// Key identifying a live hover-peek motion stream (either a background workspace or hidden `bg` session).
+enum AgentPeekMotionKey: Hashable, Sendable {
+    case workspace(Int)
+    case bgSession(String)
+}
+
+/// Normalized (`0...1`) stroke polyline captured for live hover-peek cursor playback.
+struct AgentPeekStrokePath: Equatable, Sendable {
+    var points: [CGPoint]
+    var colorHex: String?
+}
+
+/// Lightweight, pure-Foundation live motion state for the 336×202 hover-peek preview canvas.
+/// Drives real-time glowing pen cursor + ink trail playback during `POST /v1/pencil/draw` bursts
+/// and fading tile-spawn border highlights during `POST /v1/open` / `POST /v1/bg/open`.
+struct AgentPeekMotionState: Equatable, Sendable {
+    static let maxStrokes = 24
+    static let maxTotalPoints = 180
+    static let strokeBurstDuration: TimeInterval = 2.6
+    static let tileHighlightDuration: TimeInterval = 1.2
+
+    struct CursorSample: Equatable, Sendable {
+        var point: CGPoint
+        var progress: Double
+        var colorHex: String?
+        var trail: [CGPoint]
+    }
+
+    var strokes: [AgentPeekStrokePath] = []
+    var strokeStartedAt: Date? = nil
+    var strokeDuration: TimeInterval = strokeBurstDuration
+    var tileRect: CGRect? = nil
+    var tileStartedAt: Date? = nil
+    var tileDuration: TimeInterval = tileHighlightDuration
+
+    private static func clamp01(_ v: CGFloat) -> CGFloat {
+        guard v.isFinite else { return 0.5 }
+        return min(1.0, max(0.0, v))
+    }
+
+    private static func clampPoint(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: clamp01(p.x), y: clamp01(p.y))
+    }
+
+    private static func clampRect(_ r: CGRect) -> CGRect {
+        let x0 = clamp01(r.minX)
+        let y0 = clamp01(r.minY)
+        let x1 = clamp01(r.maxX)
+        let y1 = clamp01(r.maxY)
+        return CGRect(x: x0, y: y0, width: max(0.02, x1 - x0), height: max(0.02, y1 - y0))
+    }
+
+    mutating func recordStrokes(
+        _ rawStrokes: [(points: [CGPoint], colorHex: String?)],
+        now: Date = Date(),
+        duration: TimeInterval = strokeBurstDuration
+    ) {
+        let slice = Array(rawStrokes.suffix(Self.maxStrokes))
+        guard !slice.isEmpty else { return }
+        let perStrokeBudget = max(2, Self.maxTotalPoints / max(1, slice.count))
+        var captured: [AgentPeekStrokePath] = []
+        var totalPts = 0
+        for raw in slice {
+            guard raw.points.count >= 2 else { continue }
+            let remaining = Self.maxTotalPoints - totalPts
+            if remaining < 2 { break }
+            let cap = min(perStrokeBudget, remaining)
+            let pts: [CGPoint]
+            if raw.points.count <= cap {
+                pts = raw.points.map(Self.clampPoint)
+            } else {
+                var down: [CGPoint] = []
+                down.reserveCapacity(cap)
+                let lastIdx = raw.points.count - 1
+                for i in 0..<cap {
+                    let srcIdx = Int((Double(i) / Double(cap - 1) * Double(lastIdx)).rounded())
+                    down.append(Self.clampPoint(raw.points[min(lastIdx, max(0, srcIdx))]))
+                }
+                pts = down
+            }
+            captured.append(AgentPeekStrokePath(points: pts, colorHex: raw.colorHex))
+            totalPts += pts.count
+        }
+        guard !captured.isEmpty else { return }
+        strokes = captured
+        strokeStartedAt = now
+        strokeDuration = max(0.2, duration)
+    }
+
+    mutating func recordTileOpen(
+        normalizedRect: CGRect,
+        now: Date = Date(),
+        duration: TimeInterval = tileHighlightDuration
+    ) {
+        tileRect = Self.clampRect(normalizedRect)
+        tileStartedAt = now
+        tileDuration = max(0.2, duration)
+    }
+
+    /// Interpolates the glowing agent pen cursor along captured normalized stroke polylines at `now`.
+    /// Returns `nil` once the burst expires cleanly (`elapsed >= strokeDuration`).
+    func sampleStrokeCursor(at now: Date) -> CursorSample? {
+        guard let started = strokeStartedAt, !strokes.isEmpty else { return nil }
+        let elapsed = now.timeIntervalSince(started)
+        guard elapsed >= 0, elapsed < strokeDuration else { return nil }
+        let progress = min(1.0, max(0.0, elapsed / strokeDuration))
+
+        // Compute arc length per stroke so cursor glides at steady visual speed across every stroke
+        var strokeLengths: [Double] = []
+        var totalLength: Double = 0
+        for s in strokes {
+            var len: Double = 0
+            for i in 1..<s.points.count {
+                len += Double(hypot(s.points[i].x - s.points[i - 1].x, s.points[i].y - s.points[i - 1].y))
+            }
+            let effective = max(0.01, len)
+            strokeLengths.append(effective)
+            totalLength += effective
+        }
+
+        let targetDist = progress * totalLength
+        var accum: Double = 0
+        for (idx, s) in strokes.enumerated() {
+            let sLen = strokeLengths[idx]
+            if targetDist <= accum + sLen || idx == strokes.count - 1 {
+                let localTarget = max(0, targetDist - accum)
+                var segAccum: Double = 0
+                var trail: [CGPoint] = [s.points[0]]
+                for i in 1..<s.points.count {
+                    let a = s.points[i - 1]
+                    let b = s.points[i]
+                    let d = Double(hypot(b.x - a.x, b.y - a.y))
+                    if d <= 1e-6 {
+                        trail.append(b)
+                        continue
+                    }
+                    if localTarget <= segAccum + d || i == s.points.count - 1 {
+                        let frac = CGFloat(min(1.0, max(0.0, (localTarget - segAccum) / d)))
+                        let tip = CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac)
+                        trail.append(tip)
+                        let clampedTrail = Array(trail.suffix(14))
+                        return CursorSample(point: Self.clampPoint(tip), progress: progress, colorHex: s.colorHex, trail: clampedTrail)
+                    }
+                    segAccum += d
+                    trail.append(b)
+                }
+                let tip = Self.clampPoint(s.points.last ?? CGPoint(x: 0.5, y: 0.5))
+                return CursorSample(point: tip, progress: progress, colorHex: s.colorHex, trail: Array(s.points.suffix(14)))
+            }
+            accum += sLen
+        }
+        return nil
+    }
+
+    /// Returns the fading normalized highlight rect for a newly opened tile, or `nil` once expired.
+    func activeTileHighlight(at now: Date) -> (rect: CGRect, opacity: Double)? {
+        guard let rect = tileRect, let started = tileStartedAt else { return nil }
+        let elapsed = now.timeIntervalSince(started)
+        guard elapsed >= 0, elapsed < tileDuration else { return nil }
+        let opacity = max(0.0, 1.0 - (elapsed / tileDuration))
+        return (rect, opacity)
+    }
 }

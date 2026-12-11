@@ -20,7 +20,7 @@ final class BarGlyphTests: XCTestCase {
     }
     func testEveryGlyphIsOneScalarInThePrivateUseSupplement() {
         let all = [BarGlyph.wifi, BarGlyph.wifiOff, BarGlyph.volume, BarGlyph.headphones, BarGlyph.cast, BarGlyph.mic, BarGlyph.micOff,
-                   BarGlyph.awake, BarGlyph.awakeOff, BarGlyph.chevronLeft, BarGlyph.chevronRight, BarGlyph.bellOff, BarGlyph.clipboardPush, BarGlyph.tileActions, BarGlyph.recordDot, BarGlyph.wifiLimited, BarGlyph.volumeMid, BarGlyph.volumeLow, BarGlyph.volumeMuted, BarGlyph.layoutTiling, BarGlyph.layoutScrolling, BarGlyph.layoutFloating]
+                   BarGlyph.awake, BarGlyph.awakeOff, BarGlyph.chevronLeft, BarGlyph.chevronRight, BarGlyph.bellOff, BarGlyph.clipboardPush, BarGlyph.tileActions, BarGlyph.recordDot, BarGlyph.agentBg, BarGlyph.wifiLimited, BarGlyph.volumeMid, BarGlyph.volumeLow, BarGlyph.volumeMuted, BarGlyph.layoutTiling, BarGlyph.layoutScrolling, BarGlyph.layoutFloating]
             + stride(from: 0, through: 100, by: 5).flatMap { [BarGlyph.battery(percent: $0, charging: false), BarGlyph.battery(percent: $0, charging: true)] }
         for glyph in all {
             XCTAssertEqual(glyph.unicodeScalars.count, 1)

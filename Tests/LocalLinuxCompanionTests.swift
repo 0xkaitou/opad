@@ -112,13 +112,14 @@ final class LocalLinuxCompanionTests: XCTestCase {
         XCTAssertFalse(res8022.viaTailscale)
     }
 
-    func testLocalLinuxRemainsInIconResolverWhileHiddenFromSetupLaunch() {
-        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .shareFiles, .guidedAccess, .theme])
+    func testOnDeviceLinuxAppearsInSetupLaunchAndIconResolver() {
+        XCTAssertEqual(SetupTUIItem.Section.launch.items, [.sshHost, .onDeviceLinux, .shareFiles, .guidedAccess, .theme])
 
-        var state = SetupTUIState()
-        let rendered = state.render(cols: 90, rows: 32)
-        let plain = SetupTUI.stripANSI(rendered)
-        XCTAssertFalse(plain.contains("Local Linux (iPad)"))
+        var state = SetupTUIState(status: SetupTUIStatus(onDeviceLinux: .notInstalled))
+        let plain = SetupTUI.stripANSI(state.render(cols: 80, rows: 34))
+        XCTAssertTrue(plain.contains("On-Device Linux"))
+        XCTAssertTrue(plain.contains("Alpine 3.25 + Codex (~71 MB)"))
+        XCTAssertTrue(plain.contains("~71 MB"))
 
         XCTAssertEqual(AppIconResolver.known(app: "Local Linux"), .glyph(BarGlyph.g(0xF0EC0)))
     }

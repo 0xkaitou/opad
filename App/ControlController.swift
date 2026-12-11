@@ -40,6 +40,7 @@ import UIKit
             return await router.handle(req, screenshot: { await MainActor.run { Self.screenshotPNG() } },
                                 state: { await MainActor.run { ShellSight.shared.sightState() } },
                                 screen: { query in await ShellSight.shared.sight(query) },
+                                bgScreen: { session, query in await ShellSight.shared.bgSight(session: session, query: query) },
                                 drive: { action in await self?.drive(action) ?? .fail(503, "unavailable") }) { cmd in
                 await MainActor.run { self?.execute(cmd) ?? ["ok": false, "error": "unavailable"] }
             }
@@ -67,7 +68,7 @@ import UIKit
         case .status:
             let tile = wm.currentTile
             var term: [String: Any] = [:]
-            if let tile, tile.kind == .terminal, let sess = wm.displays?.terminal(for: tile.id) { term = sess.debugGeometry }
+            if let tile, tile.kind.isTerminalSurface, let sess = wm.displays?.terminal(for: tile.id) { term = sess.debugGeometry }
             return ["terminal": term, "ok": true, "workspace": wm.desk.active + 1, "focusedKind": tile.map { "\($0.kind)" } ?? "none",
                     "foreground": UIApplication.shared.applicationState == .active,
                     "applicationState": "\(UIApplication.shared.applicationState.rawValue)",
@@ -89,7 +90,7 @@ import UIKit
             if host != nil && address == nil { return ["ok": false, "error": "unknown host"] }
             return wm.open(.terminal, address) != nil ? ["ok": true] : ["ok": false, "error": "no room"]
         case .sendText(let text):
-            guard wm.currentTile?.kind == .terminal else { return ["ok": false, "error": "focused tile is not a terminal"] }
+            guard wm.currentTile?.kind.isTerminalSurface == true else { return ["ok": false, "error": "focused tile is not a terminal"] }
             wm.pasteTextIntoFocusedTile(text)
             return ["ok": true]
         case .toast(let text):

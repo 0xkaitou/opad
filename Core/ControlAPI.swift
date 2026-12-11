@@ -105,6 +105,7 @@ struct ControlRouter: Sendable {
     func handle(_ req: HTTPRequest, screenshot: (@Sendable () async -> Data?)? = nil,
                 state: (@Sendable () async -> ControlSightState?)? = nil,
                 screen: (@Sendable (ControlScreenQuery) async -> ControlSightResult)? = nil,
+                bgScreen: (@Sendable (String, ControlScreenQuery) async -> ControlSightResult)? = nil,
                 drive: (@Sendable (ControlAction) async -> ControlReply)? = nil,
                 execute: @Sendable (ControlCommand) async -> [String: Any]) async -> HTTPResponse {
         guard let route = ControlRoute.find(req.path) else {
@@ -125,9 +126,32 @@ struct ControlRouter: Sendable {
             switch parsed {
             case .failure(let bad): return .json(400, ["ok": false, "error": bad.message])
             case .success(let query):
-                if let screen { return await screen(query).response(host: host) }
+                let inm = req.headers["if-none-match"]
+                if let screen { return await screen(query).response(host: host, ifNoneMatch: inm) }
                 guard route == .screenshot, let png = await screenshot?() else { return .json(503, ["ok": false, "error": "screen unavailable"]) }
-                return HTTPResponse(status: 200, headers: ["Content-Type": "image/png", "Cache-Control": "no-store"], body: png)
+                let etag = ControlSightETag.etag(for: png)
+                if ControlSightETag.matches(ifNoneMatch: inm, etag: etag) {
+                    return HTTPResponse(status: 304, headers: ["ETag": etag, "Cache-Control": "no-store"], body: Data())
+                }
+                return HTTPResponse(status: 200, headers: ["Content-Type": "image/png", "Cache-Control": "no-store", "ETag": etag], body: png)
+            }
+        case .bgScreen:
+            var sessionRaw: String? = nil
+            var filteredParts: [String] = []
+            for part in req.query.split(separator: "&", omittingEmptySubsequences: true) {
+                let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                let v = kv.count == 2 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
+                if k == "session" { sessionRaw = v } else { filteredParts.append(String(part)) }
+            }
+            guard let session = AgentSpacePolicy.normalizeSession(sessionRaw) else {
+                return .json(400, ["ok": false, "error": "session must match [a-z0-9_-]{1,24}"])
+            }
+            switch ControlScreenQuery.parse(filteredParts.joined(separator: "&")) {
+            case .failure(let bad): return .json(400, ["ok": false, "error": bad.message])
+            case .success(let query):
+                guard let bgScreen else { return .json(503, ["ok": false, "error": "bg screen unavailable"]) }
+                return await bgScreen(session, query).response(host: host, ifNoneMatch: req.headers["if-none-match"])
             }
         case .status: return .json(200, await execute(.status))
         case .command:

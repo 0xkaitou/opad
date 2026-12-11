@@ -131,4 +131,30 @@ import UIKit
         XCTAssertEqual(AppPasteboard.board.string, DemoShell.agentPrompt)
         XCTAssertNil(typed)
     }
+
+    func testAutoStartedSetupTUIMarksCompletedImmediatelyAndOnCloseWithoutEsc() {
+        let savedDismissed = UserDefaults.standard.object(forKey: SetupTUI.dismissedKey)
+        defer {
+            if let savedDismissed {
+                UserDefaults.standard.set(savedDismissed, forKey: SetupTUI.dismissedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: SetupTUI.dismissedKey)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: SetupTUI.dismissedKey)
+
+        let wm = WindowManager(storage: dir)
+        let session = TerminalSession()
+        session.startSetupTUI(wm: wm, pendingHost: nil, autoStarted: true)
+        XCTAssertTrue(session.setupTUIActive)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: SetupTUI.dismissedKey),
+                      "Auto-started Setup TUI must mark completed immediately so it is strictly one-time")
+
+        // Closing the tile (stop() without Esc) must also tear down SetupTUI and mark completed.
+        UserDefaults.standard.removeObject(forKey: SetupTUI.dismissedKey)
+        session.stop()
+        XCTAssertFalse(session.setupTUIActive)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: SetupTUI.dismissedKey),
+                      "Closing a Setup TUI tile via stop() must mark setup completed")
+    }
 }

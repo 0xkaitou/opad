@@ -77,7 +77,7 @@ struct StockWallpaper: View {
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
-            let pixels = min(5120, max(256, Int(ceil(max(size.width, size.height) * scale / 256)) * 256))
+            let pixels = WallpaperImageCache.quantizedPixels(for: size, scale: scale)
             ZStack {
                 if let outgoing {
                     wallpaperLayer(outgoing, in: size)
@@ -112,7 +112,15 @@ struct StockWallpaper: View {
                 let bundleURL = Bundle.main.bundleURL
                 let selectedIndex = UserDefaults.standard.integer(forKey: WallpaperCatalog.preferenceKey(for: id))
                 let result = await Task.detached(priority: .userInitiated) {
-                    Self.load(id: id, storageID: storageID, hostDirectory: hostDir, documents: root, bundleURL: bundleURL, selectedIndex: selectedIndex, pixels: pixels)
+                    WallpaperImageCache.shared.loadWallpaper(
+                        themeID: id,
+                        hostStorageID: storageID,
+                        hostDirectory: hostDir,
+                        documents: root,
+                        bundleURL: bundleURL,
+                        selectedIndex: selectedIndex,
+                        maxPixels: pixels
+                    )
                 }.value
                 guard !Task.isCancelled else { return }
                 let identity = WallpaperTransition.identity(themeID: id, path: result?.path, stamp: result?.stamp)
@@ -206,40 +214,6 @@ struct StockWallpaper: View {
         }
     }
 
-    nonisolated private static func load(
-        id: String,
-        storageID: String?,
-        hostDirectory: URL,
-        documents: URL,
-        bundleURL: URL,
-        selectedIndex: Int,
-        pixels: Int
-    ) -> (path: String, stamp: String, image: CGImage)? {
-        let wallpapers = WallpaperCatalog.discover(
-            themeID: id,
-            hostStorageID: storageID,
-            hostDirectory: hostDirectory,
-            documents: documents,
-            bundleURL: bundleURL
-        )
-        guard !wallpapers.isEmpty else { return nil }
-        let start = selectedIndex >= 0 ? selectedIndex % wallpapers.count : 0
-        let ordered = Array(wallpapers[start...]) + Array(wallpapers[..<start])
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                         kCGImageSourceThumbnailMaxPixelSize: pixels,
-                                         kCGImageSourceCreateThumbnailWithTransform: true,
-                                         kCGImageSourceShouldCacheImmediately: true]
-        for file in ordered {
-            if let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let mtime = Int64((values?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
-                let size = values?.fileSize ?? 0
-                return (file.path, "\(mtime):\(size)", image)
-            }
-        }
-        return nil
-    }
 }
 
 extension View {

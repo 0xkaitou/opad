@@ -30,7 +30,7 @@ struct OSDView: View {
         }
         .padding(.horizontal, OSDMetrics.padding)
         .frame(width: frame.width, height: frame.height)
-        .background(Color(theme.bg).opacity(OSDMetrics.backgroundAlpha))
+        .background(Color(theme.bg).opacity(OSDMetrics.backgroundAlpha), ignoresSafeAreaEdges: [])
         .overlay(Rectangle().strokeBorder(Color(theme.accent), lineWidth: OSDMetrics.borderWidth))
         .padding(.bottom, bounds.height - frame.maxY)
         .accessibilityElement(children: .ignore)

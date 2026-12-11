@@ -176,6 +176,7 @@ enum OmarchyMenuAction: Equatable {
     case openCalculator
     case openGUILauncher
     case openLocalLinux
+    case openCodex
     case openGameStream(GameStreamPreset)
     case openTUI(name: String, command: String, host: String?)
     /// R24k w-L5: a configured `guiApps` preset, by name.
@@ -208,6 +209,7 @@ enum OmarchyMenuAction: Equatable {
     case toggleFullscreen
     case toggleDoNotDisturb
     case captureActiveTile
+    case toggleScreenRecording
     case shareActiveTile
     case copyClipboardHistory
     case startScreensaver
@@ -299,6 +301,8 @@ struct OmarchyMenuContext {
     var followFocus: Bool
     var graveAsEscape: Bool = false
     var doNotDisturb: Bool = false
+    var screenRecording: Bool = false
+    var screenRecordingElapsed: String? = nil
     /// Layout of the current workspace and the layout new workspaces start in.
     var currentLayout: WorkspaceLayoutMode = .tiling
     var defaultLayout: WorkspaceLayoutMode = .tiling
@@ -365,6 +369,7 @@ enum OmarchyMenuCatalog {
         // 1. Apps
         var appsChildren: [OmarchyMenuItem] = [
             OmarchyMenuItem(id: "apps.terminal", icon: "󰆍", label: "Terminal", description: "SSH terminal tile", aliases: ["shell", "ssh"], action: .openTerminal),
+            OmarchyMenuItem(id: "apps.codex", icon: BarGlyph.g(0xF07B7), label: "Codex", description: "On-device AI coding agent", aliases: ["codex", "ai", "openai", "agent", "chat", "gpt"], action: .openCodex),
             OmarchyMenuItem(id: "apps.browser", icon: "󰖟", label: "Browser", description: "Web tile", aliases: ["web", "chrome", "safari"], action: .openBrowser(url: nil)),
             OmarchyMenuItem(id: "apps.browser-private", icon: "󰗹", label: "Private Browser", description: "Incognito: nothing kept", aliases: ["incognito", "private", "browser"], action: .openPrivateBrowser),
             OmarchyMenuItem(id: "apps.sketch", icon: "󰏫", label: "Sketch", description: "Apple Pencil canvas", aliases: ["pencil", "draw", "canvas"], action: .openSketch),
@@ -488,6 +493,7 @@ enum OmarchyMenuCatalog {
         var triggerChildren: [OmarchyMenuItem] = [
             OmarchyMenuItem(id: "trigger.toggle", icon: "󰔡", label: "Toggle", children: toggleChildren),
             OmarchyMenuItem(id: "trigger.capture", icon: "󰄀", label: "Capture", description: "Screenshot the focused window to a card", aliases: ["screenshot", "snap", "annotate"], action: .captureActiveTile),
+            OmarchyMenuItem(id: "trigger.record", icon: "󰻂", label: "Record Screen", description: context.screenRecording ? "Recording \(context.screenRecordingElapsed ?? "00:00") — tap to stop" : "Record OPad screen to MP4 (⌘⇧5)", aliases: ["record", "video", "mp4", "screen"], checked: context.screenRecording, action: .toggleScreenRecording),
             OmarchyMenuItem(id: "trigger.share", icon: "󰌹", label: "Share", description: "Share active tile content", action: .shareActiveTile),
             OmarchyMenuItem(id: "trigger.clipboard", icon: "󰅌", label: "Clipboard History", description: "Copy latest clipboard entry", aliases: ["paste", "copy"], action: .copyClipboardHistory),
             OmarchyMenuItem(id: "trigger.emoji", icon: "󰞅", label: "Emoji", aliases: ["emoticon"], action: .openPanel("Emojis"))

@@ -31,31 +31,47 @@ enum ControlRoute: String, CaseIterable, Sendable {
     case terminalInput = "/v1/terminal/input"
     case batch = "/v1/batch"
     case what = "/v1/what"
+    case fingerprint = "/v1/fingerprint"
+    case bgSessions = "/v1/bg/sessions"
+    case bgTiles = "/v1/bg/tiles"
+    case bgScreen = "/v1/bg/screen"
+    case bgOpen = "/v1/bg/open"
+    case bgBatch = "/v1/bg/batch"
+    case bgWeb = "/v1/bg/web"
+    case bgTerminalInput = "/v1/bg/terminal/input"
+    case bgContent = "/v1/bg/content"
+    case bgClip = "/v1/bg/clip"
+    case bgClean = "/v1/bg/clean"
+    case pencilDraw = "/v1/pencil/draw"
 
     static func find(_ path: String) -> ControlRoute? {
         let trimmed = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        if trimmed == "/v1/open" { return .tileOpen }
+        if trimmed == "/v1/close" { return .tileClose }
         return ControlRoute(rawValue: trimmed)
     }
 
     var access: ControlAccess {
         switch self {
-        case .state, .screen, .screenshot, .capabilities, .themes, .what: return .read
+        case .state, .screen, .screenshot, .capabilities, .themes, .what,
+             .fingerprint, .bgSessions, .bgTiles, .bgScreen: return .read
         default: return .drive
         }
     }
 
-    /// Method-aware access: `GET /v1/settings` is read-only; `POST /v1/settings` and unsupported methods need drive.
+    /// Method-aware access: `GET /v1/settings` and `GET /v1/bg/content` are read-only; mutations need drive.
     func access(for method: String) -> ControlAccess {
         guard methods.contains(method) else { return .drive }
-        if self == .settings { return method == "GET" ? .read : .drive }
+        if self == .settings || self == .bgContent { return method == "GET" ? .read : .drive }
         return access
     }
 
     var methods: Set<String> {
         switch self {
-        case .state, .screen, .status, .tileContent, .capabilities, .themes, .what: return ["GET"]
-        case .screenshot: return ["GET", "HEAD"]
-        case .settings: return ["GET", "POST"]
+        case .state, .screen, .status, .tileContent, .capabilities, .themes, .what,
+             .fingerprint, .bgSessions, .bgTiles: return ["GET"]
+        case .screenshot, .bgScreen: return ["GET", "HEAD"]
+        case .settings, .bgContent, .bgClip: return ["GET", "POST"]
         default: return ["POST"]
         }
     }
@@ -73,7 +89,7 @@ struct ControlReply: @unchecked Sendable {
 enum ControlAction: Equatable, Sendable {
     enum OpenKind: String, CaseIterable, Sendable {
         case browser, webapp, terminal, files, notes, calculator, viewer
-        case gameStream, localLinux, sketch, gameVibes, settings
+        case gameStream, localLinux, sketch, gameVibes, settings, codex
     }
     struct Open: Equatable, Sendable {
         var kind: OpenKind
@@ -85,25 +101,41 @@ enum ControlAction: Equatable, Sendable {
         var workspace: Int?
         var app: String? = nil
         var slug: String? = nil
+        var waitReadyMs: Int? = nil
+        var focus: Bool? = nil
     }
-    enum WebVerb: String, CaseIterable, Sendable { case navigate, back, forward, reload, click, fill, read, scroll, press, elements }
+    enum WebVerb: String, CaseIterable, Sendable { case navigate, back, forward, reload, click, fill, read, scroll, press, elements, wait }
     struct Web: Equatable, Sendable {
         var id: String?
         var verb: WebVerb
-        var url: String?
-        var selector: String?
-        var text: String?
-        var value: String?
+        var url: String? = nil
+        var selector: String? = nil
+        var text: String? = nil
+        var value: String? = nil
         var direction: ControlWebScrollDirection? = nil
         var pixels: Int? = nil
         var key: ControlWebPressKey? = nil
+        // P1.1 semantic targeting & ergonomics
+        var ref: Int? = nil
+        var name: String? = nil
+        var role: String? = nil
+        var clear: Bool = false
+        var enter: Bool = false
+        // P1.2 deterministic waits & read-after-write
+        var waitMs: Int? = nil
+        var returnElements: Bool = false
+        var returnRead: Bool = false
+        var waitLoad: Bool = false
+        var waitIdle: Bool = false
+        var settleMs: Int = 350
+        var timeoutMs: Int = 5000
     }
 
     case tileContent(id: String?)
     case workspace(Int)
     case open(Open)
     case focus(id: String)
-    case close(id: String?)
+    case close(id: String?, workspace: Int? = nil)
     case layout(id: String?, floating: Bool?, toggle: Bool)
     case web(Web)
     case configReload
@@ -119,7 +151,19 @@ enum ControlAction: Equatable, Sendable {
     case tileResize(id: String?, delta: Double)
     case terminalInput(ControlTerminalInput)
     case batch(ControlBatchRequest)
-    case what
+    case what(includeTiles: Bool = false, workspace: Int? = nil)
+    case fingerprint
+    case bgSessions
+    case bgTiles(session: String)
+    case bgOpen(session: String, Open)
+    case bgBatch(session: String, ControlBatchRequest)
+    case bgWeb(session: String, Web)
+    case bgTerminalInput(session: String, ControlTerminalInput)
+    case bgContent(session: String, id: String?)
+    case bgClipGet(session: String)
+    case bgClipSet(session: String, text: String)
+    case bgClean(session: String?, all: Bool)
+    case pencilDraw(PencilDrawRequest)
 
     struct Bad: Error, Equatable { var message: String }
 
@@ -131,10 +175,43 @@ enum ControlAction: Equatable, Sendable {
             return .success(.themes)
         }
         if route == .what {
-            return .success(.what)
+            let rawTiles = queryValue(query, "tiles")?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            let includeTiles = rawTiles == "1" || rawTiles == "true" || rawTiles == "yes"
+            var targetWS: Int? = nil
+            if let rawWS = queryValue(query, "workspace")?.trimmingCharacters(in: .whitespaces), !rawWS.isEmpty {
+                guard let n = Int(rawWS), (1...9).contains(n) else {
+                    return .failure(Bad(message: "workspace must be 1 to 9"))
+                }
+                targetWS = n
+            }
+            return .success(.what(includeTiles: includeTiles || targetWS != nil, workspace: targetWS))
         }
         if route == .settings && method == "GET" {
             return .success(.getSettings)
+        }
+        if route == .fingerprint {
+            return .success(.fingerprint)
+        }
+        if route == .bgSessions {
+            return .success(.bgSessions)
+        }
+        if route == .bgTiles {
+            guard let session = AgentSpacePolicy.normalizeSession(queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return .success(.bgTiles(session: session))
+        }
+        if route == .bgContent && method == "GET" {
+            guard let session = AgentSpacePolicy.normalizeSession(queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return .success(.bgContent(session: session, id: queryValue(query, "id")))
+        }
+        if route == .bgClip && method == "GET" {
+            guard let session = AgentSpacePolicy.normalizeSession(queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return .success(.bgClipGet(session: session))
         }
         let object: [String: Any]
         if body.isEmpty || body.allSatisfy({ $0 == 0x20 || $0 == 0x0a || $0 == 0x0d || $0 == 0x09 }) {
@@ -169,7 +246,8 @@ enum ControlAction: Equatable, Sendable {
                 "locallinux": .localLinux, "local-linux": .localLinux, "local_linux": .localLinux,
                 "sketch": .sketch, "pencil": .sketch,
                 "gamevibes": .gameVibes, "game-vibes": .gameVibes, "game_vibes": .gameVibes, "game": .gameVibes,
-                "settings": .settings
+                "settings": .settings,
+                "codex": .codex
             ]
             guard let kind = kinds[raw] else {
                 return .failure(Bad(message: "kind must be browser, webapp, terminal, files, notes, calc, viewer, gameStream, localLinux, sketch, gameVibes or settings"))
@@ -178,9 +256,19 @@ enum ControlAction: Equatable, Sendable {
             if kind == .gameStream, let app, !["steam", "heroic", "desktop", "test-pattern"].contains(app) {
                 return .failure(Bad(message: "app must be steam, heroic, desktop or test-pattern"))
             }
+            let waitReadyMs: Int?
+            if let rawWait = object["waitReadyMs"] {
+                guard let n = ControlJSONType.strictInt(rawWait), n >= 0 else {
+                    return .failure(Bad(message: "waitReadyMs must be a non-negative integer"))
+                }
+                waitReadyMs = min(10_000, max(0, n))
+            } else {
+                waitReadyMs = nil
+            }
             var open = Open(kind: kind, url: str("url"), isPrivate: bool("private") ?? false, name: str("name"),
                             host: str("host"), path: str("path"), workspace: int("workspace"),
-                            app: app, slug: str("slug") ?? (kind == .gameVibes ? str("name") : nil))
+                            app: app, slug: str("slug") ?? (kind == .gameVibes ? str("name") : nil),
+                            waitReadyMs: waitReadyMs, focus: object["focus"].flatMap(ControlJSONType.strictBool))
             if let w = open.workspace, !(1...9).contains(w) { return .failure(Bad(message: "workspace must be 1 to 9")) }
             if let url = open.url {
                 guard let checked = webURL(url) else { return .failure(Bad(message: "url must be http or https")) }
@@ -193,7 +281,22 @@ enum ControlAction: Equatable, Sendable {
             guard let id = str("id") else { return .failure(Bad(message: "id is required")) }
             return .success(.focus(id: id))
         case .tileClose:
-            return .success(.close(id: str("id")))
+            var targetWorkspace: Int? = nil
+            if let rawWS = object["workspace"], !(rawWS is NSNull) {
+                let wsVal: Int?
+                if let n = rawWS as? Int {
+                    wsVal = n
+                } else if let s = rawWS as? String, let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    wsVal = n
+                } else {
+                    wsVal = nil
+                }
+                guard let n = wsVal, (1...9).contains(n) else {
+                    return .failure(Bad(message: "workspace must be 1..9"))
+                }
+                targetWorkspace = n
+            }
+            return .success(.close(id: str("id"), workspace: targetWorkspace))
         case .tileLayout:
             let floating = bool("floating")
             let toggle = bool("toggleFloat") ?? bool("toggle") ?? false
@@ -238,9 +341,37 @@ enum ControlAction: Equatable, Sendable {
             return .success(.shellAction(parsed))
         case .web:
             guard let raw = str("action")?.lowercased() else { return .failure(Bad(message: "action is required")) }
-            guard let verb = WebVerb(rawValue: raw) else { return .failure(Bad(message: "action must be navigate, back, forward, reload, click, fill, read, scroll, press or elements")) }
+            guard let verb = WebVerb(rawValue: raw) else { return .failure(Bad(message: "action must be navigate, back, forward, reload, click, fill, read, scroll, press, elements or wait")) }
             var web = Web(id: str("id"), verb: verb, url: str("url"), selector: str("selector"),
                           text: object["text"] as? String, value: object["value"] as? String)
+            if let rawRef = object["ref"] {
+                guard let r = ControlJSONType.strictInt(rawRef), r >= 1, r <= 500 else {
+                    return .failure(Bad(message: "ref must be an integer between 1 and 500"))
+                }
+                web.ref = r
+            }
+            web.name = str("name")
+            web.role = str("role")?.lowercased()
+            if let rawClear = object["clear"] {
+                guard let b = ControlJSONType.strictBool(rawClear) else { return .failure(Bad(message: "clear must be a boolean")) }
+                web.clear = b
+            }
+            if let rawEnter = object["enter"] {
+                guard let b = ControlJSONType.strictBool(rawEnter) else { return .failure(Bad(message: "enter must be a boolean")) }
+                web.enter = b
+            }
+            if let rawWaitMs = object["waitMs"] {
+                guard let n = ControlJSONType.strictInt(rawWaitMs), n >= 0 else { return .failure(Bad(message: "waitMs must be a non-negative integer")) }
+                web.waitMs = min(5_000, max(0, n))
+            }
+            if let rawRetEl = object["returnElements"] {
+                guard let b = ControlJSONType.strictBool(rawRetEl) else { return .failure(Bad(message: "returnElements must be a boolean")) }
+                web.returnElements = b
+            }
+            if let rawRetRead = object["returnRead"] {
+                guard let b = ControlJSONType.strictBool(rawRetRead) else { return .failure(Bad(message: "returnRead must be a boolean")) }
+                web.returnRead = b
+            }
             switch verb {
             case .navigate:
                 guard let url = web.url else { return .failure(Bad(message: "url is required")) }
@@ -248,9 +379,13 @@ enum ControlAction: Equatable, Sendable {
                 web.url = checked
             case .click:
                 let text = web.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard web.selector != nil || !text.isEmpty else { return .failure(Bad(message: "selector or text is required")) }
+                guard web.ref != nil || web.selector != nil || web.name != nil || !text.isEmpty else {
+                    return .failure(Bad(message: "ref, selector, name or text is required"))
+                }
             case .fill:
-                guard web.selector != nil else { return .failure(Bad(message: "selector is required")) }
+                guard web.ref != nil || web.selector != nil || web.name != nil else {
+                    return .failure(Bad(message: "ref, selector or name is required"))
+                }
                 guard web.value != nil || web.text != nil else { return .failure(Bad(message: "value is required")) }
             case .scroll:
                 guard let rawDir = str("direction")?.lowercased(), let dir = ControlWebScrollDirection(rawValue: rawDir) else {
@@ -270,6 +405,27 @@ enum ControlAction: Equatable, Sendable {
                     return .failure(Bad(message: "key must be Enter, Escape, Tab, Space, ArrowUp or ArrowDown"))
                 }
                 web.key = key
+            case .wait:
+                if let rawLoad = object["load"] {
+                    guard let b = ControlJSONType.strictBool(rawLoad) else { return .failure(Bad(message: "load must be a boolean")) }
+                    web.waitLoad = b
+                }
+                if let rawIdle = object["idle"] {
+                    guard let b = ControlJSONType.strictBool(rawIdle) else { return .failure(Bad(message: "idle must be a boolean")) }
+                    web.waitIdle = b
+                }
+                if let rawSettle = object["settleMs"] {
+                    guard let n = ControlJSONType.strictInt(rawSettle) else { return .failure(Bad(message: "settleMs must be an integer")) }
+                    web.settleMs = min(5_000, max(50, n))
+                }
+                if let rawTimeout = object["timeoutMs"] {
+                    guard let n = ControlJSONType.strictInt(rawTimeout) else { return .failure(Bad(message: "timeoutMs must be an integer")) }
+                    web.timeoutMs = min(15_000, max(100, n))
+                }
+                let waitText = web.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard web.waitLoad || web.waitIdle || web.selector != nil || !waitText.isEmpty else {
+                    return .failure(Bad(message: "wait requires load, selector, text or idle"))
+                }
             case .back, .forward, .reload, .read, .elements: break
             }
             return .success(.web(web))
@@ -285,7 +441,63 @@ enum ControlAction: Equatable, Sendable {
             return BarWidgetRequest.parse(object).map { .barWidget($0) }
         case .notify:
             return NotifyRequest.parse(object).map { .notify($0) }
-        case .state, .screen, .screenshot, .status, .command, .tileContent, .capabilities, .themes, .what:
+        case .bgOpen:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return parse(.tileOpen, method: "POST", query: query, body: body).flatMap { inner in
+                guard case .open(let spec) = inner else { return .failure(Bad(message: "invalid open payload")) }
+                return .success(.bgOpen(session: session, spec))
+            }
+        case .bgBatch:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return ControlBatchRequest.parse(object, defaultSession: session).map { .bgBatch(session: session, $0) }
+        case .bgWeb:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return parse(.web, method: "POST", query: query, body: body).flatMap { inner in
+                guard case .web(let spec) = inner else { return .failure(Bad(message: "invalid web payload")) }
+                return .success(.bgWeb(session: session, spec))
+            }
+        case .bgTerminalInput:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return ControlTerminalInput.parse(object).map { .bgTerminalInput(session: session, $0) }
+        case .bgContent:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return .success(.bgContent(session: session, id: str("id") ?? queryValue(query, "id")))
+        case .bgClip:
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            guard let text = object["text"] as? String else {
+                return .failure(Bad(message: "text is required"))
+            }
+            return .success(.bgClipSet(session: session, text: String(text.prefix(128 * 1024))))
+        case .pencilDraw:
+            return PencilDrawRequest.parse(object).map { .pencilDraw($0) }
+        case .bgClean:
+            let all: Bool
+            if let rawAll = object["all"] {
+                guard let b = ControlJSONType.strictBool(rawAll) else { return .failure(Bad(message: "all must be a boolean")) }
+                all = b
+            } else {
+                all = false
+            }
+            if all {
+                return .success(.bgClean(session: nil, all: true))
+            }
+            guard let session = AgentSpacePolicy.normalizeSession(str("session") ?? queryValue(query, "session")) else {
+                return .failure(Bad(message: "session must match [a-z0-9_-]{1,24}"))
+            }
+            return .success(.bgClean(session: session, all: false))
+        case .state, .screen, .screenshot, .bgScreen, .status, .command, .tileContent, .capabilities, .themes, .what, .fingerprint, .bgSessions, .bgTiles:
             return .failure(Bad(message: "not an action"))
         }
     }
@@ -372,56 +584,146 @@ enum ControlWebScript {
         return String(text.dropFirst().dropLast())
     }
 
-    private static let find = """
-    function __opadFind(sel, text) {
+    private static let find = #"""
+    function __opadRoleOf(c) {
+      var explicit = (c.getAttribute && c.getAttribute('role') || '').trim().toLowerCase();
+      if (explicit) return explicit;
+      var tag = (c.tagName || '').toLowerCase();
+      if (tag === 'a') return 'link';
+      if (tag === 'button') return 'button';
+      if (tag === 'textarea') return 'textbox';
+      if (tag === 'select') return 'combobox';
+      if (tag === 'input') {
+        var t = (c.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+        if (t === 'checkbox') return 'checkbox';
+        if (t === 'radio') return 'radio';
+        if (t === 'search') return 'searchbox';
+        return 'textbox';
+      }
+      if (c.isContentEditable) return 'textbox';
+      return tag;
+    }
+    function __opadLabelOf(c) {
+      var tag = (c.tagName || '').toLowerCase();
+      var type = (c.getAttribute && c.getAttribute('type') || '').toLowerCase();
+      var aria = (c.getAttribute && c.getAttribute('aria-label')) || '';
+      var ph = (c.getAttribute && c.getAttribute('placeholder')) || '';
+      var title = (c.getAttribute && c.getAttribute('title')) || '';
+      var lbl = '';
+      if (c.id) {
+        try {
+          var forEl = document.querySelector('label[for="' + String(c.id).replace(/"/g, '\\"') + '"]');
+          if (forEl) lbl = forEl.innerText || '';
+        } catch (e) {}
+      }
+      if (!lbl && c.closest) {
+        var wrap = c.closest('label');
+        if (wrap) lbl = wrap.innerText || '';
+      }
+      if (tag === 'input') {
+        if (type === 'password') return String(aria || lbl || ph || title || '').trim();
+        if (type === 'submit' || type === 'button' || type === 'reset') return String(c.getAttribute('value') || aria || title || '').trim();
+        return String(aria || lbl || ph || title || c.getAttribute('name') || '').trim();
+      }
+      if (tag === 'textarea' || tag === 'select') {
+        return String(aria || lbl || ph || title || c.getAttribute('name') || '').trim();
+      }
+      return String(aria || c.innerText || title || ph || '').replace(/\s+/g, ' ').trim();
+    }
+    function __opadFind(ref, sel, nameOrText, role, fillableOnly) {
       var el = null;
+      if (ref !== null && ref !== undefined) {
+        try { el = document.querySelector('[data-opad-ref="' + String(ref) + '"]'); } catch (e) { el = null; }
+        if (el) return el;
+      }
       if (sel) { try { el = document.querySelector(sel); } catch (e) { el = null; } }
-      if (el || !text) return el;
-      var want = String(text).trim().toLowerCase();
+      if (el) return el;
+      var want = nameOrText ? String(nameOrText).trim().toLowerCase() : '';
       if (!want) return null;
-      var list = document.querySelectorAll('a,button,input[type=submit],input[type=button],input[type=reset],[role=button],[role=link],[role=tab],[role=menuitem],summary,label,[onclick]');
-      function label(c) { return String(c.innerText || c.value || c.getAttribute('aria-label') || c.getAttribute('title') || '').trim().toLowerCase(); }
-      function shown(c) { var r = c.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
-      for (var i = 0; i < list.length; i++) { if (shown(list[i]) && label(list[i]) === want) return list[i]; }
-      for (var j = 0; j < list.length; j++) { if (shown(list[j]) && label(list[j]).indexOf(want) >= 0) return list[j]; }
+      var wantRole = role ? String(role).trim().toLowerCase() : '';
+      var query = fillableOnly
+        ? 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]),textarea,select,[contenteditable="true"],[role=textbox],[role=searchbox],[role=combobox]'
+        : 'a,button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio],[role=textbox],[role=searchbox],[role=combobox],summary,label,[onclick],[contenteditable="true"]';
+      var list = document.querySelectorAll(query);
+      function shown(c) {
+        var r = c.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) return false;
+        var st = window.getComputedStyle ? window.getComputedStyle(c) : null;
+        return !st || (st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0');
+      }
+      function roleOK(c) {
+        if (!wantRole) return true;
+        var cr = __opadRoleOf(c);
+        if (cr === wantRole) return true;
+        if (wantRole === 'textbox' && (cr === 'searchbox' || cr === 'text')) return true;
+        return false;
+      }
+      for (var i = 0; i < list.length; i++) {
+        if (shown(list[i]) && roleOK(list[i]) && __opadLabelOf(list[i]).toLowerCase() === want) return list[i];
+      }
+      for (var j = 0; j < list.length; j++) {
+        if (shown(list[j]) && roleOK(list[j]) && __opadLabelOf(list[j]).toLowerCase().indexOf(want) >= 0) return list[j];
+      }
       return null;
     }
-    """
+    """#
 
-    /// Clicks the element `selector` names, or else the first shown control whose text is `text` (then contains it).
-    static func click(selector: String?, text: String?) -> String {
-        """
+    /// Clicks by semantic `ref` (`data-opad-ref`), CSS `selector`, or semantic `name`/`text` (with optional `role`).
+    static func click(ref: Int? = nil, selector: String?, name: String? = nil, role: String? = nil, text: String?, focusElement: Bool = true) -> String {
+        let refJS = ref.map(String.init) ?? "null"
+        return """
         (function(){ \(find)
-          var el = __opadFind(\(literal(selector)), \(literal(text ?? selector)));
+          var el = __opadFind(\(refJS), \(literal(selector)), \(literal(name ?? text ?? selector)), \(literal(role)), false);
           if (!el) return JSON.stringify({ok:false, error:'no element matches'});
           try { el.scrollIntoView({block:'center', inline:'center'}); } catch (e) {}
-          if (el.focus) el.focus();
+          if (\(focusElement ? "true" : "false") && el.focus) el.focus();
           el.click();
-          return JSON.stringify({ok:true, tag:el.tagName.toLowerCase()});
+          return JSON.stringify({ok:true, tag:el.tagName.toLowerCase(), role:__opadRoleOf(el), ref:el.getAttribute('data-opad-ref') ? Number(el.getAttribute('data-opad-ref')) : null});
         })()
         """
     }
 
-    /// Sets a field's value the way typing would (the native setter, so frameworks see it) and fires input and change.
-    static func fill(selector: String, value: String) -> String {
-        """
+    /// Sets a field's value via native setters + events, with optional `clear` and `enter` (Enter key + form submit).
+    static func fill(ref: Int? = nil, selector: String?, name: String? = nil, role: String? = nil, value: String, clear: Bool = false, enter: Bool = false, focusElement: Bool = true) -> String {
+        let refJS = ref.map(String.init) ?? "null"
+        return """
         (function(){ \(find)
-          var el = __opadFind(\(literal(selector)), null);
+          var el = __opadFind(\(refJS), \(literal(selector)), \(literal(name)), \(literal(role)), true);
           if (!el) return JSON.stringify({ok:false, error:'no element matches'});
           var v = \(literal(value));
-          if (el.focus) el.focus();
-          if (el.isContentEditable) { el.textContent = v; }
-          else {
+          var doClear = \(clear ? "true" : "false");
+          var doEnter = \(enter ? "true" : "false");
+          try { el.scrollIntoView({block:'center', inline:'center'}); } catch (e) {}
+          if (\(focusElement ? "true" : "false") && el.focus) el.focus();
+          function setVal(val) {
+            if (el.isContentEditable) { el.textContent = val; return true; }
             var proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
               : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
               : el instanceof HTMLInputElement ? HTMLInputElement.prototype : null;
-            if (!proto) return JSON.stringify({ok:false, error:'not a field'});
+            if (!proto) return false;
             var d = Object.getOwnPropertyDescriptor(proto, 'value');
-            if (d && d.set) d.set.call(el, v); else el.value = v;
+            if (d && d.set) d.set.call(el, val); else el.value = val;
+            return true;
           }
+          if (doClear) {
+            if (!setVal('')) return JSON.stringify({ok:false, error:'not a field'});
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+          }
+          if (!setVal(v)) return JSON.stringify({ok:false, error:'not a field'});
           el.dispatchEvent(new Event('input', {bubbles:true}));
           el.dispatchEvent(new Event('change', {bubbles:true}));
-          return JSON.stringify({ok:true, tag:el.tagName.toLowerCase()});
+          if (doEnter) {
+            var init = {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true};
+            var notCancelled = el.dispatchEvent(new KeyboardEvent('keydown', init));
+            el.dispatchEvent(new KeyboardEvent('keypress', init));
+            if (notCancelled && el.form) {
+              if (el.form.requestSubmit) { try { el.form.requestSubmit(); } catch (e) {} }
+              else { try { el.form.submit(); } catch (e) {} }
+            }
+            el.dispatchEvent(new KeyboardEvent('keyup', init));
+          }
+          return JSON.stringify({ok:true, tag:el.tagName.toLowerCase(), role:__opadRoleOf(el), ref:el.getAttribute('data-opad-ref') ? Number(el.getAttribute('data-opad-ref')) : null});
         })()
         """
     }
@@ -478,6 +780,11 @@ enum ControlWebScript {
     (function(){
       var selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]';
       var nodes = document.querySelectorAll(selector);
+      var vv = window.visualViewport;
+      var vw = (vv && vv.width > 0) ? vv.width : (window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0);
+      var vh = (vv && vv.height > 0) ? vv.height : (window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0);
+      var vx = (vv && typeof vv.offsetLeft === 'number') ? vv.offsetLeft : 0;
+      var vy = (vv && typeof vv.offsetTop === 'number') ? vv.offsetTop : 0;
       var out = [];
       function esc(s) {
         if (window.CSS && CSS.escape) return CSS.escape(s);
@@ -519,39 +826,140 @@ enum ControlWebScript {
         var el = nodes[i];
         var r = el.getBoundingClientRect();
         if (!r || r.width <= 0 || r.height <= 0) continue;
+        if (vw > 0 && vh > 0) {
+          if (r.bottom <= vy || r.top >= vy + vh || r.right <= vx || r.left >= vx + vw) continue;
+        }
         var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
         if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) continue;
         var tag = (el.tagName || '').toLowerCase();
         var type = (el.getAttribute('type') || '').toLowerCase();
         if (tag === 'input' && type === 'hidden') continue;
-        var role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : (tag === 'input' ? (type || 'text') : tag));
+        var explicitRole = (el.getAttribute('role') || '').trim().toLowerCase();
+        var role = explicitRole || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'textarea' ? 'textbox' : tag === 'select' ? 'combobox' : (tag === 'input' ? (type === 'submit' || type === 'button' || type === 'reset' ? 'button' : (type || 'textbox')) : tag));
         var text = '';
+        var aria = String(el.getAttribute('aria-label') || '').trim();
+        var titleAttr = String(el.getAttribute('title') || '').trim();
+        var placeholder = String(el.getAttribute('placeholder') || '').trim();
+        var associatedLabel = '';
+        if (el.id) {
+          try {
+            var lbl = document.querySelector('label[for="' + attrEsc(el.id) + '"]');
+            if (lbl) associatedLabel = String(lbl.innerText || '').replace(/\s+/g, ' ').trim();
+          } catch (e) {}
+        }
         if (tag === 'input') {
           if (type === 'password') {
             text = '';
           } else if (type === 'submit' || type === 'button' || type === 'reset') {
-            text = String(el.getAttribute('value') || el.getAttribute('aria-label') || '').trim();
+            text = String(el.getAttribute('value') || aria || titleAttr || '').trim();
           } else {
-            text = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+            text = String(aria || associatedLabel || titleAttr || '').trim();
           }
         } else if (tag === 'textarea' || tag === 'select') {
-          text = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+          text = String(aria || associatedLabel || titleAttr || '').trim();
         } else {
-          text = String(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+          text = String(el.innerText || aria || titleAttr || '').replace(/\s+/g, ' ').trim();
         }
-        var placeholder = String(el.getAttribute('placeholder') || '').trim();
+        var ref = out.length + 1;
+        try { el.setAttribute('data-opad-ref', String(ref)); } catch (e) {}
+        var label = String(text || placeholder || aria || associatedLabel || titleAttr || '').slice(0, 120);
+        var bx = Math.round(r.left), by = Math.round(r.top), bw = Math.round(r.width), bh = Math.round(r.height);
         out.push({
+          ref: ref,
           index: out.length,
           tag: tag,
           role: role,
+          label: label,
           text: text.slice(0, 120),
           placeholder: placeholder.slice(0, 120),
+          box: [bx, by, bw, bh],
+          cx: Math.round(bx + bw / 2),
+          cy: Math.round(by + bh / 2),
           selector: uniqueSel(el)
         });
       }
-      return JSON.stringify({ok: true, title: document.title || '', elements: out});
+      return JSON.stringify({ok: true, title: document.title || '', viewportW: vw, viewportH: vh, viewportOffsetX: vx, viewportOffsetY: vy, elements: out});
     })()
     """#
+
+    /// Async JS function body for `WKWebView.callAsyncJavaScript` implementing deterministic in-page waits
+    /// (`selector`, `text`, or `idle` MutationObserver quiet for `settleMs`, capped at `timeoutMs`).
+    static func waitAsyncBody(selector: String?, text: String?, idle: Bool, settleMs: Int, timeoutMs: Int) -> String {
+        let clampedSettle = min(5_000, max(50, settleMs))
+        let clampedTimeout = min(15_000, max(100, timeoutMs))
+        return """
+        return await new Promise(function(resolve) {
+          var sel = \(literal(selector));
+          var wantText = \(literal(text));
+          var wantIdle = \(idle ? "true" : "false");
+          var settleMs = \(clampedSettle);
+          var timeoutMs = \(clampedTimeout);
+          var start = Date.now();
+          var done = false;
+          var obs = null;
+          var settleTimer = null;
+          var hardTimer = null;
+
+          function finish(matched, reason) {
+            if (done) return;
+            done = true;
+            if (obs) { try { obs.disconnect(); } catch (e) {} }
+            if (settleTimer) clearTimeout(settleTimer);
+            if (hardTimer) clearTimeout(hardTimer);
+            resolve(JSON.stringify({ok: matched, matched: matched, reason: reason, elapsedMs: Date.now() - start, readyState: document.readyState || ''}));
+          }
+
+          function checkCondition() {
+            if (sel) {
+              try {
+                var el = document.querySelector(sel);
+                if (!el) return false;
+                var r = el.getBoundingClientRect();
+                if (!r || r.width <= 0 || r.height <= 0) return false;
+              } catch (e) { return false; }
+            }
+            if (wantText) {
+              var body = document.body ? String(document.body.innerText || '') : '';
+              if (body.toLowerCase().indexOf(String(wantText).toLowerCase()) < 0) return false;
+            }
+            return true;
+          }
+
+          function scheduleIdle() {
+            if (settleTimer) clearTimeout(settleTimer);
+            settleTimer = setTimeout(function() {
+              if (checkCondition()) finish(true, wantIdle ? 'idle' : 'matched');
+            }, settleMs);
+          }
+
+          hardTimer = setTimeout(function() {
+            finish(false, 'timeout');
+          }, timeoutMs);
+
+          if (!wantIdle && checkCondition()) {
+            finish(true, 'immediate');
+            return;
+          }
+
+          var root = document.documentElement || document.body || document;
+          if (typeof MutationObserver !== 'undefined' && root) {
+            obs = new MutationObserver(function() {
+              if (!wantIdle) {
+                if (checkCondition()) finish(true, 'matched');
+              } else {
+                scheduleIdle();
+              }
+            });
+            try {
+              obs.observe(root, {childList: true, subtree: true, attributes: true, characterData: true});
+            } catch (e) {}
+          }
+          if (wantIdle) {
+            scheduleIdle();
+          }
+        });
+        """
+    }
 
     /// The result object of one of these scripts, or nil.
     static func decode(_ value: Any?) -> [String: Any]? {

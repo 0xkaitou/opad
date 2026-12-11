@@ -386,8 +386,37 @@ struct PencilSurface: UIViewRepresentable {
         var currentTool: Int?
         var currentInk: UIColor?
         var currentStyle: UIUserInterfaceStyle?
+        var suppressingSave = false
+        weak var canvas: PKCanvasView?
+        private var reloadObserver: NSObjectProtocol?
         init(_ parent: PencilSurface) { self.parent = parent }
+        deinit {
+            if let reloadObserver {
+                NotificationCenter.default.removeObserver(reloadObserver)
+            }
+        }
+        func installReloadObserver(for view: PKCanvasView) {
+            canvas = view
+            guard reloadObserver == nil else { return }
+            reloadObserver = NotificationCenter.default.addObserver(
+                forName: PencilDrawRequest.reloadNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self, let canvas = self.canvas else { return }
+                let matchesID = (note.object as? UUID).map { $0.uuidString + ".drawing" == self.parent.file.lastPathComponent } ?? false
+                let matchesURL = (note.object as? URL) == self.parent.file
+                guard matchesID || matchesURL else { return }
+                guard FileManager.default.fileExists(atPath: self.parent.file.path),
+                      let data = try? Data(contentsOf: self.parent.file),
+                      let reloaded = try? PKDrawing(data: data) else { return }
+                self.suppressingSave = true
+                canvas.drawing = reloaded
+                self.suppressingSave = false
+            }
+        }
         func canvasViewDrawingDidChange(_ view: PKCanvasView) {
+            guard !suppressingSave else { return }
             do { try view.drawing.dataRepresentation().write(to: parent.file, options: [.atomic, .completeFileProtection]) }
             catch { parent.report("Could not save sketch") }
         }
@@ -410,6 +439,7 @@ struct PencilSurface: UIViewRepresentable {
             catch { DispatchQueue.main.async { report("Could not open sketch") } }
         }
         view.delegate = context.coordinator
+        context.coordinator.installReloadObserver(for: view)
         let interaction = UIPencilInteraction()
         interaction.delegate = context.coordinator
         view.addInteraction(interaction)
@@ -650,6 +680,27 @@ final class TileWebView: WKWebView {
     /// The content mode the current page was navigated with; a width change across 768 pt reloads it in the other.
     var layoutMode: WebLayoutPolicy.Mode?
     private var modeReload: DispatchWorkItem?
+    private var zoomRenderWork: DispatchWorkItem?
+    private var surfaceProbeWork: DispatchWorkItem?
+    /// Coalescing delay for layout-driven `BrowserZoom.render` so live drags never spam JS IPC.
+    static var zoomRenderDebounce: TimeInterval = 0.06
+    /// Last zoom level applied via `BrowserZoom.render`; lets 100% responsive pages skip redundant resize JS.
+    var appliedZoom: CGFloat = 1
+    /// `false` once a finished page is verified to have no fixed numeric `width=N` viewport meta.
+    var pageHasFixedViewportWidth: Bool? = nil
+    /// Real painted CSS background of the loaded page (synced into `underPageBackgroundColor` to prevent gray flashes).
+    private(set) var syncedPageBackgroundColor: UIColor? = nil
+    /// Number of layout-driven `BrowserZoom.render` calls actually dispatched (exposed for tests).
+    private(set) var layoutZoomRenderCount = 0
+    /// Number of distinct width changes observed in `layoutSubviews()` (exposed for tests).
+    private(set) var layoutWidthChangeCount = 0
+    /// Widths observed in `layoutSubviews()` whenever width changed by > 0.5 pt (exposed for tests).
+    private(set) var layoutWidthHistory: [CGFloat] = []
+    func resetLayoutMetrics() {
+        layoutWidthChangeCount = 0
+        layoutWidthHistory.removeAll()
+        layoutZoomRenderCount = 0
+    }
     /// Where a mode reload left the page; didFinish scrolls back there.
     var pendingScrollRestore: (x: Double, y: Double)?
 
@@ -825,12 +876,84 @@ final class TileWebView: WKWebView {
         super.layoutSubviews()
         guard bounds.width > 0, abs(bounds.width - zoomedWidth) > 0.5 else { return }
         zoomedWidth = bounds.width
+        layoutWidthChangeCount += 1
+        layoutWidthHistory.append(bounds.width)
         let ua = WebLayoutPolicy.userAgent(for: WebLayoutPolicy.mode(forWidth: bounds.width, host: url?.host))
         if customUserAgent != ua { customUserAgent = ua }
         guard url != nil else { return }
-        // Every width change refits the page (a fixed width=N page shrinks to the tile even at 100%).
-        BrowserZoom.render(BrowserZoom.stored(for: url), in: self)
+        // Coalesce viewport refit so rapid divider/float drags issue ONE JS pass instead of 60-120/sec.
+        scheduleZoomRender()
         if WebLayoutPolicy.needsReload(laidOutAs: layoutMode, nowWidth: bounds.width, host: url?.host), !isCapturing { scheduleModeReload() }
+    }
+
+    private func scheduleZoomRender() {
+        zoomRenderWork?.cancel()
+        let stored = BrowserZoom.stored(for: url)
+        guard WebPageSurfaceProbe.needsZoomRenderOnResize(
+            storedZoom: stored,
+            appliedZoom: appliedZoom,
+            pageHasFixedViewportWidth: pageHasFixedViewportWidth
+        ) else {
+            zoomRenderWork = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.url != nil, self.bounds.width > 0 else { return }
+            let currentZoom = BrowserZoom.stored(for: self.url)
+            guard WebPageSurfaceProbe.needsZoomRenderOnResize(
+                storedZoom: currentZoom,
+                appliedZoom: self.appliedZoom,
+                pageHasFixedViewportWidth: self.pageHasFixedViewportWidth
+            ) else { return }
+            self.layoutZoomRenderCount += 1
+            BrowserZoom.render(currentZoom, in: self)
+        }
+        zoomRenderWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.zoomRenderDebounce, execute: work)
+    }
+
+    func applySyncedBackdropColor(_ color: UIColor?, fallback: UIColor) {
+        syncedPageBackgroundColor = color
+        let effective = color ?? fallback
+        backgroundColor = effective
+        scrollView.backgroundColor = effective
+        underPageBackgroundColor = effective
+        superview?.backgroundColor = effective
+    }
+
+    func schedulePostHydrationSurfaceProbe(fallback: UIColor) {
+        surfaceProbeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.probeSurfaceMetadata(fallback: fallback)
+        }
+        surfaceProbeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    func probeSurfaceMetadata(fallback: UIColor) {
+        evaluateJavaScript(WebPageSurfaceProbe.script, in: nil, in: WebConsole.world) { [weak self] result in
+            guard let self, let dict = try? result.get() as? [String: Any] else { return }
+            if let fixed = dict["fixedWidth"] as? Bool {
+                self.pageHasFixedViewportWidth = fixed
+            }
+            if let rgba = WebPageSurfaceProbe.parseCSSColor(dict["bg"] as? String) {
+                let color = UIColor(red: rgba.r, green: rgba.g, blue: rgba.b, alpha: rgba.a)
+                self.applySyncedBackdropColor(color, fallback: fallback)
+            } else if let themeColor = self.themeColor {
+                self.applySyncedBackdropColor(themeColor, fallback: fallback)
+            } else {
+                self.applySyncedBackdropColor(nil, fallback: fallback)
+            }
+        }
+    }
+
+    func cancelPendingLayoutWork() {
+        zoomRenderWork?.cancel()
+        zoomRenderWork = nil
+        modeReload?.cancel()
+        modeReload = nil
+        surfaceProbeWork?.cancel()
+        surfaceProbeWork = nil
     }
     /// The page holds the microphone or camera (a call): a breakpoint reload would drop it, so the page keeps the
     /// layout it was loaded with until the capture ends and the width changes again.
@@ -856,7 +979,12 @@ final class TileWebView: WKWebView {
         modeReload = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        zoomRenderWork?.cancel()
+        modeReload?.cancel()
+        surfaceProbeWork?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
     // WebKit asks the enclosing WKWebView for its form accessory and assistant
     // item. Keep the normal date/select/input controls available on a detached iPad.
     override var inputAccessoryView: UIView? { keyboardAttached ? nil : super.inputAccessoryView }
@@ -1744,6 +1872,7 @@ struct BrowserTile: UIViewRepresentable {
     /// A throwaway store (nothing kept after the tile closes). Every other Web tile shares the persistent default
     /// store, so one sign-in covers all tiles and survives relaunches (`WebDataStorePolicy`).
     var ephemeral: Bool = false
+    var dataStoreIdentifier: UUID? = nil
     var palette: Theme
     var focus: () -> Void
     var newTile: (String) -> Void
@@ -2105,6 +2234,7 @@ struct BrowserTile: UIViewRepresentable {
                 tile.pendingScrollRestore = nil
                 tile.reloadSpot = nil
             }
+            (web as? TileWebView)?.pageHasFixedViewportWidth = nil
             let zoom = BrowserZoom.stored(for: web.url)
             BrowserZoom.render(zoom, in: web)
             // The zoom changes the viewport while the new page commits; without this a typed address can open mid-page.
@@ -2219,7 +2349,13 @@ struct BrowserTile: UIViewRepresentable {
         }
         private var pendingFragmentScroll = false
         func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
-            BrowserZoom.render(BrowserZoom.stored(for: web.url), in: web)
+            let storedZoom = BrowserZoom.stored(for: web.url)
+            BrowserZoom.render(storedZoom, in: web)
+            if let tile = web as? TileWebView {
+                let fallbackBG = parent.palette.bg
+                tile.probeSurfaceMetadata(fallback: fallbackBG)
+                tile.schedulePostHydrationSurfaceProbe(fallback: fallbackBG)
+            }
             (web as? TileWebView)?.reloadSpot = nil
             if let tile = web as? TileWebView, let scroll = tile.pendingScrollRestore {
                 tile.pendingScrollRestore = nil
@@ -2304,9 +2440,17 @@ struct BrowserTile: UIViewRepresentable {
                                                              name: WebFilePicker.handlerName)
         installScripts(on: config.userContentController)
         context.coordinator.scriptsKey = ShieldsSettings.scriptKey()
-        switch WebDataStorePolicy.store(ephemeral: ephemeral) {
-        case .shared: config.websiteDataStore = .default()
-        case .ephemeral: config.websiteDataStore = .nonPersistent()
+        if let storeID = dataStoreIdentifier {
+            if #available(iOS 17.0, *) {
+                config.websiteDataStore = WKWebsiteDataStore(forIdentifier: storeID)
+            } else {
+                config.websiteDataStore = .nonPersistent()
+            }
+        } else {
+            switch WebDataStorePolicy.store(ephemeral: ephemeral) {
+            case .shared: config.websiteDataStore = .default()
+            case .ephemeral: config.websiteDataStore = .nonPersistent()
+            }
         }
         let web = TileWebView(frame:.zero,configuration: config)
         let container = BrowserContainerView(webView: web)
@@ -2337,7 +2481,7 @@ struct BrowserTile: UIViewRepresentable {
         // WebKit's own swipe would fight the shell: plain two fingers switch workspaces. Back/Forward is Cmd + two
         // fingers on the trackpad, a one-finger pull from the tile's edge on the touchscreen, or Cmd+[ / Cmd+].
         web.allowsBackForwardNavigationGestures = false
-        web.isOpaque = false
+        web.isOpaque = true
         applySurface(to: web)
         container.applyTheme(palette)
         context.coordinator.themeID = palette.id
@@ -2360,8 +2504,15 @@ struct BrowserTile: UIViewRepresentable {
         return container
     }
     static func dismantleUIView(_ container: BrowserContainerView, coordinator: Coordinator) {
-        container.webView.micTile = nil
-        for overlay in container.popupOverlays { overlay.webView.micTile = nil }
+        let views = [container.webView] + container.popupOverlays.map(\.webView)
+        for web in views {
+            web.cancelPendingLayoutWork()
+            web.micTile = nil
+            web.stopLoading()
+            web.pauseAllMediaPlayback()
+            web.navigationDelegate = nil
+            web.uiDelegate = nil
+        }
     }
     func updateUIView(_ container: BrowserContainerView, context: Context) {
         let view = container.webView
@@ -2383,10 +2534,12 @@ struct BrowserTile: UIViewRepresentable {
     /// The start page is loaded with no base URL, so WebKit reports it as about:blank (or no URL before the first load).
     static func showsStartPage(_ url: URL?) -> Bool { url == nil || url?.absoluteString == "about:blank" }
     private func applySurface(to web: WKWebView) {
-        web.backgroundColor = palette.bg
+        let effective = (web as? TileWebView)?.syncedPageBackgroundColor ?? palette.bg
+        web.backgroundColor = effective
         web.scrollView.panGestureRecognizer.allowedScrollTypesMask = [.continuous, .discrete]
-        web.scrollView.backgroundColor = palette.bg
-        web.underPageBackgroundColor = palette.bg
+        web.scrollView.backgroundColor = effective
+        web.underPageBackgroundColor = effective
+        web.superview?.backgroundColor = effective
         web.overrideUserInterfaceStyle = palette.isLight ? .light : .dark
     }
     private var consoleToken: String { "__opad_" + String(surfaces.console.hashValue, radix: 36).replacingOccurrences(of: "-", with: "n") }

@@ -71,8 +71,8 @@ import WebKit
         let notes = await drive(wm, .open(.init(kind: .notes, workspace: 3)))
         let notesID = try id(notes)
         XCTAssertEqual(notes["workspace"] as? Int, 3)
-        XCTAssertEqual(wm.desk.active, 2, "open with a workspace goes there first")
-        XCTAssertEqual(wm.currentTile?.id, notesID)
+        XCTAssertEqual(wm.desk.active, 0, "open with a background workspace inserts silently without stealing active workspace")
+        XCTAssertEqual(notes["silent"] as? Bool, true)
 
         let ws = await drive(wm, .workspace(1))
         XCTAssertEqual(ws["workspace"] as? Int, 1)

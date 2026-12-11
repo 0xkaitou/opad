@@ -7,7 +7,6 @@ struct ShellView: View {
     @ObservedObject private var screensaver: ScreensaverController
     /// Observed directly: `wm.lock` is a nested object, so the lock view must re-render on the controller's own changes.
     @ObservedObject private var lock: LockController
-    @ObservedObject private var dictation: VoiceDictationController
     @State private var dragStarts: [UUID:Double] = [:]
     @State private var compactMode: CompactLayout.Mode = .monocle
     @State private var optionDrag: OptionDrag?
@@ -28,7 +27,6 @@ struct ShellView: View {
         self.drawsBackground = drawsBackground
         _screensaver = ObservedObject(wrappedValue: wm.screensaver)
         _lock = ObservedObject(wrappedValue: wm.lock)
-        _dictation = ObservedObject(wrappedValue: wm.dictation)
         _webFilePicker = ObservedObject(wrappedValue: wm.webFilePicker)
     }
     var body: some View {
@@ -60,6 +58,9 @@ struct ShellView: View {
             let owners = Dictionary(wm.desk.spaces.enumerated().flatMap { index, space in (space.root?.tiles ?? []).map { ($0.id, index) } },
                                     uniquingKeysWith: { first, _ in first })
             ZStack(alignment:.top) {
+                if !wm.desk.agentSpaces.isEmpty {
+                    AgentSpacesStage(wm: wm)
+                }
                 Color(theme.bg).ignoresSafeArea().opacity(drawsBackground ? 1 : 0)
                 StockWallpaper(theme:theme, documents:wm.documents, animated: true)
                     .frame(width:geometry.size.width,height:geometry.size.height)
@@ -118,9 +119,19 @@ struct ShellView: View {
                                 }
                             }
                             .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
+                            .transaction(value: place.frame) { tx in
+                                if !WebLayoutPolicy.animatesFrameResize(for: place.tile.kind) {
+                                    tx.disablesAnimations = true
+                                    tx.animation = nil
+                                }
+                            }
                             .stockWindow(visible: chromeVisible && (!place.scratch || place.visible), anchor: UnitPoint(x: anchor.x, y: anchor.y))
-                            .animation(motionEnabled && !wm.dividerDragging ? StockMotion.windows : nil, value: place.frame)
-                            .offset(x: slides && !place.scratch ? WorkspaceSlide.offset(space: place.space, active: wm.desk.active, width: bounds.width) + wm.workspaceDrag : 0)
+                            .animation(motionEnabled && !wm.dividerDragging && WebLayoutPolicy.animatesFrameResize(for: place.tile.kind) ? StockMotion.windows : nil, value: place.frame)
+                            .modifier(WorkspaceDragOffsetModifier(
+                                transients: wm.transients,
+                                enabled: slides && !place.scratch,
+                                baseOffset: slides && !place.scratch ? WorkspaceSlide.offset(space: place.space, active: wm.desk.active, width: bounds.width) : 0
+                            ))
                             .animation(slides ? StockMotion.workspaceSlide : nil, value: wm.desk.active)
                             .opacity(place.scratch || place.visible || (slides && !place.hidden) ? 1 : 0)
                             .transition(StockWindowTransition(anchor: UnitPoint(x: anchor.x, y: anchor.y)))
@@ -178,16 +189,12 @@ struct ShellView: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if dictation.state.isActive {
-                        DictationOverlayBar(theme: theme, transcript: dictation.state.partialTranscript, starting: dictation.state.phase == .requestingPermission) {
-                            wm.dictation.stopAndCommit()
-                        }
-                        .frame(maxWidth: min(geometry.size.width - 24, 520))
-                        .padding(.bottom, ShellGeometry.outerGap)
-                        .transition(.opacity)
-                    }
+                    ShellDictationOverlay(
+                        dictation: wm.dictation,
+                        theme: theme,
+                        maxWidth: min(geometry.size.width - 24, 520)
+                    )
                 }
-                .animation(dictation.state.isActive ? StockMotion.fadeIn : StockMotion.fadeOut, value: dictation.state.isActive)
                 .overlay(alignment: .topTrailing) {
                     let barOnTop = !isFullscreen && !wm.barHidden && (isCompact || wm.barPosition == .top)
                     NotificationStackView(controller: wm.notifications, theme: theme,
@@ -205,15 +212,14 @@ struct ShellView: View {
                         .padding(.bottom, ShellGeometry.outerGap + 8)
                 }
                 .overlay(alignment: .bottom) {
-                    if let content = wm.osd.content {
-                        OSDView(content: content, theme: theme, bounds: geometry.size)
-                            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { wm.captureOverlayFrames[.osd] = $0 }
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                            .opacity(wm.hiddenForShot.contains(.osd) ? 0 : 1)
-                    }
+                    ShellOSDOverlay(
+                        transients: wm.transients,
+                        theme: theme,
+                        bounds: geometry.size,
+                        hidden: wm.hiddenForShot.contains(.osd),
+                        onFrame: { wm.captureOverlayFrames[.osd] = $0 }
+                    )
                 }
-                .animation(wm.osd.content == nil ? StockMotion.fadeOut : StockMotion.fadeIn, value: wm.osd.content)
                 .onChange(of: wm.desk.active) {
                     if !keyboard.attached && keyboard.softKeyboardRequested {
                         keyboard.dismissSoftKeyboard()
@@ -234,6 +240,7 @@ struct ShellView: View {
                         .accessibilityHidden(lock.isLocked)
                 }
                 WaybarTooltipOverlay(wm: wm).accessibilityHidden(lock.isLocked)
+                AgentBgPeekOverlay(wm: wm).accessibilityHidden(lock.isLocked).zIndex(46)
                 WaybarContextBarOverlay(wm: wm).accessibilityHidden(lock.isLocked)
                 WorkspacePreviewOverlay(wm: wm, hover: wm.workspaceHover, snapshots: wm.workspaceSnapshots, size: geometry.size)
                     .accessibilityHidden(lock.isLocked)
@@ -661,6 +668,8 @@ struct Waybar: View {
     @ViewBuilder private func zone(_ layout: BarZoneLayout, _ zone: BarZone, slotIds: [Int]) -> some View {
         let modules = layout[zone]
         // The Agents pill leads the right zone unless `bar.layout` places `omarchy.agents` itself.
+        if zone == .right { ScreenRecordingBarPill(recorder: wm.screenRecorder, theme: t) { wm.run(ScreenRecorderPolicy.actionName) } }
+        if zone == .right { AgentBgPill(wm: wm, theme: t) }
         if zone == .right && !layout.all.contains(.agents) { AgentsPill(wm: wm, usage: wm.agentUsage) }
         ForEach(Array(modules.enumerated()), id: \.offset) { _, module in self.module(module, slotIds: slotIds) }
         let placed = layout.placedWidgetNames
@@ -830,13 +839,17 @@ struct Waybar: View {
     @ViewBuilder private var clock: some View {
         let format = clockFormat
         TimelineView(.periodic(from:Date(timeIntervalSince1970:0),by:ClockFormat.needsSeconds(format) ? 1 : 60)) { time in
-            Text(wm.notice.isEmpty ? ClockFormat.string(format, from:time.date) : wm.notice)
-                .lineLimit(1).foregroundStyle(Color(wm.notice.isEmpty ? t.fg : t.warn))
-                .fixedSize().frame(minHeight:ShellGeometry.waybarHeight).contentShape(Rectangle())
-                .onTapGesture { wm.run(BarPanelKind.calendar.rawValue) }
-                .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { wm.barIconFrames[BarPanelKind.calendar.rawValue] = $0 }
-                .barSecondaryClick { clockFormat = ClockFormat.next(after: clockFormat) }
-                .accessibilityLabel("Clock").accessibilityAddTraits(.isButton).accessibilityIdentifier("waybar-clock")
+            WaybarClockLabel(
+                transients: wm.transients,
+                clockText: ClockFormat.string(format, from: time.date),
+                fg: t.fg,
+                warn: t.warn
+            )
+            .fixedSize().frame(minHeight:ShellGeometry.waybarHeight).contentShape(Rectangle())
+            .onTapGesture { wm.run(BarPanelKind.calendar.rawValue) }
+            .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { wm.barIconFrames[BarPanelKind.calendar.rawValue] = $0 }
+            .barSecondaryClick { clockFormat = ClockFormat.next(after: clockFormat) }
+            .accessibilityLabel("Clock").accessibilityAddTraits(.isButton).accessibilityIdentifier("waybar-clock")
         }
     }
     /// The label format, cycled by secondary click and kept (upstream stores it in shell.json).
@@ -898,14 +911,13 @@ struct Waybar: View {
     /// Everything OPad adds beyond stock lives in the chevron drawer, so the bar is stock Omarchy at rest and nothing is removed.
     @ViewBuilder private func drawer(excluding placed: Set<String>) -> some View {
         HStack(spacing:6) {
-            Button { if wm.currentTile != nil { wm.toggleContextBar() } else { wm.run("Command palette") } } label: {
-                HStack(spacing:4) {
-                    BarIcon(glyph: BarGlyph.tileActions, color: t.fgMuted)
-                    focusedContext.lineLimit(1).frame(maxWidth:150)
-                }.frame(height:ShellGeometry.waybarHeight).contentShape(Rectangle())
-            }
-            
-            .accessibilityLabel("Tile actions").accessibilityIdentifier("waybar-tile-actions").accessibilityValue(contextDescription)
+            WaybarTileActionsButton(
+                transients: wm.transients,
+                theme: t,
+                tile: wm.currentTile,
+                context: wm.currentTile.map { wm.context(for: $0) },
+                action: { if wm.currentTile != nil { wm.toggleContextBar() } else { wm.run("Command palette") } }
+            )
             if wm.config.clipboardSync?.isEnabled == true {
                 Button { wm.run("clipboard-push") } label: {
                     BarIcon(glyph: BarGlyph.clipboardPush, color: t.fgMuted)
@@ -935,27 +947,7 @@ struct Waybar: View {
     /// Stock `omarchy.clock` formats (`dddd HH:mm`, alt `d MMMM 'W'ww yyyy`).
     static let shortClock = formatter("HH:mm")
 
-    private var contextDescription: String {
-        if !wm.notice.isEmpty { return wm.notice }
-        guard let tile = wm.currentTile else { return "—" }
-        let value = wm.context(for:tile)
-        return [value.title, value.host, value.tmux.map { "tmux:" + $0 }].compactMap { $0 }.joined(separator:" · ")
-    }
-    @ViewBuilder private var focusedContext: some View {
-        if !wm.notice.isEmpty { Text(wm.notice).foregroundStyle(Color(t.warn)) }
-        else if let tile = wm.currentTile {
-            let value = wm.context(for:tile)
-            HStack(spacing:0) {
-                Text(value.title).foregroundStyle(Color(t.fg)).truncationMode(tile.kind == .web ? .middle : .tail)
-                if let host = value.host {
-                    Text(" · " + host).foregroundStyle(Color(t.fgMuted)).truncationMode(.middle).layoutPriority(1)
-                }
-                if let tmux = value.tmux {
-                    Text(" tmux:" + tmux).foregroundStyle(Color(t.accent)).layoutPriority(1)
-                }
-            }
-        } else { Text("—").foregroundStyle(Color(t.fgMuted)) }
-    }
+
 }
 
 /// iPadOS exposes charging and full states for external power, without identifying its connector.
@@ -1082,4 +1074,200 @@ struct WindowBackdrop: UIViewRepresentable {
 /// follows the finger 1:1.
 enum DividerDrag {
     static let space: CoordinateSpace = .global
+}
+
+
+/// Applies live 3-finger workspace drag offset without invalidating `ShellView` or tile bodies at 120 Hz.
+private struct WorkspaceDragOffsetModifier: ViewModifier {
+    @ObservedObject var transients: ShellTransientState
+    let enabled: Bool
+    let baseOffset: CGFloat
+
+    func body(content: Content) -> some View {
+        content.offset(x: enabled ? baseOffset + transients.workspaceDrag : 0)
+    }
+}
+
+/// Observes `VoiceDictationController` independently so dictation ticks never re-diff `ShellView` or animate the outer desktop `VStack`.
+private struct ShellDictationOverlay: View {
+    @ObservedObject var dictation: VoiceDictationController
+    let theme: Theme
+    let maxWidth: CGFloat
+
+    var body: some View {
+        ZStack {
+            if dictation.state.isActive {
+                DictationOverlayBar(
+                    theme: theme,
+                    transcript: dictation.state.partialTranscript,
+                    starting: dictation.state.phase == .requestingPermission
+                ) {
+                    dictation.stopAndCommit()
+                }
+                .frame(maxWidth: maxWidth)
+                .padding(.bottom, ShellGeometry.outerGap)
+                .transition(.opacity)
+            }
+        }
+        .animation(dictation.state.isActive ? StockMotion.fadeIn : StockMotion.fadeOut, value: dictation.state.isActive)
+    }
+}
+
+/// Observes `ShellTransientState.osd` independently so OSD ticks never re-diff `ShellView` or tiles.
+private struct ShellOSDOverlay: View {
+    @ObservedObject var transients: ShellTransientState
+    let theme: Theme
+    let bounds: CGSize
+    let hidden: Bool
+    let onFrame: (CGRect) -> Void
+
+    var body: some View {
+        ZStack {
+            if let content = transients.osd.content {
+                OSDView(content: content, theme: theme, bounds: bounds)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { onFrame($0) }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .opacity(hidden ? 0 : 1)
+            }
+        }
+        .animation(transients.osd.content == nil ? StockMotion.fadeOut : StockMotion.fadeIn, value: transients.osd.content)
+    }
+}
+
+/// Observes `ShellTransientState.notice` inside the Waybar clock slot only.
+private struct WaybarClockLabel: View {
+    @ObservedObject var transients: ShellTransientState
+    let clockText: String
+    let fg: UIColor
+    let warn: UIColor
+
+    var body: some View {
+        Text(transients.notice.isEmpty ? clockText : transients.notice)
+            .lineLimit(1)
+            .foregroundStyle(Color(transients.notice.isEmpty ? fg : warn))
+    }
+}
+
+/// Observes `ShellTransientState.notice` inside the Waybar tile-actions pill only.
+private struct WaybarTileActionsButton: View {
+    @ObservedObject var transients: ShellTransientState
+    let theme: Theme
+    let tile: Tile?
+    let context: TileContext?
+    let action: () -> Void
+
+    private var accessibilityValueText: String {
+        if !transients.notice.isEmpty { return transients.notice }
+        guard let value = context else { return "—" }
+        return [value.title, value.host, value.tmux.map { "tmux:" + $0 }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                BarIcon(glyph: BarGlyph.tileActions, color: theme.fgMuted)
+                Group {
+                    if !transients.notice.isEmpty {
+                        Text(transients.notice).foregroundStyle(Color(theme.warn))
+                    } else if let tile, let value = context {
+                        HStack(spacing: 0) {
+                            Text(value.title).foregroundStyle(Color(theme.fg)).truncationMode(tile.kind == .web ? .middle : .tail)
+                            if let host = value.host {
+                                Text(" · " + host).foregroundStyle(Color(theme.fgMuted)).truncationMode(.middle).layoutPriority(1)
+                            }
+                            if let tmux = value.tmux {
+                                Text(" tmux:" + tmux).foregroundStyle(Color(theme.accent)).layoutPriority(1)
+                            }
+                        }
+                    } else {
+                        Text("—").foregroundStyle(Color(theme.fgMuted))
+                    }
+                }
+                .lineLimit(1)
+                .frame(maxWidth: 150)
+            }
+            .frame(height: ShellGeometry.waybarHeight)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Tile actions")
+        .accessibilityIdentifier("waybar-tile-actions")
+        .accessibilityValue(accessibilityValueText)
+    }
+}
+
+
+/// Omarchy-style Waybar red recording indicator pill (`● REC 00:12`). Observes `ScreenRecorderController`
+/// directly so the 1 Hz elapsed clock updates only this pill; tapping stops recording immediately.
+private struct ScreenRecordingBarPill: View {
+    @ObservedObject var recorder: ScreenRecorderController
+    let theme: Theme
+    let stop: () -> Void
+
+    var body: some View {
+        if recorder.isRecording {
+            Button(action: stop) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color(theme.err))
+                        .frame(width: 6, height: 6)
+                    Text("REC")
+                        .font(StockAppearance.font(size: 10, weight: .bold))
+                        .foregroundStyle(Color(theme.err))
+                    Text(recorder.elapsedText)
+                        .font(StockAppearance.font(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(theme.fg))
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 7)
+                .frame(height: ShellGeometry.waybarHeight - 6)
+                .background(Color(theme.err).opacity(0.16))
+                .overlay(Rectangle().strokeBorder(Color(theme.err).opacity(0.65), lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(BarPressStyle())
+            .padding(.trailing, 6)
+            .accessibilityLabel("Stop screen recording")
+            .accessibilityValue(recorder.elapsedText)
+            .accessibilityIdentifier("waybar-screen-recording-pill")
+        }
+    }
+}
+
+
+/// Offscreen mounted stage for hidden multi-session background agent workspaces (`opad-ctl bg`).
+/// Placed behind the opaque wallpaper at `opacity(0.001)` (`1280x800`) so WebKit renders and runs JS/timers
+/// without throttling while remaining completely invisible, non-interactive, and non-focus-stealing.
+private struct AgentSpacesStage: View {
+    @ObservedObject var wm: WindowManager
+
+    var body: some View {
+        let stageBounds = CGRect(origin: .zero, size: AgentSpacePolicy.stageSize)
+        ZStack(alignment: .topLeading) {
+            ForEach(wm.desk.agentSessionNames, id: \.self) { session in
+                if let space = wm.desk.agentSpaces[session],
+                   let placements = space.root?.layout(in: stageBounds, gap: ShellGeometry.innerGap) {
+                    ForEach(placements, id: \.0.id) { tile, rect in
+                        TileView(
+                            wm: wm,
+                            tile: tile,
+                            focused: false,
+                            contentOpacity: 1,
+                            header: false,
+                            shown: false,
+                            zOrder: 0
+                        )
+                        .transaction { $0.animation = nil }
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                    }
+                }
+            }
+        }
+        .frame(width: AgentSpacePolicy.stageSize.width, height: AgentSpacePolicy.stageSize.height)
+        .clipped()
+        .opacity(0.001)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 }

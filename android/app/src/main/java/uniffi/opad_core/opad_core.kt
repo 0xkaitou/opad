@@ -850,6 +850,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -941,6 +943,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_opad_core_fn_func_core_version(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_opad_core_fn_func_decompress_zstd_file(`srcPath`: RustBuffer.ByValue,`dstPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_opad_core_fn_func_dock_build_entries(`pinned`: RustBuffer.ByValue,`openTiles`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_opad_core_fn_func_dock_compute_geometry(`position`: RustBuffer.ByValue,`visibility`: RustBuffer.ByValue,`background`: RustBuffer.ByValue,`itemCount`: Int,`occupied`: Byte,`fullscreen`: Byte,`revealed`: Byte,`bounds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1137,6 +1141,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_opad_core_checksum_func_core_version(
     ): Short
+    fun uniffi_opad_core_checksum_func_decompress_zstd_file(
+    ): Short
     fun uniffi_opad_core_checksum_func_dock_build_entries(
     ): Short
     fun uniffi_opad_core_checksum_func_dock_compute_geometry(
@@ -1296,6 +1302,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_opad_core_checksum_func_core_version() != 560.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_opad_core_checksum_func_decompress_zstd_file() != 53734.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_opad_core_checksum_func_dock_build_entries() != 14315.toShort()) {
@@ -4786,6 +4795,86 @@ public object FfiConverterTypeWmLayoutMode: FfiConverterRustBuffer<WmLayoutMode>
 
 
 
+
+sealed class ZstdException: kotlin.Exception() {
+    
+    class Io(
+        
+        val `message`: kotlin.String
+        ) : ZstdException() {
+        override val message
+            get() = "message=${ `message` }"
+    }
+    
+    class Decode(
+        
+        val `message`: kotlin.String
+        ) : ZstdException() {
+        override val message
+            get() = "message=${ `message` }"
+    }
+    
+
+    companion object ErrorHandler : UniffiRustCallStatusErrorHandler<ZstdException> {
+        override fun lift(error_buf: RustBuffer.ByValue): ZstdException = FfiConverterTypeZstdError.lift(error_buf)
+    }
+
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeZstdError : FfiConverterRustBuffer<ZstdException> {
+    override fun read(buf: ByteBuffer): ZstdException {
+        
+
+        return when(buf.getInt()) {
+            1 -> ZstdException.Io(
+                FfiConverterString.read(buf),
+                )
+            2 -> ZstdException.Decode(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ZstdException): ULong {
+        return when(value) {
+            is ZstdException.Io -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`message`)
+            )
+            is ZstdException.Decode -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`message`)
+            )
+        }
+    }
+
+    override fun write(value: ZstdException, buf: ByteBuffer) {
+        when(value) {
+            is ZstdException.Io -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`message`, buf)
+                Unit
+            }
+            is ZstdException.Decode -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`message`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+
+}
+
+
+
+
 /**
  * @suppress
  */
@@ -5562,6 +5651,21 @@ public object FfiConverterSequenceTypeWmWorkspaceSnapshot: FfiConverterRustBuffe
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_opad_core_fn_func_core_version(
         _status)
+}
+    )
+    }
+    
+
+        /**
+         * Streams a Zstandard (`.zst`) file directly to `dst_path` in constant memory (~256 KiB),
+         * skipping all-zero 64 KiB chunks via `seek` so sparse ext4 rootfs images preserve sparse holes.
+         * Returns the total uncompressed byte count written.
+         */
+    @Throws(ZstdException::class) fun `decompressZstdFile`(`srcPath`: kotlin.String, `dstPath`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(ZstdException) { _status ->
+    UniffiLib.INSTANCE.uniffi_opad_core_fn_func_decompress_zstd_file(
+        FfiConverterString.lower(`srcPath`),FfiConverterString.lower(`dstPath`),_status)
 }
     )
     }

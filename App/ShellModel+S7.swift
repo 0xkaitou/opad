@@ -236,6 +236,8 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             followFocus: PointerPreferences.effectiveFollowFocus(config.pointer),
             graveAsEscape: graveAsEscape,
             doNotDisturb: notifications.doNotDisturb,
+            screenRecording: screenRecorder.isRecording,
+            screenRecordingElapsed: screenRecorder.isRecording ? screenRecorder.elapsedText : nil,
             currentLayout: desk.current.mode,
             defaultLayout: WorkspaceLayoutMode.parse(config.wm?.workspaceLayout),
             windowOpacity: windowOpacity,
@@ -366,18 +368,7 @@ extension WindowManager {
         let previous = desk.active
         if previous != index {
             let prevTiles = desk.spaces[previous].root?.tiles ?? []
-            if !prevTiles.isEmpty {
-                let hasPrivate = prevTiles.contains { $0.isPrivate || $0.isIncognito }
-                if !hasPrivate {
-                    let topInset: CGFloat = (!barHidden && barPosition == .top) ? ShellGeometry.waybarHeight : 0
-                    workspaceSnapshots.capture(
-                        workspace: previous,
-                        tileCount: prevTiles.count,
-                        from: sceneWindow,
-                        cropTopInset: topInset
-                    )
-                }
-            } else {
+            if prevTiles.isEmpty || prevTiles.contains(where: { $0.isPrivate || $0.isIncognito }) {
                 workspaceSnapshots.invalidate(workspace: previous)
             }
         }
@@ -390,6 +381,31 @@ extension WindowManager {
         dismiss()
         if let tileID {
             focusTile(tileID, claim: true)
+        }
+        scheduleActiveWorkspaceSnapshot()
+    }
+
+    /// Captures a lightweight preview thumbnail of the active workspace after the 120 Hz slide settles
+    /// (zero synchronous `drawHierarchy` on the workspace-switch frame).
+    func scheduleActiveWorkspaceSnapshot() {
+        let activeIndex = desk.active
+        guard desk.spaces.indices.contains(activeIndex) else { return }
+        workspaceSnapshots.scheduleIdleCapture(workspace: activeIndex, delayMilliseconds: 450) { [weak self] in
+            guard let self, self.desk.active == activeIndex, !self.dividerDragging,
+                  !self.lock.isLocked, self.panel == nil, self.desk.scratchpad?.visible != true else {
+                return nil
+            }
+            let tiles = self.desk.spaces[activeIndex].root?.tiles ?? []
+            guard !tiles.isEmpty else {
+                self.workspaceSnapshots.invalidate(workspace: activeIndex)
+                return nil
+            }
+            guard !tiles.contains(where: { $0.isPrivate || $0.isIncognito }) else {
+                self.workspaceSnapshots.invalidate(workspace: activeIndex)
+                return nil
+            }
+            let topInset: CGFloat = (!self.barHidden && self.barPosition == .top) ? ShellGeometry.waybarHeight : 0
+            return (tileCount: tiles.count, window: self.sceneWindow, cropTopInset: topInset)
         }
     }
 

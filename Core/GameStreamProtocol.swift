@@ -1043,7 +1043,9 @@ final class PCMFloatRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// Real-time render pull: zero heap allocations, fills silence cleanly on mute/prefill/underrun.
+    /// Real-time render pull: zero heap allocations, non-blocking `os_unfair_lock_trylock` so the
+    /// CoreAudio real-time thread never priority-inverts or stalls on rare UDP writer contention;
+    /// fills silence cleanly on contention, mute, prefill, or underrun.
     @discardableResult
     func read(
         frameCount: Int,
@@ -1051,7 +1053,11 @@ final class PCMFloatRingBuffer: @unchecked Sendable {
         intoRight dstRight: UnsafeMutablePointer<Float>
     ) -> Int {
         guard frameCount > 0 else { return 0 }
-        os_unfair_lock_lock(&lock)
+        guard os_unfair_lock_trylock(&lock) else {
+            dstLeft.initialize(repeating: 0, count: frameCount)
+            dstRight.initialize(repeating: 0, count: frameCount)
+            return 0
+        }
         defer { os_unfair_lock_unlock(&lock) }
 
         if muted || prefilling || count == 0 {
@@ -1077,5 +1083,12 @@ final class PCMFloatRingBuffer: @unchecked Sendable {
             prefilling = true
         }
         return toRead
+    }
+
+    /// Test seam to verify real-time `read` never blocks while the writer holds the lock.
+    func withLockHeldForTesting(_ body: () -> Void) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        body()
     }
 }

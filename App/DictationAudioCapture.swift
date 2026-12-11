@@ -144,6 +144,14 @@ final class DictationAudioCapture: @unchecked Sendable {
         appendConverted(chunk)
     }
 
+    /// Test seam: appends 16 kHz mono Int16 samples directly into the active utterance buffer without starting CoreAudio.
+    func seedUtteranceSamplesForTesting(_ chunk: [Int16]) {
+        lock.lock()
+        isCapturing = true
+        buffer.append(chunk)
+        lock.unlock()
+    }
+
     /// Ends the current utterance and returns all recorded samples. When `keepStandby` is true and
     /// this capture is running in warm standby, returns immediately without tearing down CoreAudio
     /// (avoiding both the ~350 ms stop stall and the ~520 ms cold start on the next sentence).

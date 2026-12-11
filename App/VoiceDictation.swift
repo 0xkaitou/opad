@@ -5,10 +5,18 @@ import Speech
 import SwiftUI
 
 @MainActor final class VoiceDictationController: ObservableObject {
-    @Published private(set) var state = VoiceDictationState()
+    @Published private(set) var state = VoiceDictationState() {
+        didSet {
+            guard state.phase != oldValue.phase else { return }
+            log("state->\(state.phase)")
+            onPhaseChange?(state.phase)
+        }
+    }
 
     var onCommitText: ((String) -> Void)?
     var onNotify: ((String, NotificationKind) -> Void)?
+    /// Fires in `didSet` after `state.phase` settles — never inside `@Published`'s `willSet`.
+    var onPhaseChange: ((DictationPhase) -> Void)?
 
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -59,6 +67,10 @@ import SwiftUI
     var hasRecordPermission: () -> Bool = { AVAudioApplication.shared.recordPermission == .granted }
     /// Test seam: builds a new audio capture instance.
     var makeCapture: () -> DictationAudioCapture = { DictationAudioCapture() }
+    /// Test seam: HTTP transport for `finishHTTPDictation()`.
+    var httpTransport: (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
+    /// Test seam: overrides `postReleaseTail` wait before stopping audio capture.
+    var postReleaseTailOverride: TimeInterval? = nil
     /// Idle timeout before warm standby releases the audio engine and session.
     static let standbyIdleTimeout: TimeInterval = DictationStandbyPolicy.instantIdle
 
@@ -515,7 +527,10 @@ import SwiftUI
             return
         }
         tearDownAudio()
-        if let text = state.finish(finalText: explicitFinal) {
+        var next = state
+        let committed = next.finish(finalText: explicitFinal)
+        state = next
+        if let text = committed {
             sessionEnded(text: text, error: .none)
             onCommitText?(text)
         } else {
@@ -546,7 +561,7 @@ import SwiftUI
         }
         isTranscribing = false
         tearDownAudio()
-        state.cancel()
+        cancelStateCleanly()
     }
 
     /// Live transcript while recording: every ~450ms, if enough new audio arrived and no request is
@@ -594,16 +609,49 @@ import SwiftUI
         if pttStarted { cancel() }
     }
 
+    /// Test seam: puts controller into `.listening` with a seeded capture & partial transcript.
+    func seedListeningCaptureForTesting(_ cap: DictationAudioCapture?, partial: String = "") {
+        capture = cap
+        var next = state
+        _ = next.begin(onDeviceAvailable: true, authorized: true)
+        if !partial.isEmpty { next.receivePartial(partial) }
+        state = next
+    }
+
+    /// Cleanly cancels `state` via value assignment so `didSet` fires cleanly outside `willSet`.
+    private func cancelStateCleanly() {
+        var next = state
+        next.cancel()
+        state = next
+    }
+
     /// Records the post-release tail, then posts the full t=0 clip to the configured server.
-    private func finishHTTPDictation() {
-        guard let config = engineConfig else { return }
+    func finishHTTPDictation() {
+        guard let config = engineConfig else {
+            isTranscribing = false
+            stopPreviewLoop()
+            cancelStateCleanly()
+            return
+        }
         isTranscribing = true
         stopPreviewLoop()
-        if state.partialTranscript.isEmpty { state.receivePartial("Transcribing…") }
+        if state.partialTranscript.isEmpty {
+            var next = state
+            next.receivePartial("Transcribing…")
+            state = next
+        }
+        let tail = postReleaseTailOverride ?? Self.postReleaseTail
+        let transport = httpTransport
         Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: UInt64(Self.postReleaseTail * 1_000_000_000))
-            guard let cap = self.capture else { self.isTranscribing = false; return }
+            if tail > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(tail * 1_000_000_000))
+            }
+            guard let cap = self.capture else {
+                self.isTranscribing = false
+                self.cancelStateCleanly()
+                return
+            }
             let keepWarm = (cap === self.standbyCapture) && self.standbyEnabled && self.canKeepStandby() && !WebMicTracker.shared.webCapturing
             let stopT0 = CACurrentMediaTime()
             let audio = cap.finishUtterance(keepStandby: keepWarm)
@@ -617,7 +665,7 @@ import SwiftUI
             self.log("captured seconds=\(String(format: "%.2f", audio.duration)) peak=\(String(format: "%.3f", audio.peak)) stopMs=\(stopMs) warm=\(keepWarm)")
             guard audio.duration >= 0.3, audio.peak > 0.004 else {
                 self.isTranscribing = false
-                self.state.cancel()
+                self.cancelStateCleanly()
                 self.sessionEnded(text: nil, error: .other)
                 self.onNotify?("No speech detected", .warning)
                 return
@@ -626,9 +674,7 @@ import SwiftUI
             let outcome: DictationFailover.Outcome
             do {
                 // Primary endpoint, then each `dictation.fallbackEndpoints` entry while a server is unreachable or 5xx.
-                outcome = try await DictationFailover.send(wav: audio.wav(), config: config, transport: { request in
-                    try await URLSession.shared.data(for: request)
-                }, attempt: { endpoint, result in
+                outcome = try await DictationFailover.send(wav: audio.wav(), config: config, transport: transport, attempt: { endpoint, result in
                     Task { @MainActor [weak self] in self?.log("transcribe \(endpoint.host ?? "?") \(result)") }
                 })
             } catch {
@@ -639,24 +685,30 @@ import SwiftUI
             self.isTranscribing = false
             switch outcome {
             case .notConfigured:
-                self.state.cancel()
+                self.cancelStateCleanly()
                 self.sessionEnded(text: nil, error: .other, detail: "no-endpoint")
                 self.onNotify?("Dictation endpoint is not configured", .error)
             case .answered(let data, let code, let endpoint):
                 if (200..<300).contains(code), let text = DictationHTTPTranscriber.parse(data) {
                     self.answeringEndpoint = endpoint
-                    if let committed = self.state.finish(finalText: text) {
+                    var next = self.state
+                    let committed = next.finish(finalText: text)
+                    self.state = next
+                    if let committed {
+                        self.log("commit chars=\(committed.count)")
                         self.sessionEnded(text: committed, error: .none)
                         self.onCommitText?(committed)
-                    } else { self.sessionEnded(text: nil, error: .other) }
+                    } else {
+                        self.sessionEnded(text: nil, error: .other)
+                    }
                 } else {
-                    self.state.cancel()
+                    self.cancelStateCleanly()
                     self.sessionEnded(text: nil, error: .other, detail: "server-\(code)")
                     self.onNotify?(code == 0 || (200..<300).contains(code) ? "No speech detected" : "Dictation server error \(code)", .warning)
                 }
             case .unreachable:
                 self.answeringEndpoint = nil
-                self.state.cancel()
+                self.cancelStateCleanly()
                 self.sessionEnded(text: nil, error: .other, detail: "unreachable")
                 self.onNotify?("Dictation server unreachable. Check dictation.endpointURL and Tailscale", .error)
             }
@@ -1017,7 +1069,7 @@ struct DictationOverlayBar: View {
         .font(StockAppearance.font(size: 11, weight: .regular))
         .padding(.horizontal, 12)
         .frame(height: 26)
-        .background(Color(theme.surface))
+        .background(Color(theme.surface), ignoresSafeAreaEdges: [])
         .overlay {
             Rectangle().strokeBorder(Color(theme.err), lineWidth: ShellGeometry.borderWidth)
         }

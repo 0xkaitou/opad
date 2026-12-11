@@ -59,9 +59,9 @@ enum RepeatKey: Equatable, Sendable {
         }
     }
 
-    /// The bytes a terminal gets for one repeat (DEL, CSI 3 ~, and the cursor keys in normal or application mode).
-    func terminalBytes(applicationCursor: Bool) -> [UInt8] {
-        let lead: [UInt8] = applicationCursor ? [0x1B, 0x4F] : [0x1B, 0x5B]
+    /// The bytes a terminal gets for one repeat (DEL, CSI 3 ~, and the cursor keys in normal, application, or Shift-modified mode).
+    func terminalBytes(applicationCursor: Bool, shift: Bool = false) -> [UInt8] {
+        let lead: [UInt8] = shift ? [0x1B, 0x5B, 0x31, 0x3B, 0x32] : (applicationCursor ? [0x1B, 0x4F] : [0x1B, 0x5B])
         switch self {
         case .backspace: return [0x7F]
         case .forwardDelete: return [0x1B, 0x5B, 0x33, 0x7E]

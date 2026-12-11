@@ -18,8 +18,8 @@ settings:
   SWIFT_VERSION: "5.0"
   TARGETED_DEVICE_FAMILY: "1,2"
   GENERATE_INFOPLIST_FILE: YES
-  MARKETING_VERSION: "0.2.3"
-  CURRENT_PROJECT_VERSION: "7"
+  MARKETING_VERSION: "0.3.0"
+  CURRENT_PROJECT_VERSION: "8"
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
@@ -55,6 +55,8 @@ targets:
       - package: SwiftTerm
       - package: Citadel
       - framework: Frameworks/OPadCore.xcframework
+        embed: false
+      - framework: Frameworks/TinyEMUCore.xcframework
         embed: false
   CoreTests:
     type: bundle.unit-test

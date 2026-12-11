@@ -64,26 +64,13 @@ struct CompactWaybar: View {
 
             Spacer(minLength: 4)
 
-            if !wm.notice.isEmpty {
-                Text(wm.notice)
-                    .foregroundStyle(Color(t.warn))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            } else if let tile = wm.currentTile {
-                Button { wm.run("cycle-next") } label: {
-                    HStack(spacing: 4) {
-                        Text(wm.context(for: tile).title)
-                            .foregroundStyle(Color(t.fg))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        if let counter = CompactLayout.tileCounter(tiles: currentTiles, focus: wm.desk.current.focus) {
-                            Text(counter)
-                                .foregroundStyle(Color(t.accent))
-                        }
-                    }
-                }
-                .accessibilityLabel("Cycle tile")
-            }
+            CompactNoticeOrTileView(
+                transients: wm.transients,
+                theme: t,
+                tileTitle: wm.currentTile.map { wm.context(for: $0).title },
+                tileCounter: CompactLayout.tileCounter(tiles: currentTiles, focus: wm.desk.current.focus),
+                onCycle: { wm.run("cycle-next") }
+            )
 
             if currentTiles.count >= 2 {
                 Button {
@@ -313,7 +300,7 @@ struct CompactQuickKeys: View {
             wm.run(dir.rawValue)
             return
         }
-        if let tile = wm.currentTile, tile.kind == .terminal {
+        if let tile = wm.currentTile, tile.kind.isTerminalSurface {
             let payload = spec.bytes(control, option)
             NotificationCenter.default.post(name: inputs, object: tile.id, userInfo: ["data": payload])
         } else if spec.isEscape {
@@ -328,5 +315,37 @@ struct CompactQuickKeys: View {
         let modifier = 1 + (control ? 4 : 0) + (option ? 2 : 0)
         let prefix = modifier == 1 ? "\u{1b}[" : "\u{1b}[1;\(modifier)"
         return Data((prefix + final).utf8)
+    }
+}
+
+
+private struct CompactNoticeOrTileView: View {
+    @ObservedObject var transients: ShellTransientState
+    let theme: Theme
+    let tileTitle: String?
+    let tileCounter: String?
+    let onCycle: () -> Void
+
+    var body: some View {
+        if !transients.notice.isEmpty {
+            Text(transients.notice)
+                .foregroundStyle(Color(theme.warn))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else if let tileTitle {
+            Button(action: onCycle) {
+                HStack(spacing: 4) {
+                    Text(tileTitle)
+                        .foregroundStyle(Color(theme.fg))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let tileCounter {
+                        Text(tileCounter)
+                            .foregroundStyle(Color(theme.accent))
+                    }
+                }
+            }
+            .accessibilityLabel("Cycle tile")
+        }
     }
 }
