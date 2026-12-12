@@ -122,6 +122,11 @@ Standalone, zero-dependency MIT CLI (`tools/opad-ctl`) for driving OPad over its
    - **Crisp vector widths:** Use `width: 4..10` for outlines/lettering and `12..18` max for bold accents (`pen` / `monoline` crisp uniform ink — never 40–64 pt blobs). Trace clean outer contours or centerlines rather than thick overlapping scanlines.
    - **Verify visually offscreen:** Use `GET /v1/screen?workspace=N` (or `opad-ctl screenshot --workspace N -o ws.png`) to inspect the full tiled Sketchpad composite without ever disturbing the user's active workspace.
 
+
+## Local Web / Landing Page Preview (`/sites/`)
+- Write HTML/CSS/JS prototypes into `~/ipad/Sites/<name>/index.html` (OPad `Documents/Sites/<name>/index.html`).
+- Open live preview in a tiled OPad Browser: `opad-ctl open web --url http://127.0.0.1:8491/sites/<name>/` (or `POST /v1/open {"kind":"web","address":"http://127.0.0.1:8491/sites/<name>/"}`).
+- Visually inspect with `opad-ctl screenshot` and reload after edits with `opad-ctl web reload` (served loopback-only with `Cache-Control: no-store`).
 ## Endpoint Setup
 
 ```bash

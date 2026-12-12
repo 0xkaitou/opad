@@ -312,4 +312,53 @@ final class CodexTileTests: XCTestCase {
         XCTAssertTrue(decodedPy.contains("models-direct.json"))
         XCTAssertTrue(decodedPy.contains("\"debug\", \"models\""))
     }
+
+    func testGPT63AstraDisplayPresetsCatalogAndPersistentEffort() throws {
+        XCTAssertEqual(CodexCommandBuilder.modelPresets.first, "gpt-6.3-astra")
+        XCTAssertEqual(CodexCommandBuilder.defaultModel, "gpt-6-astra")
+        XCTAssertEqual(CodexPathFormatter.displayModel("gpt-6.3-astra"), "GPT-6.3-Astra")
+        XCTAssertEqual(CodexModelCatalog.fallback.models.first?.slug, "gpt-6.3-astra")
+        XCTAssertTrue(CodexModelCatalog.fallback.models.first?.supportedEfforts.contains("persistent") == true)
+
+        let listCmd = CodexCommandBuilder.listModelsCommand()
+        XCTAssertTrue(listCmd.contains("_opad_ensure_codex_catalog"))
+
+        let json = """
+        {
+          "source": "account",
+          "models": [
+            {
+              "slug": "gpt-6-astra",
+              "display_name": "GPT-6-Astra",
+              "priority": 1,
+              "visibility": "list",
+              "default_reasoning_level": "low",
+              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+            },
+            {
+              "slug": "gpt-6.3-astra",
+              "display_name": "GPT-6.3-Astra",
+              "description": "Our most capable and intuitive model.",
+              "priority": 0,
+              "visibility": "list",
+              "default_reasoning_level": "low",
+              "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast"},
+                {"effort": "high", "description": "Deep"},
+                {"effort": "persistent", "description": "Keep working on long-running tasks"}
+              ]
+            }
+          ]
+        }
+        """
+        let cat = try XCTUnwrap(CodexCatalogParser.parse(Data(json.utf8)))
+        XCTAssertEqual(cat.models.first?.slug, "gpt-6.3-astra")
+        XCTAssertEqual(cat.models.first?.displayName, "GPT-6.3-Astra")
+        XCTAssertEqual(cat.models.first?.supportedEfforts, ["low", "high", "persistent"])
+        XCTAssertEqual(cat.clampedEffort("persistent", for: "gpt-6.3-astra"), "persistent")
+
+        let cmd = CodexCommandBuilder.turnCommand(prompt: "ship it", model: "gpt-6.3-astra", reasoningEffort: "persistent")
+        XCTAssertTrue(cmd.contains("-m 'gpt-6.3-astra'"))
+        XCTAssertTrue(cmd.contains(#"-c 'model_reasoning_effort="persistent"'"#))
+    }
 }

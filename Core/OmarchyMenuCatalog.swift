@@ -209,6 +209,7 @@ enum OmarchyMenuAction: Equatable {
     case toggleFullscreen
     case toggleDoNotDisturb
     case captureActiveTile
+    case captureLong
     case toggleScreenRecording
     case shareActiveTile
     case copyClipboardHistory
@@ -493,6 +494,7 @@ enum OmarchyMenuCatalog {
         var triggerChildren: [OmarchyMenuItem] = [
             OmarchyMenuItem(id: "trigger.toggle", icon: "󰔡", label: "Toggle", children: toggleChildren),
             OmarchyMenuItem(id: "trigger.capture", icon: "󰄀", label: "Capture", description: "Screenshot the focused window to a card", aliases: ["screenshot", "snap", "annotate"], action: .captureActiveTile),
+            OmarchyMenuItem(id: "trigger.captureLong", icon: "󰄀", label: "Long Screenshot", description: "Full scrollable capture of the focused window", aliases: ["long", "scroll", "screenshot", "codex"], action: .captureLong),
             OmarchyMenuItem(id: "trigger.record", icon: "󰻂", label: "Record Screen", description: context.screenRecording ? "Recording \(context.screenRecordingElapsed ?? "00:00") — tap to stop" : "Record OPad screen to MP4 (⌘⇧5)", aliases: ["record", "video", "mp4", "screen"], checked: context.screenRecording, action: .toggleScreenRecording),
             OmarchyMenuItem(id: "trigger.share", icon: "󰌹", label: "Share", description: "Share active tile content", action: .shareActiveTile),
             OmarchyMenuItem(id: "trigger.clipboard", icon: "󰅌", label: "Clipboard History", description: "Copy latest clipboard entry", aliases: ["paste", "copy"], action: .copyClipboardHistory),

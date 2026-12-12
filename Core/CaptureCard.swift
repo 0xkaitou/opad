@@ -17,14 +17,15 @@ enum CaptureCardShape: Equatable, Sendable {
 /// The ways to capture again, by their one-letter key. Window and Full are this screen; Scroll and Record run on the
 /// connected host (`capture.hostCommand`), so they only appear when one is set.
 enum CaptureMode: String, CaseIterable, Sendable {
-    case window, full, screenRecord, scroll, record
+    case window, full, long, screenRecord, scroll, record
 
     var key: String {
         switch self {
         case .window: return "W"
         case .full: return "F"
+        case .long: return "L"
         case .screenRecord: return "S"
-        case .scroll: return "L"
+        case .scroll: return "H"
         case .record: return "R"
         }
     }
@@ -33,6 +34,7 @@ enum CaptureMode: String, CaseIterable, Sendable {
         switch self {
         case .window: return "Focused Window"
         case .full: return "Full Workspace"
+        case .long: return "Long Screenshot"
         case .screenRecord: return "Record Screen (⌘⇧5)"
         case .scroll: return "Scroll Capture (host)"
         case .record: return "Screen Record (host)"
@@ -43,6 +45,7 @@ enum CaptureMode: String, CaseIterable, Sendable {
         switch self {
         case .window: return "Window"
         case .full: return "Full"
+        case .long: return "Long"
         case .screenRecord: return "Record"
         case .scroll: return "Scroll"
         case .record: return "Record"
@@ -56,6 +59,7 @@ enum CaptureMode: String, CaseIterable, Sendable {
         switch self {
         case .window: return "capture-annotate"
         case .full: return "capture-workspace"
+        case .long: return "capture-long"
         case .screenRecord: return ScreenRecorderPolicy.actionName
         case .scroll: return "capture-host-scroll"
         case .record: return Self.hostRecordAction

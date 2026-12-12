@@ -214,19 +214,27 @@ enum CodexTUIWidth {
 // MARK: - Theme-Derived Soft ANSI Tints
 
 struct CodexTUITints: Equatable, Sendable {
-    /// 24-bit RGB (0xRRGGBB) soft tint for user prompt bands; nil falls back to 16-color `❯ `.
+    /// 24-bit RGB (0xRRGGBB) soft tint for user prompt bands; nil falls back to 16-color `┃ `.
     var bandBG: UInt32?
     var diffAddBG: UInt32?
     var diffDelBG: UInt32?
     var isLight: Bool
+    var shaderPalette: SetupShaderPalette
 
-    static let ansi16 = CodexTUITints(bandBG: nil, diffAddBG: nil, diffDelBG: nil, isLight: false)
+    static let ansi16 = CodexTUITints(bandBG: nil, diffAddBG: nil, diffDelBG: nil, isLight: false, shaderPalette: .default)
 
-    init(bandBG: UInt32?, diffAddBG: UInt32?, diffDelBG: UInt32?, isLight: Bool) {
+    init(
+        bandBG: UInt32?,
+        diffAddBG: UInt32?,
+        diffDelBG: UInt32?,
+        isLight: Bool,
+        shaderPalette: SetupShaderPalette = .default
+    ) {
         self.bandBG = bandBG
         self.diffAddBG = diffAddBG
         self.diffDelBG = diffDelBG
         self.isLight = isLight
+        self.shaderPalette = shaderPalette
     }
 
     init(palette: OmarchyPalette?) {
@@ -243,7 +251,13 @@ struct CodexTUITints: Equatable, Sendable {
         let band = Self.blend(surface, accent, alpha: p.light ? 0.09 : 0.11)
         let addBG = Self.blend(bg, green, alpha: p.light ? 0.12 : 0.14)
         let delBG = Self.blend(bg, red, alpha: p.light ? 0.12 : 0.14)
-        self.init(bandBG: band, diffAddBG: addBG, diffDelBG: delBG, isLight: p.light)
+        self.init(
+            bandBG: band,
+            diffAddBG: addBG,
+            diffDelBG: delBG,
+            isLight: p.light,
+            shaderPalette: SetupShaderPalette(palette: p)
+        )
     }
 
     static func blend(_ base: UInt32, _ over: UInt32, alpha: Double) -> UInt32 {
@@ -681,6 +695,7 @@ struct CodexTUISeg: Equatable, Sendable {
         case yellow   // ANSI 33
         case red      // ANSI 31
         case blue     // ANSI 34
+        case magenta  // ANSI 35
     }
 
     var text: String
@@ -805,7 +820,51 @@ enum CodexTUICard {
         return l + [spaces(gap)] + right
     }
 
-    /// Renders a top (`╭─ ... ─╮`) or bottom (`╰─ ... ─╯`) rounded card edge of exact width `w`.
+    /// Renders a single open-terminal Omarchy hairline (`── <left> ─────── <right> ──`) of exact width `w`.
+    static func hairline(
+        left: CodexTUILine,
+        right: CodexTUILine? = nil,
+        width w: Int,
+        ruleColor: CodexTUISeg.Color? = nil,
+        ruleDim: Bool = true
+    ) -> CodexTUILine {
+        let safeW = max(6, w)
+        let prefix: CodexTUILine = [.s("── ", color: ruleColor, dim: ruleDim)]
+        var L = left
+        var R: CodexTUILine = (right?.isEmpty == false) ? [.s(" ")] + right! + [.s(" ──", color: ruleColor, dim: ruleDim)] : []
+        let minRule = R.isEmpty ? 2 : 1
+        let maxContent = max(1, safeW - 3 - minRule)
+        let rw = lineWidth(R)
+        if rw > 0 && lineWidth(L) + 1 + rw > maxContent {
+            if safeW < 42 || rw > maxContent / 2 {
+                R = []
+            } else {
+                L = cut(L, to: max(1, maxContent - rw - 1))
+            }
+        }
+        let maxLeft = max(1, safeW - 3 - lineWidth(R) - (R.isEmpty ? 1 : 2))
+        if lineWidth(L) > maxLeft {
+            L = cut(L, to: maxLeft)
+        }
+        var out = prefix + L
+        let trailingSep = R.isEmpty ? 1 : 0
+        let remaining = max(0, safeW - lineWidth(out) - lineWidth(R))
+        if remaining > 0 {
+            if remaining >= 2 && trailingSep == 1 {
+                out.append(.s(" "))
+                out.append(.s(String(repeating: "─", count: remaining - 1), color: ruleColor, dim: ruleDim))
+            } else if !R.isEmpty && remaining >= 2 {
+                out.append(.s(" "))
+                out.append(.s(String(repeating: "─", count: remaining - 1), color: ruleColor, dim: ruleDim))
+            } else {
+                out.append(.s(String(repeating: "─", count: remaining), color: ruleColor, dim: ruleDim))
+            }
+        }
+        out.append(contentsOf: R)
+        return cut(out, to: safeW)
+    }
+
+    /// Renders a top (`┌─ ... ─┐`) or bottom (`└─ ... ─┘`) sharp Omarchy card edge of exact width `w`.
     static func edge(
         top: Bool,
         width w: Int,
@@ -815,8 +874,8 @@ enum CodexTUICard {
         right: CodexTUILine? = nil
     ) -> CodexTUILine {
         let safeW = max(6, w)
-        let a = top ? "╭" : "╰"
-        let b = top ? "╮" : "╯"
+        let a = top ? "┌" : "└"
+        let b = top ? "┐" : "┘"
         let inner = max(0, safeW - 4)
         var L: CodexTUILine = (left?.isEmpty == false) ? [spaces(1)] + left! + [spaces(1)] : []
         var R: CodexTUILine = (right?.isEmpty == false) ? [spaces(1)] + right! + [spaces(1)] : []
@@ -888,7 +947,7 @@ enum CodexTUICard {
                 case .green: codes.append("32")
                 case .yellow: codes.append("33")
                 case .blue: codes.append("34")
-                case .accent: codes.append("35")
+                case .accent, .magenta: codes.append("35")
                 case .cyan: codes.append("36")
                 }
             }
@@ -1180,9 +1239,10 @@ enum CodexTUISlashCatalog {
         CodexTUISlashSpec(name: "/new", usage: "/new", summary: "Start a fresh conversation thread"),
         CodexTUISlashSpec(name: "/resume", usage: "/resume", summary: "Pick a recent local Codex session"),
         CodexTUISlashSpec(name: "/model", usage: "/model [slug]", summary: "Pick model & reasoning effort"),
-        CodexTUISlashSpec(name: "/effort", usage: "/effort [lvl]", summary: "Set reasoning effort (low/medium/high/xhigh/max)"),
+        CodexTUISlashSpec(name: "/effort", usage: "/effort [lvl]", summary: "Set reasoning effort (low/medium/high/xhigh/max/persistent)"),
         CodexTUISlashSpec(name: "/login", usage: "/login", summary: "Sign in with ChatGPT device code"),
         CodexTUISlashSpec(name: "/copy", usage: "/copy [N]", summary: "Copy code block N (or last reply)"),
+        CodexTUISlashSpec(name: "/shot", usage: "/shot", summary: "Capture full scrollable screenshot", aliases: ["/screenshot"]),
         CodexTUISlashSpec(name: "/open", usage: "/open [N]", summary: "Open link N in an OPad browser tile"),
         CodexTUISlashSpec(name: "/stop", usage: "/stop", summary: "Stop the running Codex turn"),
         CodexTUISlashSpec(name: "/clear", usage: "/clear", summary: "Clear screen and redraw thread"),
@@ -1420,6 +1480,12 @@ struct CodexTUIFrame: Equatable, Sendable {
     var ansiOutput: String
     /// Side-effect actions requested by user input or turn transitions.
     var actions: [CodexTUIAction] = []
+    /// Pinned bottom live pane ANSI stream when `splitLivePane == true` (empty in single-pane mode).
+    var livePaneANSI: String = ""
+    /// Exact visible row count of the pinned bottom live pane when `splitLivePane == true`.
+    var livePaneRows: Int = 0
+    /// Signals the host terminal view to snap scrollback to the bottom (prompt submit, `/new`, `/clear`).
+    var scrollTranscriptToBottom: Bool = false
 }
 
 enum CodexTUIAction: Equatable, Sendable {
@@ -1433,6 +1499,7 @@ enum CodexTUIAction: Equatable, Sendable {
     case selectResumeThread(id: String)
     case selectModel(slug: String, effort: String?)
     case requestModelCatalogRefresh
+    case captureLongScreenshot
     case exitToShell
 }
 
@@ -1462,14 +1529,16 @@ struct CodexTUIState: Sendable {
         var spark: [Int]
         var stopped: Bool
         var failed: Bool
+        var modelName: String? = nil
     }
 
     enum TranscriptItem: Equatable, Sendable {
-        case header(cwd: String)
+        case header(cwd: String, phase: Double)
         case user(text: String)
         case assistant(text: String, blockBase: Int, linkBase: Int)
         case fold(steps: [ToolStep], turnFailed: Bool = false)
         case receipt(TurnReceipt)
+        case badge(String)
         case note(String)
         case error(String)
     }
@@ -1498,14 +1567,20 @@ struct CodexTUIState: Sendable {
     var modelName: String { CodexPathFormatter.displayModel(modelSlug, catalog: modelCatalog.models) }
     var tints: CodexTUITints
     var threadId: String? = nil
+    /// When true, renders scrollable transcript into `ansiOutput` and pinned live chrome/composer into `livePaneANSI`.
+    var splitLivePane: Bool = false
 
     // Transcript & Live Turn
     private(set) var items: [TranscriptItem] = []
     private(set) var emittedItemCount: Int = 0
     private(set) var staticLineCount: Int = 0
     private(set) var liveLineCount: Int = 0
+    /// Sticky minimum live-region height so shrinking overlays/composer/turns
+    /// never leave the bottom-anchored composer floating mid-screen with blank rows underneath.
+    private(set) var liveFloor: Int = 0
     private(set) var cursorParked: Bool = false
     private(set) var lastParkedCursor: (row: Int, col: Int)? = nil
+    private var lastTopLiveLines: [String] = []
 
     // Code block & link registries for /copy [N] and /open [N]
     private(set) var codeBlocks: [CodexTUIMarkdown.ExtractedCodeBlock] = []
@@ -1524,6 +1599,13 @@ struct CodexTUIState: Sendable {
     private(set) var liveActivityBuckets: [Int] = Array(repeating: 0, count: 6)
     private(set) var stepsExpanded: Bool = false
     private(set) var tick: Int = 0
+    /// True on a fresh screen (or after `/new` / `/clear`) until the first turn or static transcript item freezes
+    /// the hero header into scrollback so native SwiftTerm scrollback stays 100% pristine and idle CPU drops to 0%.
+    private(set) var heroLive: Bool = true
+    var isHeroAnimating: Bool { heroLive && !isRunningTurn }
+    var shaderPhase: Double { Double(tick) * 0.22 }
+    private var cachedHeroShader: (width: Int, tick: Int, palette: SetupShaderPalette, rows: [String])? = nil
+    private var cachedRibbonShader: (tick: Int, palette: SetupShaderPalette, row: String)? = nil
 
     // Composer, Palette, Outbox, Overlays
     private(set) var editor = CodexTUIEditor()
@@ -1545,8 +1627,14 @@ struct CodexTUIState: Sendable {
     static let shownStepsLimit = 4
     static let sendNowBounceSeconds: TimeInterval = 0.060
 
-    private static let spinnerGlyphs = ["◐", "◓", "◑", "◒"]
+    private static let spinnerGlyphs = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     private static let waveBars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    private static let codexWordmarkRows = [
+        "█▀▀▀ █▀▀█ █▀▀▄ █▀▀▀ █  █",
+        "█    █  █ █  █ █▀▀  ▄▀▀▄",
+        "▀▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀▀ ▀  ▀"
+    ]
+    static let codexCLIVersion = "0.177.1"
 
     init(
         cols: Int,
@@ -1555,7 +1643,8 @@ struct CodexTUIState: Sendable {
         model: String? = nil,
         reasoningEffort: String? = nil,
         catalog: CodexModelCatalog = .fallback,
-        tints: CodexTUITints = .ansi16
+        tints: CodexTUITints = .ansi16,
+        splitLivePane: Bool = false
     ) {
         self.cols = max(20, cols)
         self.rows = max(8, rows)
@@ -1564,6 +1653,7 @@ struct CodexTUIState: Sendable {
         self.modelSlug = CodexCommandBuilder.resolvedModel(model)
         self.reasoningEffort = CodexCommandBuilder.sanitizedEffort(reasoningEffort)
         self.tints = tints
+        self.splitLivePane = splitLivePane
     }
 
     var cardWidth: Int { max(16, cols - 2) }
@@ -1578,14 +1668,11 @@ struct CodexTUIState: Sendable {
 
     /// Initial launch frame: clears screen, enables bracketed paste, emits opening header + bottom-anchored composer.
     mutating func startFrame(clearScreen: Bool = true) -> CodexTUIFrame {
-        items = [.header(cwd: cwd)]
-        emittedItemCount = 0
-        staticLineCount = 0
-        liveLineCount = 0
-        cursorParked = false
-        lastParkedCursor = nil
+        items = []
+        heroLive = true
+        resetRenderCounters()
         let prefix = (clearScreen ? "\u{1B}[2J\u{1B}[3J\u{1B}[H" : "\r\n") + Self.bracketedPasteOn
-        return renderIncremental(extraPrefix: prefix, actions: [])
+        return renderIncremental(extraPrefix: prefix, actions: [], scrollToBottom: true, forceLivePaneEmit: true)
     }
 
     /// Cleanly erases the live region while keeping finalized conversation in SwiftTerm scrollback.
@@ -1594,15 +1681,25 @@ struct CodexTUIState: Sendable {
         out += eraseLiveRegion()
         out += Self.bracketedPasteOff + Self.cursorShow + Self.syncEnd
         liveLineCount = 0
+        liveFloor = 0
+        lastTopLiveLines = []
         cursorParked = false
         lastParkedCursor = nil
         return out
     }
 
     /// Full clean redraw on debounced split-pane resize or live theme switch.
+    /// In `splitLivePane` mode, height-only changes (when the pinned bottom pane grows/shrinks)
+    /// update `rows` and refresh the pinned pane without clearing or disturbing transcript scrollback.
     mutating func handleResize(cols newCols: Int, rows newRows: Int) -> CodexTUIFrame {
-        cols = max(20, newCols)
-        rows = max(8, newRows)
+        let clampedCols = max(20, newCols)
+        let clampedRows = max(8, newRows)
+        if splitLivePane && clampedCols == cols {
+            rows = clampedRows
+            return renderIncremental(actions: [], forceLivePaneEmit: true)
+        }
+        cols = clampedCols
+        rows = clampedRows
         return fullRedraw()
     }
 
@@ -1611,13 +1708,19 @@ struct CodexTUIState: Sendable {
         return fullRedraw()
     }
 
-    mutating func fullRedraw() -> CodexTUIFrame {
+    private mutating func resetRenderCounters() {
         emittedItemCount = 0
         staticLineCount = 0
         liveLineCount = 0
+        liveFloor = 0
+        lastTopLiveLines = []
         cursorParked = false
         lastParkedCursor = nil
-        return renderIncremental(extraPrefix: "\u{1B}[2J\u{1B}[3J\u{1B}[H", actions: [])
+    }
+
+    mutating func fullRedraw() -> CodexTUIFrame {
+        resetRenderCounters()
+        return renderIncremental(extraPrefix: "\u{1B}[2J\u{1B}[3J\u{1B}[H", actions: [], forceLivePaneEmit: true)
     }
 
     // MARK: - External State Sync (Auth / Sessions / Notes)
@@ -1628,13 +1731,17 @@ struct CodexTUIState: Sendable {
     }
 
     mutating func dismissLoginOverlay(authenticated: Bool) -> CodexTUIFrame {
+        let closedLogin: Bool
         if case .login = overlay {
             overlay = .none
+            closedLogin = true
+        } else {
+            closedLogin = false
         }
         if authenticated {
             items.append(.note("Signed in with ChatGPT — ready to code."))
         }
-        return renderIncremental(actions: [])
+        return renderIncremental(actions: [], allowScrolledRefill: closedLogin)
     }
 
     mutating func showResumePicker(sessions: [CodexTUISessionEntry]) -> CodexTUIFrame {
@@ -1665,8 +1772,15 @@ struct CodexTUIState: Sendable {
         return renderIncremental(actions: [])
     }
 
+    private var pinnedMaxRows: Int {
+        max(10, min(22, max(rows, 16) / 2 + 4))
+    }
+
     private var modelPickerMaxVisibleRows: Int {
-        min(8, max(3, rows - 10))
+        if splitLivePane {
+            return min(6, max(3, pinnedMaxRows - 9))
+        }
+        return min(8, max(3, rows - 10))
     }
 
     mutating func appendNote(_ text: String) -> CodexTUIFrame {
@@ -1695,7 +1809,7 @@ struct CodexTUIState: Sendable {
         liveSteps = []
         liveFilesTouched = []
         liveActivityBuckets = Array(repeating: 0, count: 6)
-        return renderIncremental(actions: [])
+        return renderIncremental(actions: [], scrollToBottom: true)
     }
 
     mutating func applyCodexEvent(_ event: CodexEvent, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> CodexTUIFrame {
@@ -1739,15 +1853,23 @@ struct CodexTUIState: Sendable {
         case .ignored:
             return CodexTUIFrame(ansiOutput: "", actions: [])
         }
-        return renderIncremental(actions: actions)
+        let turnEnded: Bool
+        switch event {
+        case .turnCompleted, .turnFailed, .error:
+            turnEnded = true
+        default:
+            turnEnded = false
+        }
+        return renderIncremental(actions: actions, allowScrolledRefill: turnEnded)
     }
 
     mutating func handleTurnStopped(now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> CodexTUIFrame {
         var actions: [CodexTUIAction] = []
+        let wasRunning = isRunningTurn
         if isRunningTurn {
             finalizeTurn(usage: nil, stopped: true, errorMessage: nil, now: now, actions: &actions)
         }
-        return renderIncremental(actions: actions)
+        return renderIncremental(actions: actions, allowScrolledRefill: wasRunning)
     }
 
     private mutating func bumpActivityBucket(now: TimeInterval) {
@@ -1858,7 +1980,8 @@ struct CodexTUIState: Sendable {
             tokens: (totalTokens ?? 0) > 0 ? totalTokens : nil,
             spark: liveActivityBuckets,
             stopped: stopped,
-            failed: errorMessage != nil
+            failed: errorMessage != nil,
+            modelName: modelName
         )
         items.append(.receipt(receipt))
 
@@ -1884,6 +2007,10 @@ struct CodexTUIState: Sendable {
     mutating func handleRawInput(_ data: Data, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> CodexTUIFrame {
         let decoded = keyDecoder.decode(data)
         guard !decoded.isEmpty else { return CodexTUIFrame(ansiOutput: "", actions: []) }
+        let prevOverlay = overlay
+        let hadPalette = !activePaletteMatches.isEmpty
+        let maxComposerRows = max(1, min(8, rows - 6))
+        let prevComposerRows = editor.visibleLayout(width: composerTextWidth, maxRows: maxComposerRows).visibleRows.count
         var actions: [CodexTUIAction] = []
         var needsFullRedraw = false
         for key in decoded {
@@ -1893,15 +2020,28 @@ struct CodexTUIState: Sendable {
             let exitSeq = renderExitSequence()
             return CodexTUIFrame(ansiOutput: exitSeq, actions: actions)
         }
-        if needsFullRedraw {
-            emittedItemCount = 0
-            staticLineCount = 0
-            liveLineCount = 0
-            cursorParked = false
-            lastParkedCursor = nil
-            return renderIncremental(extraPrefix: "\u{1B}[2J\u{1B}[3J\u{1B}[H", actions: actions)
+        let sentPrompt = actions.contains {
+            if case .sendPrompt = $0 { return true }
+            return false
         }
-        return renderIncremental(actions: actions)
+        if needsFullRedraw {
+            resetRenderCounters()
+            return renderIncremental(
+                extraPrefix: "\u{1B}[2J\u{1B}[3J\u{1B}[H",
+                actions: actions,
+                scrollToBottom: true,
+                forceLivePaneEmit: true
+            )
+        }
+        let nextComposerRows = editor.visibleLayout(width: composerTextWidth, maxRows: maxComposerRows).visibleRows.count
+        let closedOverlay = (prevOverlay != .none && overlay == .none)
+        let closedPalette = (hadPalette && activePaletteMatches.isEmpty)
+        let largeComposerShrink = (prevComposerRows - nextComposerRows) > 6
+        return renderIncremental(
+            actions: actions,
+            allowScrolledRefill: closedOverlay || closedPalette || largeComposerShrink,
+            scrollToBottom: sentPrompt
+        )
     }
 
     private var composerTextWidth: Int {
@@ -2009,8 +2149,8 @@ struct CodexTUIState: Sendable {
                 modelSlug = opt.slug
                 reasoningEffort = chosenEffort
                 overlay = .none
-                let effLabel = chosenEffort.map { " · effort \($0)" } ?? ""
-                items.append(.note("Switched model to \(opt.displayName) (\(opt.slug))\(effLabel)."))
+                let effLabel = chosenEffort.map { " · \($0)" } ?? ""
+                items.append(.badge("Switched to \(opt.displayName)\(effLabel)"))
                 actions.append(.selectModel(slug: opt.slug, effort: chosenEffort))
             case .ctrlD:
                 actions.append(.exitToShell)
@@ -2271,11 +2411,14 @@ struct CodexTUIState: Sendable {
             codeBlocks = []
             links = []
             lastAssistantPlainText = nil
-            items = [.header(cwd: cwd), .note("Started a fresh Codex thread.")]
+            items = []
+            heroLive = true
             actions.append(.newThread)
             needsFullRedraw = true
 
         case "/clear":
+            items = []
+            heroLive = true
             needsFullRedraw = true
 
         case "/stop":
@@ -2306,8 +2449,8 @@ struct CodexTUIState: Sendable {
                 reasoningEffort = finalEffort
                 overlay = .none
                 let disp = CodexPathFormatter.displayModel(resolvedSlug, catalog: modelCatalog.models)
-                let effLabel = finalEffort.map { " · effort \($0)" } ?? ""
-                items.append(.note("Switched model to \(disp) (\(resolvedSlug))\(effLabel)."))
+                let effLabel = finalEffort.map { " · \($0)" } ?? ""
+                items.append(.badge("Switched to \(disp)\(effLabel)"))
                 actions.append(.selectModel(slug: resolvedSlug, effort: finalEffort))
             }
 
@@ -2327,11 +2470,11 @@ struct CodexTUIState: Sendable {
                     items.append(.error("Effort '\(clean)' not supported for \(modelSlug). Supported: \(supported.joined(separator: ", "))"))
                 } else {
                     reasoningEffort = clean
-                    items.append(.note("Reasoning effort set to \(clean) for \(modelName)."))
+                    items.append(.badge("Switched to \(modelName) · \(clean)"))
                     actions.append(.selectModel(slug: modelSlug, effort: clean))
                 }
             } else {
-                items.append(.error("Invalid effort '\(arg)'. Use low, medium, high, xhigh, max, ultra, or default."))
+                items.append(.error("Invalid effort '\(arg)'. Use low, medium, high, xhigh, max, ultra, persistent, or default."))
             }
 
         case "/copy":
@@ -2366,8 +2509,11 @@ struct CodexTUIState: Sendable {
                 items.append(.note("No links in this thread yet."))
             }
 
+        case "/shot", "/screenshot":
+            actions.append(.captureLongScreenshot)
+
         case "/help":
-            items.append(.note("Commands: /new · /resume · /model [slug] [effort] · /effort [lvl] · /login · /copy [N] · /open [N] · /stop · /clear · /exit"))
+            items.append(.note("Commands: /new · /resume · /model [slug] [effort] · /effort [lvl] · /shot · /login · /copy [N] · /open [N] · /stop · /clear · /exit"))
             items.append(.note("Keys: ⏎ send · ⇧⏎ newline · ↑↓ history · ⌥←/→ word · Ctrl+O toggle steps · Esc stop · Ctrl+D exit"))
 
         default:
@@ -2404,19 +2550,86 @@ struct CodexTUIState: Sendable {
         return out
     }
 
-    private mutating func renderIncremental(extraPrefix: String = "", actions: [CodexTUIAction]) -> CodexTUIFrame {
+    /// Exact visual row height of an emitted terminal line at width `cols` (counting soft wraps).
+    static func visualRowCount(of line: String, cols: Int) -> Int {
+        guard cols > 0 else { return 1 }
+        let width = CodexTUIWidth.displayWidth(line)
+        return max(1, (width + cols - 1) / cols)
+    }
+
+    private mutating func renderIncremental(
+        extraPrefix: String = "",
+        actions: [CodexTUIAction],
+        allowScrolledRefill: Bool = false,
+        scrollToBottom: Bool = false,
+        forceLivePaneEmit: Bool = false
+    ) -> CodexTUIFrame {
+        if heroLive && !items.isEmpty {
+            heroLive = false
+            let alreadyHasHeader = items.contains {
+                if case .header = $0 { return true }
+                return false
+            }
+            if !alreadyHasHeader {
+                items.insert(.header(cwd: cwd, phase: shaderPhase), at: 0)
+            }
+        }
+
+        var pendingStaticLines: [String] = []
+        var pendingVisualRows = 0
+        if emittedItemCount < items.count {
+            for idx in emittedItemCount..<items.count {
+                pendingStaticLines.append(contentsOf: renderStaticItem(items[idx]))
+            }
+            for line in pendingStaticLines {
+                pendingVisualRows += Self.visualRowCount(of: line, cols: cols)
+            }
+        }
+
+        if splitLivePane {
+            return renderSplitIncremental(
+                extraPrefix: extraPrefix,
+                pendingStaticLines: pendingStaticLines,
+                pendingVisualRows: pendingVisualRows,
+                actions: actions,
+                scrollToBottom: scrollToBottom,
+                forceLivePaneEmit: forceLivePaneEmit
+            )
+        }
+
+        // Scrolled-thread refill:
+        // When a tall overlay/palette closes or a turn collapses on a thread that fills the viewport,
+        // perform one atomic synchronized clear + static re-emit so actual chat history refills the screen
+        // above the bottom-anchored composer instead of leaving a stranded blank gap.
+        if allowScrolledRefill && extraPrefix.isEmpty {
+            let projectedStatic = staticLineCount + pendingVisualRows
+            let projectedFloor = max(0, liveFloor - pendingVisualRows)
+            let naturalLive = buildLiveContent().content.count
+            let baseAnchor = Self.anchorGap(rows: rows, staticLines: projectedStatic, liveHeight: 0)
+            if projectedStatic > 0
+                && (projectedStatic + naturalLive > rows || projectedFloor > baseAnchor)
+                && (projectedFloor - naturalLive) > 2 {
+                resetRenderCounters()
+                return renderIncremental(
+                    extraPrefix: "\u{1B}[2J\u{1B}[3J\u{1B}[H",
+                    actions: actions,
+                    allowScrolledRefill: false,
+                    scrollToBottom: scrollToBottom
+                )
+            }
+        }
+
         var out = Self.syncStart + Self.cursorHide + extraPrefix
         out += eraseLiveRegion()
 
         if emittedItemCount < items.count {
-            var newStaticLines: [String] = []
-            for idx in emittedItemCount..<items.count {
-                newStaticLines.append(contentsOf: renderStaticItem(items[idx]))
-            }
             emittedItemCount = items.count
-            if !newStaticLines.isEmpty {
-                out += newStaticLines.joined(separator: "\r\n") + "\r\n"
-                staticLineCount += newStaticLines.count
+            if !pendingStaticLines.isEmpty {
+                out += pendingStaticLines.joined(separator: "\r\n") + "\r\n"
+                staticLineCount += pendingVisualRows
+                if pendingVisualRows > 0 && liveFloor > 0 {
+                    liveFloor = max(0, liveFloor - pendingVisualRows)
+                }
             }
         }
 
@@ -2441,28 +2654,191 @@ struct CodexTUIState: Sendable {
         }
 
         out += Self.syncEnd
-        return CodexTUIFrame(ansiOutput: out, actions: actions)
+        return CodexTUIFrame(ansiOutput: out, actions: actions, scrollTranscriptToBottom: scrollToBottom)
+    }
+
+    private mutating func renderSplitIncremental(
+        extraPrefix: String,
+        pendingStaticLines: [String],
+        pendingVisualRows: Int,
+        actions: [CodexTUIAction],
+        scrollToBottom: Bool,
+        forceLivePaneEmit: Bool
+    ) -> CodexTUIFrame {
+        let w = cardWidth
+        var topLiveLines: [String] = []
+        if heroLive && staticLineCount == 0 && pendingStaticLines.isEmpty {
+            topLiveLines = renderHeroHeader(cwd: cwd, width: w, phase: shaderPhase, useCache: true)
+        } else if isRunningTurn && !liveAssistantText.isEmpty {
+            let md = CodexTUIMarkdown.render(liveAssistantText, blockBase: codeBlocks.count, linkBase: links.count, tints: tints)
+            var wrapped = CodexTUIWidth.wrapANSI(md.text, width: max(8, w - 3))
+            while let last = wrapped.last, CodexTUIWidth.stripANSI(last).trimmingCharacters(in: .whitespaces).isEmpty {
+                wrapped.removeLast()
+            }
+            if !wrapped.isEmpty {
+                let cap = max(6, rows)
+                if wrapped.count <= cap {
+                    topLiveLines.append("")
+                    for (i, line) in wrapped.enumerated() {
+                        let prefix = i == 0 ? " " + CodexTUICard.serialize([.s("◆ ", color: .accent, bold: true)]) : "   "
+                        topLiveLines.append(prefix + line)
+                    }
+                } else {
+                    let tail = wrapped.suffix(max(1, cap - 1))
+                    let omitted = wrapped.count - tail.count
+                    topLiveLines.append("")
+                    topLiveLines.append(" " + CodexTUICard.serialize([.s("◆ … \(omitted) lines above (shown whole when it finishes)", dim: true)]))
+                    for line in tail {
+                        topLiveLines.append("   " + line)
+                    }
+                }
+            }
+        }
+
+        let topLiveChanged = topLiveLines != lastTopLiveLines
+        let needsTranscriptUpdate = !extraPrefix.isEmpty
+            || emittedItemCount < items.count
+            || topLiveChanged
+
+        var transcriptOut = ""
+        if needsTranscriptUpdate {
+            transcriptOut = Self.syncStart + Self.cursorHide + extraPrefix
+            transcriptOut += eraseLiveRegion()
+
+            if emittedItemCount < items.count {
+                emittedItemCount = items.count
+                if !pendingStaticLines.isEmpty {
+                    transcriptOut += pendingStaticLines.joined(separator: "\r\n") + "\r\n"
+                    staticLineCount += pendingVisualRows
+                }
+            }
+
+            if !topLiveLines.isEmpty {
+                transcriptOut += topLiveLines.joined(separator: "\r\n")
+            }
+            liveLineCount = topLiveLines.count
+            lastTopLiveLines = topLiveLines
+            cursorParked = false
+            lastParkedCursor = nil
+            transcriptOut += Self.syncEnd
+        }
+
+        let pinned = buildPinnedLivePane()
+        let liveOut = (forceLivePaneEmit || !pinned.ansi.isEmpty) ? pinned.ansi : ""
+
+        return CodexTUIFrame(
+            ansiOutput: transcriptOut,
+            actions: actions,
+            livePaneANSI: liveOut,
+            livePaneRows: pinned.rows,
+            scrollTranscriptToBottom: scrollToBottom
+        )
     }
 
     // MARK: - Static Transcript Item Rendering
 
-    private func renderStaticItem(_ item: TranscriptItem) -> [String] {
+    private mutating func heroShaderRows(width: Int, phase: Double, useCache: Bool) -> [String] {
+        if useCache,
+           let cached = cachedHeroShader,
+           cached.width == width,
+           cached.tick == tick,
+           cached.palette == tints.shaderPalette {
+            return cached.rows
+        }
+        let rows = SetupTUI.renderShaderRows(width: width, rows: 3, phase: phase, palette: tints.shaderPalette)
+        if useCache {
+            cachedHeroShader = (width, tick, tints.shaderPalette, rows)
+        }
+        return rows
+    }
+
+    private mutating func workingRibbonShader() -> String {
+        if let cached = cachedRibbonShader,
+           cached.tick == tick,
+           cached.palette == tints.shaderPalette {
+            return cached.row
+        }
+        let row = SetupTUI.renderShaderRows(width: 10, rows: 1, phase: shaderPhase, palette: tints.shaderPalette).first ?? ""
+        cachedRibbonShader = (tick, tints.shaderPalette, row)
+        return row
+    }
+
+    private static func isHomeWorkingDirectory(_ path: String) -> Bool {
+        let clean = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || clean == "~" || clean == "/root"
+    }
+
+    private mutating func renderHeroHeader(cwd heroCwd: String, width w: Int, phase: Double, useCache: Bool) -> [String] {
+        let effortLabel = reasoningEffort ?? modelCatalog.option(for: modelSlug)?.defaultEffort
+        let isHome = Self.isHomeWorkingDirectory(heroCwd)
+        var lines: [String] = [""]
+
+        if cols >= 66 {
+            let shaderW = cols >= 88 ? 22 : (cols >= 74 ? 16 : 12)
+            let gap = cols >= 88 ? "   " : "  "
+            let shader = heroShaderRows(width: shaderW, phase: phase, useCache: useCache)
+            let metaBudget = max(8, cols - 2 - 24 - gap.count - shaderW - gap.count)
+
+            var meta0: CodexTUILine = [.s(modelName, color: .accent, bold: true)]
+            if let eff = effortLabel, !eff.isEmpty {
+                meta0.append(.s(" · \(eff)", dim: true))
+            }
+            let meta1: CodexTUILine = isHome
+                ? [.s("OPad · Alpine 3.25 · riscv64", dim: true)]
+                : [.s("OPad · \(heroCwd)", dim: true)]
+            let meta2: CodexTUILine = isHome
+                ? [.s("on-device · \(Self.codexCLIVersion)", dim: true)]
+                : [.s("Alpine 3.25 · riscv64 · \(Self.codexCLIVersion)", dim: true)]
+            let metas = [meta0, meta1, meta2]
+
+            for r in 0..<3 {
+                let mark = CodexTUICard.serialize([.s(Self.codexWordmarkRows[r], color: .accent, bold: true)])
+                let wave = r < shader.count ? shader[r] : ""
+                let meta = CodexTUICard.serialize(CodexTUICard.cut(metas[r], to: metaBudget))
+                lines.append("  \(mark)\(gap)\(wave)\(gap)\(meta)")
+            }
+        } else {
+            let shaderW = min(22, max(0, cols - 30))
+            let shader = shaderW >= 6 ? heroShaderRows(width: shaderW, phase: phase, useCache: useCache) : []
+            for r in 0..<3 {
+                let mark = CodexTUICard.serialize(CodexTUICard.cut([.s(Self.codexWordmarkRows[r], color: .accent, bold: true)], to: max(8, cols - 2)))
+                if shaderW >= 6, r < shader.count {
+                    lines.append("  \(mark)  \(shader[r])")
+                } else {
+                    lines.append("  \(mark)")
+                }
+            }
+            var sub: CodexTUILine = [.s(modelName, color: .accent, bold: true)]
+            if let eff = effortLabel, !eff.isEmpty {
+                sub.append(.s(" · \(eff)", dim: true))
+            }
+            sub.append(.s(isHome ? " · OPad · Alpine 3.25" : " · OPad · \(heroCwd)", dim: true))
+            lines.append("  " + CodexTUICard.serialize(CodexTUICard.cut(sub, to: max(8, cols - 2))))
+        }
+
+        lines.append("")
+        lines.append(" " + CodexTUICard.serialize(CodexTUICard.hairline(left: [.s("session", dim: true)], width: w)))
+        return lines
+    }
+
+    private mutating func renderStaticItem(_ item: TranscriptItem) -> [String] {
         let w = cardWidth
         switch item {
-        case .header(let cwd):
-            let l1 = "  " + CodexTUICard.serialize([.s("◆  ", color: .accent, bold: true), .s("c o d e x", bold: true)])
-            let l2 = "     " + CodexTUICard.serialize(CodexTUICard.cut([.s("\(cwd) · local linux (riscv64)", dim: true)], to: max(8, w - 4)))
-            return ["", l1, l2]
+        case .header(let cwd, let phase):
+            return renderHeroHeader(cwd: cwd, width: w, phase: phase, useCache: false)
 
         case .user(let text):
             return [""] + renderUserBand(text: text, dim: false)
 
         case .assistant(let text, let blockBase, let linkBase):
             let md = CodexTUIMarkdown.render(text, blockBase: blockBase, linkBase: linkBase, tints: tints)
-            let wrapped = CodexTUIWidth.wrapANSI(md.text, width: max(8, w - 3))
+            var wrapped = CodexTUIWidth.wrapANSI(md.text, width: max(8, w - 3))
+            while let last = wrapped.last, CodexTUIWidth.stripANSI(last).trimmingCharacters(in: .whitespaces).isEmpty {
+                wrapped.removeLast()
+            }
             var out = [""]
             for (i, line) in wrapped.enumerated() {
-                let prefix = i == 0 ? " " + CodexTUICard.serialize([.s("● ", color: .accent, bold: true)]) : "   "
+                let prefix = i == 0 ? " " + CodexTUICard.serialize([.s("◆ ", color: .accent, bold: true)]) : "   "
                 out.append(prefix + line)
             }
             return out
@@ -2480,6 +2856,12 @@ struct CodexTUIState: Sendable {
         case .receipt(let r):
             return [""] + renderReceipt(r, width: w)
 
+        case .badge(let text):
+            let wrapped = CodexTUIWidth.wrapPlain(text, width: max(8, w - 3))
+            return wrapped.enumerated().map { idx, l in
+                " " + CodexTUICard.serialize([.s(idx == 0 ? "◆ " : "  ", color: .accent, bold: true), .s(l, bold: idx == 0)])
+            }
+
         case .note(let text):
             let wrapped = CodexTUIWidth.wrapPlain(text, width: max(8, w - 3))
             return wrapped.enumerated().map { idx, l in
@@ -2496,14 +2878,18 @@ struct CodexTUIState: Sendable {
 
     private func renderUserBand(text: String, dim: Bool) -> [String] {
         let w = cardWidth
-        let wrapped = CodexTUIWidth.wrapPlain(text, width: max(8, w - 3))
+        let wrapped = CodexTUIWidth.wrapPlain(text, width: max(8, w - 4))
         if let bg = tints.bandBG {
             return wrapped.map { l in
-                " " + CodexTUICard.serialize(CodexTUICard.pad([.s(" "), .s(l, bold: true, dim: dim)], to: w, bgRGB: bg))
+                let segs: CodexTUILine = [
+                    .s("┃  ", color: .accent, bold: true, bgRGB: bg),
+                    .s(l, bold: true, dim: dim, bgRGB: bg)
+                ]
+                return " " + CodexTUICard.serialize(CodexTUICard.pad(segs, to: w, bgRGB: bg))
             }
         }
-        return wrapped.enumerated().map { idx, l in
-            " " + CodexTUICard.serialize([.s(idx == 0 ? "❯ " : "  ", color: .accent, bold: true), .s(l, bold: true, dim: dim)])
+        return wrapped.map { l in
+            " " + CodexTUICard.serialize([.s("┃  ", color: .accent, bold: true), .s(l, bold: true, dim: dim)])
         }
     }
 
@@ -2522,7 +2908,7 @@ struct CodexTUIState: Sendable {
         let left: CodexTUILine
         if steps.count == 1, let s = steps.first {
             let arg = CodexTUICard.collapseInline(s.arg)
-            left = [.s("╰ ", dim: true), .s(s.tool, bold: true, dim: true), .s(arg.isEmpty ? "" : " " + arg, dim: true)]
+            left = [.s("╰ ", dim: true), .s(s.tool, color: Self.toolBadgeColor(s.tool), bold: true), .s(arg.isEmpty ? "" : " " + arg, dim: true)]
         } else {
             let tools = Self.uniqueOrdered(steps.map(\.tool)).joined(separator: ", ")
             left = [.s("╰ \(steps.count) steps", bold: true, dim: true), .s(" · \(tools)", dim: true)]
@@ -2530,53 +2916,84 @@ struct CodexTUIState: Sendable {
         return CodexTUICard.lr(left, right, width: w)
     }
 
-    private func renderStepRow(_ step: ToolStep, running: Bool, width iw: Int) -> CodexTUILine {
-        let mark: CodexTUISeg = running
-            ? .s(Self.spinnerGlyphs[(tick / 2) % Self.spinnerGlyphs.count], color: .accent)
-            : (step.failed ? .s("✗", color: .red) : .s("✓", color: .green))
-        let toolPadded = step.tool.padding(toLength: 5, withPad: " ", startingAt: 0)
-        let arg = CodexTUICard.collapseInline(step.arg)
-        var left: CodexTUILine = [mark, .s(" "), .s(toolPadded, bold: true)]
-        if !arg.isEmpty {
-            left.append(.s(" " + arg))
+    private static func toolBadgeColor(_ tool: String) -> CodexTUISeg.Color {
+        switch tool {
+        case "Bash": return .cyan
+        case "Read": return .blue
+        case "Edit", "Write": return .yellow
+        case "Web", "Search": return .magenta
+        case "MCP": return .green
+        default: return .cyan
         }
-        let right: CodexTUILine = step.durationMs.map { [.s(Self.formatStepMs($0), dim: true)] } ?? []
+    }
+
+    private func renderStepRow(_ step: ToolStep, running: Bool, width iw: Int) -> CodexTUILine {
+        let toolPadded = step.tool.padding(toLength: 6, withPad: " ", startingAt: 0)
+        let arg = CodexTUICard.collapseInline(step.arg)
+        var left: CodexTUILine = []
+        if running {
+            left.append(.s(Self.spinnerGlyphs[tick % Self.spinnerGlyphs.count] + " ", color: .accent))
+        } else {
+            left.append(.s("  "))
+        }
+        left.append(.s(toolPadded, color: Self.toolBadgeColor(step.tool), bold: true))
+        if !arg.isEmpty {
+            left.append(.s(" " + arg, dim: !running))
+        }
+        let right: CodexTUILine
+        if running {
+            right = []
+        } else {
+            let mark: CodexTUISeg = step.failed ? .s("✗", color: .red) : .s("✓", color: .green)
+            if let ms = step.durationMs {
+                right = [.s(Self.formatStepMs(ms) + " ", dim: true), mark]
+            } else {
+                right = [mark]
+            }
+        }
         return CodexTUICard.lr(left, right, width: iw)
     }
 
     private func renderReceipt(_ r: TurnReceipt, width w: Int) -> [String] {
-        let stateSeg: CodexTUISeg = r.stopped
-            ? .s("■ stopped", color: .yellow, bold: true)
-            : (r.failed ? .s("✗ failed", color: .red, bold: true) : .s("● done", color: .green, bold: true))
         let timeStr = Self.formatElapsed(r.durationSec)
-
-        if r.steps == 0 {
-            let l = CodexTUICard.cut([.s("── ", dim: true), stateSeg, .s(" · \(timeStr) ", dim: true)], to: w)
-            let fill = max(0, w - CodexTUICard.lineWidth(l))
-            let full = fill > 0 ? l + [.s(String(repeating: "─", count: fill), dim: true)] : l
-            return [" " + CodexTUICard.serialize(full)]
+        if r.failed {
+            let bar = CodexTUICard.hairline(
+                left: [.s("✗ failed", color: .red, bold: true), .s(" · \(timeStr)", dim: true)],
+                width: w
+            )
+            return [" " + CodexTUICard.serialize(bar)]
+        }
+        if r.stopped {
+            let bar = CodexTUICard.hairline(
+                left: [.s("■ stopped", color: .yellow, bold: true), .s(" · \(timeStr)", dim: true)],
+                width: w
+            )
+            return [" " + CodexTUICard.serialize(bar)]
         }
 
-        let iw = max(8, w - 4)
-        var facts: CodexTUILine = [.s(timeStr), .s(" · ", dim: true), .s("\(r.steps) step\(r.steps == 1 ? "" : "s")")]
+        var parts: CodexTUILine = [
+            .s("● done", color: .green, bold: true),
+            .s(" · \(timeStr)", dim: true)
+        ]
+        if r.steps > 0 {
+            parts.append(.s(" · \(r.steps) step\(r.steps == 1 ? "" : "s")", dim: true))
+        }
+        if let tok = r.tokens, tok > 0 {
+            parts.append(.s(" · \(Self.formatCompactTokens(tok))", dim: true))
+        }
+        let receiptModel = (r.modelName?.isEmpty == false) ? r.modelName! : modelName
+        if !receiptModel.isEmpty {
+            parts.append(.s(" · \(receiptModel)", dim: true))
+        }
+
+        var out = [" " + CodexTUICard.serialize(CodexTUICard.hairline(left: parts, width: w))]
         if r.files > 0 {
-            facts.append(contentsOf: [.s(" · ", dim: true), .s("\(r.files) file\(r.files == 1 ? "" : "s")")])
+            let fileLine = CodexTUICard.cut([
+                .s("   \(r.files) file\(r.files == 1 ? "" : "s") changed", dim: true)
+            ], to: w)
+            out.append(" " + CodexTUICard.serialize(fileLine))
         }
-        let toolsStr = r.tools.joined(separator: ", ")
-        let row1: CodexTUILine = (CodexTUICard.lineWidth(facts) + 3 + toolsStr.count > iw)
-            ? CodexTUICard.cut(facts, to: iw)
-            : CodexTUICard.lr(facts, [.s(toolsStr, dim: true)], width: iw)
-        let row2: CodexTUILine = [.s(Self.renderSparkline(r.spark), color: .accent)]
-        let cardColor: CodexTUISeg.Color = r.stopped ? .yellow : (r.failed ? .red : .green)
-        let rightTitle: CodexTUILine? = r.tokens.map { [.s("\(Self.formatCommaInt($0)) tokens", dim: true)] }
-        return CodexTUICard.renderCard(
-            width: w,
-            color: cardColor,
-            dim: true,
-            title: [stateSeg],
-            right: rightTitle,
-            body: [row1, row2]
-        )
+        return out
     }
 
     // MARK: - Live Region Builder (Bottom-Anchored, Height-Capped)
@@ -2586,52 +3003,71 @@ struct CodexTUIState: Sendable {
         var caret: (lineIndex: Int, col1Based: Int)?
     }
 
-    mutating func buildLiveLines() -> BuiltLiveRegion {
+    private struct BuiltLiveContent {
+        var content: [String]
+        var composerStartInContent: Int
+        var trimmedFront: Int
+        var edLayout: CodexTUIEditor.VisibleLayout
+        var showCaret: Bool
+    }
+
+    private mutating func buildLiveContent(
+        includeStreamingAssistant: Bool = true,
+        renderInlineCaret: Bool = false,
+        maxComposerRowsOverride: Int? = nil
+    ) -> BuiltLiveContent {
         let w = cardWidth
         let iw = max(8, w - 4)
-        let maxComposerRows = max(1, min(8, rows - 6))
+        let maxComposerRows = maxComposerRowsOverride ?? max(1, min(8, rows - 6))
         let edLayout = editor.visibleLayout(width: composerTextWidth, maxRows: maxComposerRows)
-
-        let composer = buildComposerCard(width: w, layout: edLayout)
+        let showCaretPreview = (overlay == .none)
+        let composer = buildComposerCard(width: w, layout: edLayout, renderInlineCaret: renderInlineCaret && showCaretPreview)
         var middle: [String] = []
 
         if isRunningTurn && !liveSteps.isEmpty {
             let hidden = stepsExpanded ? 0 : max(0, liveSteps.count - Self.shownStepsLimit)
             let shown = Array(liveSteps.dropFirst(hidden))
-            var cardBody: [CodexTUILine] = []
+            let rightHint: CodexTUILine? = (liveSteps.count > Self.shownStepsLimit || stepsExpanded)
+                ? [.s(stepsExpanded ? "ctrl+o fold" : "ctrl+o open", dim: true)]
+                : nil
+            let headerBar = CodexTUICard.hairline(
+                left: [.s("working", color: .accent, bold: true), .s(" · \(liveSteps.count) step\(liveSteps.count == 1 ? "" : "s")", dim: true)],
+                right: rightHint,
+                width: w
+            )
+            middle.append("")
+            middle.append(" " + CodexTUICard.serialize(headerBar))
             if hidden > 0 {
-                cardBody.append([.s("… \(hidden) earlier step\(hidden == 1 ? "" : "s")", dim: true)])
+                let hiddenRow = CodexTUICard.cut([.s("… \(hidden) earlier step\(hidden == 1 ? "" : "s")", dim: true)], to: max(8, w - 2))
+                middle.append("   " + CodexTUICard.serialize(hiddenRow))
             }
             for (i, step) in shown.enumerated() {
                 let running = (i == shown.count - 1) && step.durationMs == nil
-                cardBody.append(renderStepRow(step, running: running, width: iw))
+                let row = renderStepRow(step, running: running, width: max(8, w - 2))
+                middle.append("  " + CodexTUICard.serialize(row))
             }
-            let glyph = Self.spinnerGlyphs[(tick / 2) % Self.spinnerGlyphs.count]
-            let right: CodexTUILine = [.s("\(liveSteps.count) step\(liveSteps.count == 1 ? "" : "s")", dim: true)]
-            let foot: CodexTUILine? = (liveSteps.count > Self.shownStepsLimit || stepsExpanded)
-                ? [.s(stepsExpanded ? "ctrl+o fold" : "ctrl+o open", dim: true)]
-                : nil
-            middle.append("")
-            middle.append(contentsOf: CodexTUICard.renderCard(
-                width: w,
-                dim: true,
-                title: [.s(glyph, color: .accent), .s(" working")],
-                right: right,
-                foot: foot,
-                body: cardBody
-            ))
         }
 
         if isRunningTurn {
-            let spin = Self.spinnerGlyphs[(tick / 2) % Self.spinnerGlyphs.count]
+            let spin = Self.spinnerGlyphs[tick % Self.spinnerGlyphs.count]
             let verb = Self.workingLabel(steps: liveSteps)
             let secs = Int(max(0, Date().timeIntervalSinceReferenceDate - (turnStartedAt ?? Date().timeIntervalSinceReferenceDate)))
-            var left: CodexTUILine = [.s(spin, color: .accent), .s(" "), .s(verb), .s(" \(secs)s", dim: true)]
-            if w >= 52 {
-                left.append(contentsOf: [.s("  "), .s(Self.sparkWave(tick: tick / 2), color: .accent, dim: true)])
-            }
+            let rightPlain = w >= 30 ? "esc to stop" : (w >= 22 ? "esc" : "")
+            let rightSeg = rightPlain.isEmpty ? "" : CodexTUICard.serialize([.s(rightPlain, dim: true)])
+            let useRibbon = w >= 46
+            let ribbonStr = useRibbon ? workingRibbonShader() : ""
+            let ribbonPrefixCols = useRibbon ? 12 : 0
+            let rightReserve = rightPlain.isEmpty ? 0 : (rightPlain.count + 1)
+            let leftBudget = max(4, w - rightReserve - ribbonPrefixCols)
+            let leftLine = CodexTUICard.cut(
+                [.s(spin, color: .accent, bold: true), .s(" "), .s(verb), .s(" \(secs)s", dim: true)],
+                to: leftBudget
+            )
+            let leftVis = ribbonPrefixCols + CodexTUICard.lineWidth(leftLine)
+            let gap = rightPlain.isEmpty ? 0 : max(1, w - leftVis - rightPlain.count)
+            let ribbonPrefix = useRibbon ? ribbonStr + "  " : ""
             middle.append("")
-            middle.append(" " + CodexTUICard.serialize(CodexTUICard.lr(left, [.s("esc to stop", dim: true)], width: w)))
+            middle.append(" " + ribbonPrefix + CodexTUICard.serialize(leftLine) + (gap > 0 ? String(repeating: " ", count: gap) : "") + rightSeg)
         }
 
         if !outbox.isEmpty {
@@ -2651,7 +3087,7 @@ struct CodexTUIState: Sendable {
         switch overlay {
         case .login(let url, let code, let running):
             showCaret = false
-            let spin = Self.spinnerGlyphs[(tick / 2) % Self.spinnerGlyphs.count]
+            let spin = Self.spinnerGlyphs[tick % Self.spinnerGlyphs.count]
             var body: [CodexTUILine] = []
             if let code {
                 body.append([.s("Code: ", dim: true), .s(code, color: .accent, bold: true), .s("  (copied)", dim: true)])
@@ -2708,7 +3144,7 @@ struct CodexTUIState: Sendable {
                 let isActive = opt.slug.lowercased() == modelSlug.lowercased()
                 let namePad = opt.displayName.padding(toLength: 15, withPad: " ", startingAt: 0)
                 var left: CodexTUILine = [
-                    .s(isSel ? "▸ " : "  ", color: isSel ? .accent : nil, bold: isSel),
+                    .s(isSel ? "┃▸ " : "   ", color: isSel ? .accent : nil, bold: isSel),
                     .s(isActive ? "● " : "  ", color: isActive ? .green : nil, bold: isActive),
                     .s(namePad, color: isSel ? .accent : .cyan, bold: isSel),
                 ]
@@ -2722,22 +3158,40 @@ struct CodexTUIState: Sendable {
                 body.append([.s("  ↓ \(models.count - endIdx) more below", dim: true)])
             }
 
-            // Effort strip for the highlighted model
+            // Effort pill strip for the highlighted model (wraps cleanly so long levels like persistent never clip)
             if !models.isEmpty {
                 let curOpt = models[min(max(0, selected), models.count - 1)]
                 let levels = curOpt.supportedEfforts.isEmpty ? CodexModelCatalog.fallbackEfforts : curOpt.supportedEfforts
                 let activeEff = (draftEffort ?? curOpt.defaultEffort ?? levels.first ?? "").lowercased()
-                var effRow: CodexTUILine = [.s("  effort  ", dim: true)]
-                for (i, lvl) in levels.enumerated() {
-                    if i > 0 { effRow.append(.s(" ")) }
-                    if lvl.lowercased() == activeEff {
-                        effRow.append(.s("[\(lvl)]", color: .accent, bold: true))
-                    } else {
-                        effRow.append(.s(lvl, dim: true))
+                var effLines: [CodexTUILine] = []
+                let prefixText = "  effort:  "
+                let indentText = "           "
+                var curLine: CodexTUILine = [.s(prefixText, dim: true)]
+                var curLen = prefixText.count
+                for lvl in levels {
+                    let isAct = lvl.lowercased() == activeEff
+                    let displayLvl = (iw < 60 && lvl.lowercased() == "medium") ? "med" : lvl
+                    let token = isAct ? "[\(displayLvl)]" : displayLvl
+                    let sepLen = curLen > prefixText.count ? 3 : 0
+                    if curLen > prefixText.count && curLen + sepLen + token.count > iw {
+                        effLines.append(CodexTUICard.cut(curLine, to: iw))
+                        curLine = [.s(indentText, dim: true)]
+                        curLen = indentText.count
                     }
+                    if curLen > prefixText.count {
+                        curLine.append(.s(" · ", dim: true))
+                        curLen += 3
+                    }
+                    if isAct {
+                        curLine.append(.s(token, color: .accent, bold: true, inverse: true))
+                    } else {
+                        curLine.append(.s(token, dim: true))
+                    }
+                    curLen += token.count
                 }
+                effLines.append(CodexTUICard.cut(curLine, to: iw))
                 body.append([.s(String(repeating: "─", count: max(4, iw)), dim: true)])
-                body.append(CodexTUICard.cut(effRow, to: iw))
+                body.append(contentsOf: effLines)
             }
 
             let sourceTag = "\(modelCatalog.source.badgeLabel) · \(models.count)"
@@ -2779,7 +3233,7 @@ struct CodexTUIState: Sendable {
 
         let fixedChromeHeight = middle.count + 1 + composer.lines.count
         var streamLines: [String] = []
-        if isRunningTurn && !liveAssistantText.isEmpty {
+        if includeStreamingAssistant && isRunningTurn && !liveAssistantText.isEmpty {
             let maxStreamBudget = max(0, rows - fixedChromeHeight - 1)
             if maxStreamBudget >= 2 {
                 let md = CodexTUIMarkdown.render(liveAssistantText, blockBase: codeBlocks.count, linkBase: links.count, tints: tints)
@@ -2787,7 +3241,7 @@ struct CodexTUIState: Sendable {
                 if wrapped.count <= maxStreamBudget {
                     streamLines.append("")
                     for (i, line) in wrapped.enumerated() {
-                        let prefix = i == 0 ? " " + CodexTUICard.serialize([.s("● ", color: .accent, bold: true)]) : "   "
+                        let prefix = i == 0 ? " " + CodexTUICard.serialize([.s("◆ ", color: .accent, bold: true)]) : "   "
                         streamLines.append(prefix + line)
                     }
                 } else {
@@ -2795,7 +3249,7 @@ struct CodexTUIState: Sendable {
                     let tail = wrapped.suffix(keep)
                     let omitted = wrapped.count - tail.count
                     streamLines.append("")
-                    streamLines.append(" " + CodexTUICard.serialize([.s("● … \(omitted) lines above (shown whole when it finishes)", dim: true)]))
+                    streamLines.append(" " + CodexTUICard.serialize([.s("◆ … \(omitted) lines above (shown whole when it finishes)", dim: true)]))
                     for line in tail {
                         streamLines.append("   " + line)
                     }
@@ -2804,7 +3258,9 @@ struct CodexTUIState: Sendable {
         }
 
         var content = streamLines + middle
-        content.append("")
+        if !content.isEmpty || !renderInlineCaret {
+            content.append("")
+        }
         let composerStartInContent = content.count
         content.append(contentsOf: composer.lines)
 
@@ -2814,18 +3270,53 @@ struct CodexTUIState: Sendable {
             content = Array(content.dropFirst(trimmedFront))
         }
 
-        let anchorGap = Self.anchorGap(rows: rows, staticLines: staticLineCount, liveHeight: content.count)
-        var finalLines: [String] = []
-        if anchorGap > 0 {
-            finalLines.append(contentsOf: Array(repeating: "", count: anchorGap))
+        return BuiltLiveContent(
+            content: content,
+            composerStartInContent: composerStartInContent,
+            trimmedFront: trimmedFront,
+            edLayout: edLayout,
+            showCaret: showCaret
+        )
+    }
+
+    mutating func buildLiveLines() -> BuiltLiveRegion {
+        let w = cardWidth
+        let built = buildLiveContent()
+        let content = built.content
+
+        var heroPrefix: [String] = []
+        if heroLive && staticLineCount == 0 {
+            let candidate = renderHeroHeader(cwd: cwd, width: w, phase: shaderPhase, useCache: true)
+            if candidate.count + content.count <= rows {
+                heroPrefix = candidate
+            }
+        }
+
+        let baseAnchor = Self.anchorGap(
+            rows: rows,
+            staticLines: staticLineCount + heroPrefix.count,
+            liveHeight: 0
+        )
+        liveFloor = min(rows, max(liveFloor, content.count))
+        let targetLiveHeight: Int
+        if heroPrefix.isEmpty {
+            targetLiveHeight = min(rows, max(baseAnchor, liveFloor))
+        } else {
+            targetLiveHeight = max(0, rows - heroPrefix.count)
+        }
+        let spacer = max(0, targetLiveHeight - content.count)
+
+        var finalLines: [String] = heroPrefix
+        if spacer > 0 {
+            finalLines.append(contentsOf: Array(repeating: "", count: spacer))
         }
         finalLines.append(contentsOf: content)
 
         let caret: (lineIndex: Int, col1Based: Int)?
-        if showCaret {
-            let composerTopIdx = anchorGap + max(0, composerStartInContent - trimmedFront)
-            let caretLineIdx = min(finalLines.count - 1, composerTopIdx + 1 + edLayout.cursorRow)
-            let caretCol1 = 6 + edLayout.cursorCol
+        if built.showCaret {
+            let composerTopIdx = heroPrefix.count + spacer + max(0, built.composerStartInContent - built.trimmedFront)
+            let caretLineIdx = min(finalLines.count - 1, composerTopIdx + 1 + built.edLayout.cursorRow)
+            let caretCol1 = 6 + built.edLayout.cursorCol
             caret = (caretLineIdx, caretCol1)
         } else {
             caret = nil
@@ -2834,34 +3325,104 @@ struct CodexTUIState: Sendable {
         return BuiltLiveRegion(lines: finalLines, caret: caret)
     }
 
-    private func buildComposerCard(width w: Int, layout: CodexTUIEditor.VisibleLayout) -> (lines: [String], cursorRow: Int, cursorCol: Int) {
+    /// Builds the pinned bottom SwiftTerm pane (working steps, mini-aurora ribbon, outbox, overlays, and composer)
+    /// with zero trailing CRLF (never scrolls internally) and an explicit accent block caret cell.
+    mutating func buildPinnedLivePane() -> (ansi: String, rows: Int, lines: [String]) {
+        let maxComposerRows = max(1, min(6, pinnedMaxRows - 2))
+        let edLayout = editor.visibleLayout(width: composerTextWidth, maxRows: maxComposerRows)
+        let built = buildLiveContent(includeStreamingAssistant: false, renderInlineCaret: true, maxComposerRowsOverride: maxComposerRows)
+
+        // Strip leading blank spacer from pinned chrome so there is zero double-blank gap below the transcript.
+        var lines = built.content
+        var droppedLeading = 0
+        while let first = lines.first, first.isEmpty {
+            lines.removeFirst()
+            droppedLeading += 1
+        }
+        let maxPinned = max(3, pinnedMaxRows)
+        var trimmedFront = 0
+        if lines.count > maxPinned {
+            trimmedFront = lines.count - maxPinned
+            lines = Array(lines.dropFirst(trimmedFront))
+        }
+
+        var out = Self.syncStart + Self.cursorHide + "\u{1B}[H"
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 { out += "\r\n" }
+            out += "\u{1B}[2K" + line
+        }
+        out += "\u{1B}[J"
+        if built.showCaret && !lines.isEmpty {
+            let composerTop = max(0, built.composerStartInContent - built.trimmedFront - droppedLeading - trimmedFront)
+            let caretLineIdx = min(lines.count - 1, composerTop + 1 + edLayout.cursorRow)
+            let caretCol1 = min(max(1, cols), 6 + edLayout.cursorCol)
+            out += "\u{1B}[\(caretLineIdx + 1);\(caretCol1)H"
+            lastParkedCursor = (caretLineIdx, caretCol1)
+        } else {
+            lastParkedCursor = nil
+        }
+        out += Self.syncEnd
+        return (out, lines.count, lines)
+    }
+
+    private func buildComposerCard(
+        width w: Int,
+        layout: CodexTUIEditor.VisibleLayout,
+        renderInlineCaret: Bool = false
+    ) -> (lines: [String], cursorRow: Int, cursorCol: Int) {
         let narrow = w < 52
-        let effortSuffix = reasoningEffort.map { " · \($0)" } ?? ""
-        let title: CodexTUILine = [.s("codex", color: .accent, bold: true), .s(" · \(modelName)\(effortSuffix)", dim: true)]
-        let right: CodexTUILine? = narrow ? nil : [.s(cwd, dim: true)]
-        let footText = narrow
-            ? "/ cmds · ⏎ send · ^d exit"
-            : "/ commands · ⏎ send · ctrl+o steps · ctrl+d exit"
+        var title: CodexTUILine = [
+            .s("codex", color: .accent, bold: true),
+            .s(" · ", dim: true),
+            .s(modelName, color: .cyan, bold: true)
+        ]
+        if let eff = reasoningEffort {
+            title.append(.s(" · \(eff)", dim: true))
+        }
+        let right: CodexTUILine? = narrow ? nil : [.s("OPad", dim: true)]
+        let footText: String
+        if narrow {
+            footText = "/model · ⏎ send · ^d exit"
+        } else if w < 70 {
+            footText = "/model · /effort · ⏎ send · ^o steps · ^d exit"
+        } else {
+            footText = "/model · /effort · ⏎ send · ctrl+o steps · ctrl+d exit"
+        }
         let foot: CodexTUILine = [.s(footText, dim: true)]
         let footR: CodexTUILine? = (!narrow && threadId != nil) ? [.s(String(threadId!.prefix(8)), dim: true)] : nil
 
         let selection = editor.selectionSpan
+        let maxTextCols = composerTextWidth
         var body: [CodexTUILine] = []
         for (idx, row) in layout.visibleRows.enumerated() {
             let promptPrefix: CodexTUISeg = (idx == 0 && layout.viewTop == 0)
                 ? .s("❯ ", color: .accent, bold: true)
                 : .s("  ", dim: true)
-            let rowSegs = renderEditorRow(row, selection: selection)
+            let inlineCaretCol: Int? = (renderInlineCaret && selection == nil && idx == layout.cursorRow)
+                ? min(max(0, layout.cursorCol), max(0, maxTextCols - 1))
+                : nil
             if editor.isEmpty && idx == 0 {
                 let placeholder = isRunningTurn ? "Queue a follow-up…" : "Ask Codex anything…"
-                body.append([promptPrefix, .s(placeholder, dim: true)])
+                if renderInlineCaret {
+                    let firstCh = String(placeholder.prefix(1))
+                    let rest = String(placeholder.dropFirst())
+                    body.append([
+                        promptPrefix,
+                        .s(firstCh, color: .accent, bold: true, inverse: true),
+                        .s(rest, dim: true)
+                    ])
+                } else {
+                    body.append([promptPrefix, .s(placeholder, dim: true)])
+                }
             } else {
+                let rowSegs = renderEditorRow(row, selection: selection, caretCol: inlineCaretCol)
                 body.append([promptPrefix] + rowSegs)
             }
         }
         let lines = CodexTUICard.renderCard(
             width: w,
-            dim: true,
+            color: isRunningTurn ? nil : .accent,
+            dim: isRunningTurn,
             title: title,
             right: right,
             foot: foot,
@@ -2871,10 +3432,35 @@ struct CodexTUIState: Sendable {
         return (lines, layout.cursorRow, layout.cursorCol)
     }
 
-    private func renderEditorRow(_ row: CodexTUIEditor.Row, selection: (Int, Int)?) -> CodexTUILine {
+    private func renderEditorRow(_ row: CodexTUIEditor.Row, selection: (Int, Int)?, caretCol: Int? = nil) -> CodexTUILine {
+        let text = row.start < row.end ? CodexTUIEditor.slice(editor.value, from: row.start, to: row.end) : ""
+        if let caretCol, selection == nil {
+            var before = ""
+            var caretChar = " "
+            var after = ""
+            var col = 0
+            var placed = false
+            for ch in text {
+                let cw = max(1, CodexTUIWidth.displayWidth(String(ch)))
+                if !placed && col >= caretCol {
+                    caretChar = String(ch)
+                    placed = true
+                } else if !placed {
+                    before.append(ch)
+                } else {
+                    after.append(ch)
+                }
+                col += cw
+            }
+            var segs: CodexTUILine = []
+            if !before.isEmpty { segs.append(.s(before)) }
+            segs.append(.s(caretChar, color: .accent, bold: true, inverse: true))
+            if !after.isEmpty { segs.append(.s(after)) }
+            return segs
+        }
         guard row.start < row.end else { return [] }
         guard let (selA, selB) = selection, selB > row.start && selA < row.end else {
-            return [.s(CodexTUIEditor.slice(editor.value, from: row.start, to: row.end))]
+            return [.s(text)]
         }
         let a = max(row.start, selA)
         let b = min(row.end, selB)
@@ -2906,27 +3492,36 @@ struct CodexTUIState: Sendable {
         switch first {
         case "cat", "head", "tail", "sed", "nl", "ls", "stat": return "Read"
         case "rg", "grep", "find", "fd": return "Search"
+        case "curl", "wget": return "Web"
         default: return "Bash"
         }
     }
 
     private static func workingLabel(steps: [ToolStep]) -> String {
-        guard let last = steps.last, last.durationMs == nil else { return "Working…" }
+        guard let last = steps.last, last.durationMs == nil else {
+            return steps.isEmpty ? "Thinking…" : "Working…"
+        }
         let verb: String
         switch last.tool {
         case "Read": verb = "Reading"
-        case "Edit": verb = "Editing"
+        case "Edit", "Write": verb = "Editing"
         case "Search": verb = "Searching"
+        case "Web": verb = "Fetching"
         default: verb = "Running"
         }
-        let shortArg = last.arg.count > 36 ? String(last.arg.prefix(35)) + "…" : last.arg
+        let shortArg = last.arg.count > 34 ? String(last.arg.prefix(33)) + "…" : last.arg
         return shortArg.isEmpty ? "\(verb)…" : "\(verb) \(shortArg)…"
     }
 
     private static func formatStepMs(_ ms: Int) -> String {
-        if ms < 1000 { return "<1s" }
-        let sec = Double(ms) / 1000.0
+        let sec = max(0.1, Double(ms) / 1000.0)
         return sec < 10 ? String(format: "%.1fs", sec) : "\(Int(sec.rounded()))s"
+    }
+
+    static func formatCompactTokens(_ n: Int) -> String {
+        if n < 1_000 { return "\(n) tok" }
+        if n < 1_000_000 { return String(format: "%.1fk tok", Double(n) / 1000.0) }
+        return String(format: "%.2fM tok", Double(n) / 1_000_000.0)
     }
 
     private static func formatElapsed(_ sec: Double) -> String {

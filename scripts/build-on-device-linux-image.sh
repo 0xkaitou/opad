@@ -513,18 +513,108 @@ EOF
 cat << 'EOF' > "$ROOTFS/etc/profile.d/opad-codex.sh"
 # OPad On-Device Linux — automatic device-auth, --no-daemon & direct-tools helper for OpenAI Codex CLI
 _opad_ensure_codex_catalog() {
-  local _bin="/usr/local/bin/codex"
+  local _bin="${OPAD_CODEX_BIN:-/usr/local/bin/codex}"
   local _home="${CODEX_HOME:-/root/.codex}"
   local _cache="$_home/models_cache.json"
   local _cat="$_home/models-direct.json"
-  if [ -x /usr/local/bin/codex-code-mode-host ] || [ ! -x "$_bin" ]; then
+  local _auth="$_home/auth.json"
+  local _stamp="$_home/.models_sync_attempt"
+  if [ -x "${OPAD_CODEX_HOST_BIN:-/usr/local/bin/codex-code-mode-host}" ] || [ ! -x "$_bin" ]; then
     return 1
   fi
-  if [ ! -s "$_cat" ] || [ "$_bin" -nt "$_cat" ] || { [ -s "$_cache" ] && [ "$_cache" -nt "$_cat" ]; }; then
+  local _need_py=0
+  if [ ! -s "$_cat" ] || [ "$_bin" -nt "$_cat" ]; then
+    _need_py=1
+  elif [ -s "$_cache" ] && [ "$_cache" -nt "$_cat" ]; then
+    _need_py=1
+  elif ! grep -q '"gpt-6.3-astra"' "$_cat" 2>/dev/null || grep -qE '"use_responses_lite"[[:space:]]*:[[:space:]]*true' "$_cat" 2>/dev/null; then
+    _need_py=1
+  elif [ -s "$_auth" ]; then
+    if [ ! -s "$_cache" ]; then
+      if [ ! -f "$_stamp" ] || [ "$_auth" -nt "$_stamp" ] || [ -n "$(find "$_stamp" -mmin +14 2>/dev/null)" ]; then
+        _need_py=1
+      fi
+    elif [ -n "$(find "$_cache" -mmin +14 2>/dev/null)" ]; then
+      if [ ! -f "$_stamp" ] || [ "$_auth" -nt "$_stamp" ] || [ -n "$(find "$_stamp" -mmin +14 2>/dev/null)" ]; then
+        _need_py=1
+      fi
+    fi
+  fi
+  if [ "$_need_py" -eq 1 ]; then
     mkdir -p "$_home" 2>/dev/null || true
     python3 -c '
-import json, os, subprocess, sys
-bin_path, cache_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+import copy, json, os, re, subprocess, sys, time, urllib.request
+
+bin_path, cache_path, out_path, auth_path, stamp_path = sys.argv[1:6]
+now = time.time()
+
+def is_fresh(path, ttl):
+    return os.path.isfile(path) and (now - os.path.getmtime(path)) < ttl
+
+auth_exists = os.path.isfile(auth_path) and os.path.getsize(auth_path) > 0
+cache_stale = (not os.path.isfile(cache_path)) or os.path.getsize(cache_path) == 0 or (not is_fresh(cache_path, 900))
+stamp_recent = is_fresh(stamp_path, 900) and ((not auth_exists) or os.path.getmtime(stamp_path) >= os.path.getmtime(auth_path))
+
+if auth_exists and cache_stale and not stamp_recent:
+    try:
+        with open(stamp_path, "w", encoding="utf-8") as sf:
+            sf.write(str(int(now)))
+    except Exception:
+        pass
+    try:
+        with open(auth_path, "r", encoding="utf-8") as af:
+            auth = json.load(af)
+        tokens = auth.get("tokens") if isinstance(auth, dict) else None
+        access_token = tokens.get("access_token") if isinstance(tokens, dict) else None
+        account_id = tokens.get("account_id") if isinstance(tokens, dict) else None
+        if isinstance(access_token, str) and access_token.strip():
+            ver = "0.177.1"
+            try:
+                vout = subprocess.check_output([bin_path, "--version"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+                m = re.search(r"(\d+\.\d+\.\d+)", vout)
+                if m:
+                    ver = m.group(1)
+            except Exception:
+                pass
+            url = os.environ.get("OPAD_CODEX_MODELS_URL") or ("https://chatgpt.com/backend-api/codex/models?client_version=" + ver)
+            hdrs = {
+                "Authorization": "Bearer " + access_token.strip(),
+                "User-Agent": "codex_cli_rs/" + ver,
+                "Accept": "application/json",
+            }
+            if isinstance(account_id, str) and account_id.strip():
+                hdrs["ChatGPT-Account-Id"] = account_id.strip()
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            remote = json.loads(raw)
+            if isinstance(remote, dict) and isinstance(remote.get("models"), list) and len(remote["models"]) > 0:
+                ctmp = cache_path + ".opad.tmp"
+                with open(ctmp, "w", encoding="utf-8") as cf:
+                    json.dump(remote, cf, separators=(",", ":"))
+                os.replace(ctmp, cache_path)
+    except Exception:
+        pass
+
+needs_rebuild = (not os.path.isfile(out_path)) or os.path.getsize(out_path) == 0
+if not needs_rebuild:
+    try:
+        out_mtime = os.path.getmtime(out_path)
+        if os.path.getmtime(bin_path) > out_mtime:
+            needs_rebuild = True
+        elif os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0 and os.path.getmtime(cache_path) > out_mtime:
+            needs_rebuild = True
+        else:
+            existing = json.load(open(out_path, "r", encoding="utf-8"))
+            mods = existing.get("models") if isinstance(existing, dict) else None
+            if not isinstance(mods, list) or not any(isinstance(m, dict) and m.get("slug") == "gpt-6.3-astra" for m in mods) or any(isinstance(m, dict) and m.get("use_responses_lite") for m in mods):
+                needs_rebuild = True
+    except Exception:
+        needs_rebuild = True
+
+if not needs_rebuild:
+    sys.exit(0)
+
 data = None
 if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
     try:
@@ -539,14 +629,43 @@ if data is None:
     if idx < 0:
         sys.exit(1)
     data = json.loads(raw[idx:])
-for m in data.get("models", []):
+
+models = data.get("models")
+if not isinstance(models, list):
+    sys.exit(1)
+
+for m in models:
     if isinstance(m, dict):
         m.pop("tool_mode", None)
+        m["use_responses_lite"] = False
+
+has_63 = any(isinstance(m, dict) and m.get("slug") == "gpt-6.3-astra" for m in models)
+if not has_63:
+    base = next((m for m in models if isinstance(m, dict) and m.get("slug") == "gpt-6.2-astra"), None)
+    if base is not None:
+        m63 = copy.deepcopy(base)
+        m63["slug"] = "gpt-6.3-astra"
+        m63["display_name"] = "GPT-6.3-Astra"
+        m63["description"] = "Our most capable and intuitive model."
+        m63["priority"] = 0
+        m63["visibility"] = "list"
+        m63["minimal_client_version"] = "0.177.0"
+        m63["default_reasoning_level"] = "low"
+        m63.pop("tool_mode", None)
+        m63["use_responses_lite"] = False
+        levels = m63.get("supported_reasoning_levels")
+        if not isinstance(levels, list):
+            levels = []
+        if not any((isinstance(lv, dict) and lv.get("effort") == "persistent") or lv == "persistent" for lv in levels):
+            levels.append({"effort": "persistent", "description": "Keep working on long-running tasks"})
+        m63["supported_reasoning_levels"] = levels
+        models.insert(0, m63)
+
 tmp = out_path + ".opad.tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, separators=(",", ":"))
 os.replace(tmp, out_path)
-' "$_bin" "$_cache" "$_cat" 2>/dev/null || return 1
+' "$_bin" "$_cache" "$_cat" "$_auth" "$_stamp" 2>/dev/null || return 1
   fi
   [ -s "$_cat" ]
 }
@@ -675,6 +794,10 @@ Use it whenever the user asks about or wants to control their iPad workspaces, t
   * Clickable notification jumping to Workspace `N`: `curl -sS -X POST "$OPAD_URL/v1/notify" -H 'Content-Type: application/json' -d '{"summary":"Done","body":"Ready on Workspace 2","app":"Codex","workspace":2}'`
   * Visual snapshot of background Workspace `N` (including Sketchpad drawings, zero workspace switch): `curl -sS "$OPAD_URL/v1/screen?workspace=2" -o /tmp/ws2.png` (or `opad-ctl screenshot --workspace 2 -o /tmp/ws2.png`)
   * Sketchpad art quality: preserve aspect ratio using ONE uniform scale from `/v1/what?tiles=1&workspace=N` (~1.48:1 landscape), center `(cx,cy)`, and use crisp `width: 4..10` outlines (`12..18` max bold accents; `pen`/`monoline`) instead of 40–64 pt blobs.
+- **Local Web / Landing Page Preview (`/sites/`):**
+  * Write HTML/CSS/JS prototypes into `~/ipad/Sites/<name>/index.html` (`/workspace/Sites/<name>/index.html` = OPad `Documents/Sites/<name>/index.html`).
+  * Open live preview in a tiled OPad Browser: `opad-ctl open web --url http://127.0.0.1:8491/sites/<name>/` (or `curl -sS -X POST "$OPAD_URL/v1/open" -H 'Content-Type: application/json' -d '{"kind":"web","address":"http://127.0.0.1:8491/sites/<name>/"}'`).
+  * Visually inspect with `opad-ctl screenshot` and reload instantaneously after edits with `opad-ctl web reload` (`Cache-Control: no-store`).
 - **Skills:** Read `~/.agents/skills/opad-use/SKILL.md` for full OPad Use v3 recipes (`bg`, `batch`, `pipe`, `--som`, `fingerprint`); custom user skills in `~/ipad/Skills/<name>/SKILL.md` are auto-linked into `~/.agents/skills/` and `~/.codex/skills/`.
 <!-- # END OPAD GUIDE -->
 EOF
@@ -773,6 +896,11 @@ Standalone, zero-dependency MIT CLI (`tools/opad-ctl`) for driving OPad over its
    opad-ctl route list
    ```
 
+
+## Local Web / Landing Page Preview (`/sites/`)
+- Write HTML/CSS/JS prototypes into `~/ipad/Sites/<name>/index.html` (OPad `Documents/Sites/<name>/index.html`).
+- Open live preview in a tiled OPad Browser: `opad-ctl open web --url http://127.0.0.1:8491/sites/<name>/` (or `POST /v1/open {"kind":"web","address":"http://127.0.0.1:8491/sites/<name>/"}`).
+- Visually inspect with `opad-ctl screenshot` and reload after edits with `opad-ctl web reload` (served loopback-only with `Cache-Control: no-store`).
 ## Endpoint Setup
 
 ```bash

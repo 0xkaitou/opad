@@ -648,6 +648,9 @@ struct OmarchyMenuView: View {
         case .captureActiveTile:
             wm.dismiss()
             wm.run("capture-annotate")
+        case .captureLong:
+            wm.dismiss()
+            wm.run("capture-long")
         case .toggleScreenRecording:
             wm.dismiss()
             wm.run("capture-record")

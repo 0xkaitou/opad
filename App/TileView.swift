@@ -808,7 +808,12 @@ struct TerminalTile: View {
                 }
                 guard let binding = wm.match(key.keyCode, flags: flags) else { return false }
                 wm.run(binding.action,hardware:true); return true
-            }.padding(ShellGeometry.terminalPadding)
+            }.padding(EdgeInsets(
+                top: ShellGeometry.terminalPadding,
+                leading: ShellGeometry.terminalPadding,
+                bottom: (session.codexTUIActive && session.codexLivePaneRows > 0) ? 4 : ShellGeometry.terminalPadding,
+                trailing: ShellGeometry.terminalPadding
+            ))
             .overlay {
                 if tile.kind == .codex {
                     let profile = OnDeviceLinux.defaultProfile
@@ -830,6 +835,16 @@ struct TerminalTile: View {
                         }
                     }
                 }
+            }
+            if session.codexTUIActive && session.codexLivePaneRows > 0 {
+                CodexPinnedLiveSurface(session: session, theme: wm.theme, shown: shown)
+                    .frame(height: session.codexLivePaneHeight())
+                    .padding(EdgeInsets(
+                        top: 0,
+                        leading: ShellGeometry.terminalPadding,
+                        bottom: ShellGeometry.terminalPadding,
+                        trailing: ShellGeometry.terminalPadding
+                    ))
             }
             if let progress = session.uploadProgress {
                 ProgressView(value: progress).tint(Color(wm.theme.accent)).accessibilityLabel("Image upload")
@@ -875,6 +890,9 @@ struct TerminalTile: View {
             }
             session.onCodexNotification = { [weak manager] event in
                 manager?.deliverAgentNotification(agent: "Codex", event: event, tile: sourceID)
+            }
+            session.onCodexLongScreenshot = { [weak manager] in
+                manager?.captureLongScreenshot(forTileID: sourceID)
             }
             session.onUploadComplete = { [weak manager] path in
                 manager?.notifications.post(title: "Uploaded to terminal", body: path, kind: .confirmation)

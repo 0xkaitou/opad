@@ -3,7 +3,10 @@ import UIKit
 
 /// Runs control-API commands against the shell. Foreground-only like the other listeners.
 @MainActor final class ControlController {
-    var config = ControlConfig() { didSet { if config != oldValue { apply(from: oldValue) } } }
+    var config = ControlConfig() { didSet { if config != oldValue { apply(from: oldValue, oldPreview: loopbackPreviewEnabled) } } }
+    /// Keeps `:8491` bound for loopback-only `/sites/` previews while On-Device Linux is running,
+    /// even when external LAN/mesh Control API is disabled (all `/v1/*` routes remain refused).
+    var loopbackPreviewEnabled = false { didSet { if loopbackPreviewEnabled != oldValue { apply(from: config, oldPreview: oldValue) } } }
     weak var wm: WindowManager?
     private let http = HTTPListener(label: "control")
     private let current = RouterBox()
@@ -22,17 +25,30 @@ import UIKit
         }
     }
 
-    private func apply(from old: ControlConfig) {
-        switch ControlConfig.listenerChange(from: old, to: config, listening: listening) {
-        case .none: return
-        case .stop: http.stop(); listening = false; current.router = nil
-        case .swapRouter: current.router = ControlRouter(config: config, host: UIDevice.current.name)
-        case .start: start()
+    private func makeRouter() -> ControlRouter {
+        ControlRouter(
+            config: config,
+            host: UIDevice.current.name,
+            sitesRoot: wm?.documents.appendingPathComponent("Sites", isDirectory: true)
+        )
+    }
+
+    private func apply(from old: ControlConfig, oldPreview: Bool) {
+        let shouldListen = config.isEnabled || loopbackPreviewEnabled
+        guard shouldListen else {
+            if listening { http.stop(); listening = false; current.router = nil }
+            return
+        }
+        let portChanged = listening && old.listenPort != config.listenPort
+        if !listening || portChanged {
+            start()
+        } else if old != config || oldPreview != loopbackPreviewEnabled || current.router?.sitesRoot == nil {
+            current.router = makeRouter()
         }
     }
 
     private func start() {
-        current.router = ControlRouter(config: config, host: UIDevice.current.name)
+        current.router = makeRouter()
         listening = true
         let box = current
         http.start(port: config.listenPort) { [weak self] req in

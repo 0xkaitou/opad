@@ -247,6 +247,7 @@ struct TileContext: Equatable {
         set { transients.osd = newValue }
     }
     private var dictationStandbyCancellable: AnyCancellable?
+    private var linuxSitesCancellable: AnyCancellable?
     @Published var urgent: Set<Int> = []
     var bellToast: String? {
         get { transients.bellToast }
@@ -415,6 +416,12 @@ struct TileContext: Equatable {
         clipboardSync.config = seed.clipboardSync ?? ClipboardSyncConfig()
         control.wm = self
         control.config = seed.control ?? ControlConfig()
+        linuxSitesCancellable = onDeviceLinux.$state
+            .map { if case .running = $0 { return true }; return false }
+            .removeDuplicates()
+            .sink { [weak self] running in
+                self?.control.loopbackPreviewEnabled = running
+            }
         ShellSight.shared.attach(self)
         fileServer.config = seed.fileServer ?? FileServerConfig()
         configDiskBytes = try? Data(contentsOf: configFile)
@@ -1366,6 +1373,89 @@ struct TileContext: Equatable {
         }
     }
 
+    /// Hold ⌥⇧C → L / Omarchy Menu → Long Screenshot / Codex `/shot`:
+    /// Captures the full scrollable terminal/Codex buffer or scrollable web page into one crisp PNG,
+    /// saves it to `Documents/Captures/long-YYYYMMDD-HHMMSS.png`, copies PNG to clipboard, and opens Capture Corner.
+    func captureLongScreenshot(forTileID explicitTileID: UUID? = nil) {
+        if capturePreview.shape != .hidden { capturePreview.dismiss() }
+        if let window = sceneWindow {
+            let targetRect = captureTarget(wholeWorkspace: false, in: window)
+            if CaptureAnnotate.containsSecureField(in: window, rect: targetRect) {
+                notifications.post(title: "Capture blocked on secure input", kind: .warning)
+                return
+            }
+        }
+
+        let targetTile: Tile? = {
+            if let explicitTileID {
+                return desk.spaces.lazy.flatMap { ws in ws.root?.tiles ?? [] }.first(where: { $0.id == explicitTileID })
+                    ?? (desk.scratchpad?.tile.id == explicitTileID ? desk.scratchpad?.tile : nil)
+            }
+            return currentTile
+        }()
+
+        guard let tile = targetTile else {
+            captureAndAnnotate(wholeWorkspace: false)
+            return
+        }
+
+        if (tile.kind == .terminal || tile.kind == .codex),
+           let session = remote.sessions[tile.id],
+           let rendered = LongScreenshotCapture.captureTerminal(session: session, theme: theme) {
+            deliverLongScreenshot(image: rendered.image, detailLabel: "\(rendered.rowCount) rows")
+            return
+        }
+
+        if tile.kind == .web,
+           let surfaces = webSurfaces.object(forKey: tile.id as NSUUID),
+           let web = surfaces.browserContainer?.activeWebView ?? surfaces.web {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let rendered = await LongScreenshotCapture.captureWebView(web) {
+                    self.deliverLongScreenshot(image: rendered.image, detailLabel: "\(rendered.sliceCount) screens")
+                } else {
+                    self.captureAndAnnotate(wholeWorkspace: false)
+                }
+            }
+            return
+        }
+
+        captureAndAnnotate(wholeWorkspace: false)
+    }
+
+    private func deliverLongScreenshot(image: UIImage, detailLabel: String) {
+        guard let png = image.pngData(), let cg = image.cgImage else {
+            notifications.post(title: "Could not render long screenshot", kind: .error)
+            return
+        }
+        let fileName = LongScreenshotRenderer.fileName()
+        let capturesDir = documents.appendingPathComponent("Captures", isDirectory: true)
+        var savedURL: URL? = nil
+        do {
+            try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+            let dest = capturesDir.appendingPathComponent(fileName)
+            try png.write(to: dest, options: [.atomic, .completeFileProtection])
+            savedURL = dest
+        } catch {
+            // Still deliver to clipboard & Capture Corner even if disk write fails.
+        }
+        AppPasteboard.board.setData(png, forPasteboardType: "public.png")
+        let media = CapturedMedia(
+            kind: .image,
+            data: png,
+            width: cg.width,
+            height: cg.height,
+            name: fileName,
+            fileURL: savedURL
+        )
+        showCapture(media)
+        notifications.post(
+            title: "Long screenshot saved",
+            body: "\(cg.width)×\(cg.height) · \(detailLabel) · copied",
+            kind: .confirmation
+        )
+    }
+
     /// ⌥⇧A: the keyboard way to annotate. With a card up, its capture opens in Pencil; otherwise a fresh capture does.
     func captureToPencil() {
         if let media = capturePreview.current, media.kind == .image {
@@ -1554,6 +1644,7 @@ struct TileContext: Equatable {
         if action.hasPrefix("web-") { webCommand = (UUID(), action); return }
         if action == "capture-annotate" || action == "capture-window" { dismiss(); captureAndAnnotate(wholeWorkspace: false); return }
         if action == "capture-workspace" { dismiss(); captureAndAnnotate(wholeWorkspace: true); return }
+        if action == "capture-long" { dismiss(); captureLongScreenshot(); return }
         if action == ScreenRecorderPolicy.actionName { dismiss(); toggleScreenRecording(); return }
         if action == "capture-pencil" { dismiss(); captureToPencil(); return }
         if action == "capture-modes" { dismiss(); openCaptureModes(); return }
@@ -2417,6 +2508,7 @@ final class ShellWindow: UIWindow {
         case .keyboardF: return .letter("F")
         case .keyboardS: return .letter("S")
         case .keyboardL: return .letter("L")
+        case .keyboardH: return .letter("H")
         case .keyboardR: return .letter("R")
         default: return .other
         }

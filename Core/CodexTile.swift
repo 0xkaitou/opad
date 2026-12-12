@@ -383,6 +383,7 @@ struct CodexModelCatalog: Equatable, Sendable {
     static let fallback = CodexModelCatalog(
         source: .fallback,
         models: [
+            CodexModelOption(slug: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", description: "Our most capable and intuitive model.", priority: 0, defaultEffort: "low", supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]),
             CodexModelOption(slug: "gpt-6-astra", displayName: "GPT-6-Astra", description: "Default ChatGPT OAuth coding model", priority: 1, defaultEffort: "low", supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"]),
             CodexModelOption(slug: "gpt-5.4", displayName: "GPT-5.4", description: "General purpose coding model", priority: 2, defaultEffort: "medium", supportedEfforts: fallbackEfforts),
             CodexModelOption(slug: "gpt-5.3-codex", displayName: "GPT-5.3-Codex", description: "Codex-tuned coding model", priority: 3, defaultEffort: "medium", supportedEfforts: fallbackEfforts),
@@ -505,7 +506,7 @@ enum CodexCommandBuilder {
     static let effortPreferenceKey = "opad.codex.effort"
     /// Verified default model for ChatGPT OAuth accounts (never silently falls back to API-only catalog entry #0).
     static let defaultModel = "gpt-6-astra"
-    static let modelPresets = ["gpt-6-astra", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"]
+    static let modelPresets = ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"]
 
     static func resolvedModel(_ raw: String?) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -542,15 +543,21 @@ import json, os, subprocess, sys
 home = os.environ.get("CODEX_HOME") or "/root/.codex"
 cache_p = os.path.join(home, "models_cache.json")
 direct_p = os.path.join(home, "models-direct.json")
-src = "builtin"
+has_account = False
+if os.path.isfile(cache_p) and os.path.getsize(cache_p) > 0:
+    try:
+        ac = json.load(open(cache_p, "r", encoding="utf-8"))
+        has_account = isinstance(ac, dict) and isinstance(ac.get("models"), list) and len(ac["models"]) > 0
+    except Exception:
+        has_account = False
+src = "account" if has_account else "builtin"
 data = None
-for label, path in (("account", cache_p), ("builtin", direct_p)):
+for path in (direct_p, cache_p):
     if os.path.isfile(path) and os.path.getsize(path) > 0:
         try:
             cand = json.load(open(path, "r", encoding="utf-8"))
             if isinstance(cand, dict) and isinstance(cand.get("models"), list) and len(cand["models"]) > 0:
                 data = cand
-                src = label
                 break
         except Exception:
             pass
@@ -593,7 +600,7 @@ models.sort(key=lambda x: (x["priority"], x["slug"].lower()))
 print(json.dumps({"source": src, "models": models}, separators=(",", ":")))
 """#
         let b64 = Data(py.utf8).base64EncodedString()
-        return "export CODEX_HOME=/root/.codex; printf '%s' '\(b64)' | base64 -d | python3 -"
+        return "export CODEX_HOME=/root/.codex; [ -r /etc/profile.d/opad-codex.sh ] && . /etc/profile.d/opad-codex.sh; type _opad_ensure_codex_catalog >/dev/null 2>&1 && _opad_ensure_codex_catalog >/dev/null 2>&1 || true; printf '%s' '\(b64)' | base64 -d | python3 -"
     }
 
     /// Builds the exact non-interactive `codex exec --json` or `codex exec resume --json` command
@@ -887,6 +894,7 @@ enum CodexPathFormatter {
             return opt.displayName
         }
         switch lower {
+        case "gpt-6.3-astra": return "GPT-6.3-Astra"
         case "gpt-6-astra": return "GPT-6-Astra"
         case "gpt-6.2-sol": return "GPT-6.2-Sol"
         case "gpt-6.2-astra": return "GPT-6.2-Astra"

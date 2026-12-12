@@ -22,7 +22,7 @@ Set up OPad (https://github.com/0xkaitou/opad) so my iPad drives this computer o
    Local.xcconfig, find my iPad with `xcrun devicectl list devices`, then run
    scripts/setup-mac.sh --device <ID> --seed-host <user>@<address> --seed-name <this machine's name>
    so OPad installs already paired with this computer.
-   On Linux (no Xcode): tell me to install OPad-v0.3.0.ipa from the Releases page with
+   On Linux (no Xcode): tell me to install OPad-v0.3.1.ipa from the Releases page with
    AltStore or SideStore, then open OPad's Terminal, press Enter on "SSH Host & Agent"
    in the Setup TUI, and run the 1-line `scripts/pair.sh` command it shows on this computer.
 ```
@@ -33,7 +33,7 @@ When OPad opens, click the Dock's Terminal (or press Option–Return). A pre-pai
 
 | Way | What to do |
 |---|---|
-| **AltStore / SideStore** | Download `OPad-v0.3.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
+| **AltStore / SideStore** | Download `OPad-v0.3.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) and open it in AltStore or SideStore. Works with any free Apple ID. For zero-form SSH pairing, press Enter on **SSH Host & Agent** in OPad's Setup TUI and run the 1-line `scripts/pair.sh` command on your Mac or Linux computer (installs an Ed25519 key into `~/.ssh/authorized_keys` and prompts `Accept? [Y/n]` on the iPad). |
 | **Xcode (Mac)** | `git clone https://github.com/0xkaitou/opad.git`, then run the `OPad` scheme with any free Apple ID ([details](#install-from-macos-over-usb-c)). The default build uses `OPAD_MANAGED_WIFI = NO`. A paid Apple Developer account can add `OPAD_MANAGED_WIFI = YES` to `Local.xcconfig` for the live network name and Saved Wi-Fi. |
 | **Agent Skill** | Tell your agent "set up OPad on my iPad" and point it at [skills/opad-setup](skills/opad-setup/SKILL.md). Any coding agent that runs shell commands works: Codex, Gemini CLI, opencode, Claude Code. |
 
@@ -54,6 +54,11 @@ See the full [30-Second Pre-Flight Checklist](#30-second-pre-flight-checklist-be
 
 ## What you get
 
+- **New in v0.3.1 — GPT-6.3-Astra, Scroll-Pinned Split Codex TUI, Native Long Screenshot & Local `/sites/` Preview:**
+  - **`GPT-6.3-Astra` + Live Account Sync:** Built-in `gpt-6.3-astra` support with `persistent` reasoning effort and live ChatGPT account model catalog sync via `/model`.
+  - **Truly Scroll-Pinned Split Codex TUI:** Dedicated non-scrolling bottom composer pane stays anchored even while scrolling up through long threads, paired with a living aurora hero header, uniform vertical padding, and crisp single-baseline `── ● done` hairlines.
+  - **Native Long Screenshot (`Hold ⌥⇧C → L` / `/shot`):** Captures full scrollable Codex TUI, terminal scrollback, and web chats into a single crisp PNG with zero new global hotkeys.
+  - **Loopback `/sites/` Static Preview Server:** Drop HTML/CSS/JS sites into `~/ipad/Sites/` (inside On-Device Linux or Folio) and preview them live in OPad's Browser over loopback `127.0.0.1:8491/sites/<name>/`.
 - **On-Device Linux 6.12 + OpenAI Codex (`0.177.1`) with Native `0.13 ms` ARM64 ANSI TUI:** 1-tap download of Alpine 3.25 RISC-V Linux (`on-device-linux-v3`, `75 MiB`), default `Super + Enter` local Linux terminal (`~ ❯ `), multi-PTY zero-extra-RAM multiplexing (43 KB static C `opad-pty-mux`), dynamic `/model` & `/effort` picker, ChatGPT device-auth, Agent Skills auto-discovery (`~/.agents/skills/`, `~/ipad/Skills/`), and automatic Codex background turn notifications.
 - **OPad Use v3 (`opad-ctl` + Hidden Background Agent Spaces + Live Waybar Hover-Peek):** `TCP_NODELAY` + HTTP/1.1 Keep-Alive, `opad-ctl pipe`, 1-frame atomic `/v1/batch`, semantic DOM refs (`--ref`/`--name`), deterministic `web wait` / `term send --wait-idle`, Set-of-Marks `--som` & `--grid` screenshots, isolated hidden multi-session `opad-ctl bg`, borderless Waybar eye icon with live 30 fps hover-peek, silent background workspace `open`/`close`/`screenshot`, programmatic Apple PencilKit drawing (`POST /v1/pencil/draw`, `.monoline` ink with seamless multi-tile clipping), clickable `POST /v1/notify --workspace N`, and 87 KB static C `opad-ctl-riscv64` (`4.6 ms` inside the VM).
 - **Native Guided-Access-Safe Screen Recorder:** `⌘⇧3` (workspace), `⌘⇧4` (window), `⌘⇧5` / `⌥⇧R` (H.264 `.mp4` recording with Waybar `● REC` pill and zero iOS ReplayKit popups).
@@ -248,7 +253,7 @@ Stock theme colors come from Omarchy. To install another theme, place its `color
 
 A free Apple ID works, with Apple's usual limits: apps signed this way expire after 7 days and you may have a small number of active sideloaded apps. SideStore and AltStore refresh the signature for you automatically.
 
-1. Download `OPad-v0.3.0.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
+1. Download `OPad-v0.3.1.ipa` from [Releases](https://github.com/0xkaitou/opad/releases) on the iPad, or on a Mac and move it over with AirDrop or Files.
 2. To build it yourself instead, run this on a Mac. It writes `local/OPad.ipa`; a Personal Team in `Local.xcconfig` (see below) is enough.
 
 ```sh

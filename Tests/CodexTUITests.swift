@@ -154,8 +154,8 @@ final class CodexTUITests: XCTestCase {
                 XCTAssertEqual(CodexTUIWidth.displayWidth(line), width + 1, "Width mismatch at \(width): \(CodexTUIWidth.stripANSI(line))")
             }
             let topPlain = CodexTUIWidth.stripANSI(lines[0])
-            XCTAssertTrue(topPlain.contains("╭─"))
-            XCTAssertTrue(topPlain.contains("─╮"))
+            XCTAssertTrue(topPlain.contains("┌─"))
+            XCTAssertTrue(topPlain.contains("─┐"))
             XCTAssertTrue(topPlain.contains("codex"), "Title must survive narrow clamp at width \(width)")
         }
     }
@@ -170,9 +170,9 @@ final class CodexTUITests: XCTestCase {
         XCTAssertTrue(start.ansiOutput.contains(CodexTUIState.syncStart))
         XCTAssertTrue(start.ansiOutput.contains(CodexTUIState.syncEnd))
         XCTAssertTrue(start.ansiOutput.contains(CodexTUIState.bracketedPasteOn))
-        XCTAssertTrue(startPlain.contains("◆  c o d e x"))
-        XCTAssertTrue(startPlain.contains("~/ipad · local linux (riscv64)"))
-        XCTAssertTrue(startPlain.contains("╭─ codex · GPT-6-Astra"))
+        XCTAssertTrue(startPlain.contains("█▀▀▀ █▀▀█ █▀▀▄ █▀▀▀ █  █"))
+        XCTAssertTrue(startPlain.contains("Alpine 3.25 · riscv64"))
+        XCTAssertTrue(startPlain.contains("┌─ codex · GPT-6-Astra"))
         XCTAssertTrue(state.cursorParked)
         // Caret sits at col 6 (1-based after " │ ❯ ") on empty composer
         XCTAssertEqual(state.lastParkedCursor?.col, 6)
@@ -228,7 +228,7 @@ final class CodexTUITests: XCTestCase {
         XCTAssertFalse(state.isRunningTurn)
         XCTAssertTrue(donePlain.contains("╰ 6 steps"))
         XCTAssertTrue(donePlain.contains("● done"))
-        XCTAssertTrue(donePlain.contains("1,842 tokens"))
+        XCTAssertTrue(donePlain.contains("1.8k tok"))
         XCTAssertTrue(donePlain.contains("Streaming line number 1"))
         XCTAssertTrue(donePlain.contains("Streaming line number 40"))
 
@@ -267,7 +267,7 @@ final class CodexTUITests: XCTestCase {
         // Typing "/" opens slash palette; Down/Tab/Esc behave cleanly
         let fSlash = state.handleRawInput(Data("/".utf8))
         XCTAssertEqual(state.activePaletteMatches.count, CodexTUISlashCatalog.commands.count)
-        XCTAssertTrue(CodexTUIWidth.stripANSI(fSlash.ansiOutput).contains("╭─ commands"))
+        XCTAssertTrue(CodexTUIWidth.stripANSI(fSlash.ansiOutput).contains("┌─ commands"))
 
         _ = state.handleRawInput(Data("\u{1B}[B".utf8)) // Down -> /resume
         XCTAssertEqual(state.paletteSelected, 1)
@@ -326,7 +326,7 @@ final class CodexTUITests: XCTestCase {
         let openPicker = state.handleRawInput(Data("/model\r".utf8))
         XCTAssertEqual(openPicker.actions, [.requestModelCatalogRefresh])
         let pickerPlain = CodexTUIWidth.stripANSI(openPicker.ansiOutput)
-        XCTAssertTrue(pickerPlain.contains("╭─ models"))
+        XCTAssertTrue(pickerPlain.contains("┌─ models"))
         XCTAssertTrue(pickerPlain.contains("account · 11"))
         XCTAssertTrue(pickerPlain.contains("gpt-6-astra"))
         XCTAssertTrue(pickerPlain.contains("effort"))
@@ -432,7 +432,8 @@ final class CodexTUITests: XCTestCase {
         }
         // Verify working card borders stayed intact on every row containing the command
         let plainWorking = builtDuringTurn.lines.map(CodexTUIWidth.stripANSI)
-        XCTAssertTrue(plainWorking.contains { $0.contains("python3 - <<'PY'") && $0.hasSuffix("│") })
+        XCTAssertTrue(plainWorking.contains { $0.contains("── working · 1 step") })
+        XCTAssertTrue(plainWorking.contains { $0.contains("python3 - <<'PY'") })
 
         // 3. Exploratory probe step exits with code 1, followed by succeeded turn.completed ->
         //    eraseLiveRegion matches exact liveLineCount AND fold line does NOT emit conflicting red ✗ above green ● done!
@@ -458,5 +459,467 @@ final class CodexTUITests: XCTestCase {
         XCTAssertTrue(foldLinePlain.contains("╰ "))
         XCTAssertTrue(foldLinePlain.contains("● done"))
         XCTAssertFalse(foldLinePlain.contains("✗"), "Succeeded turn fold line must not render conflicting red ✗ above ● done")
+    }
+
+    func testGPT63AstraAndPersistentEffortRenderInPickerAndComposerHeader() {
+        var state = CodexTUIState(cols: 48, rows: 24, cwd: "/workspace", model: "gpt-6.3-astra", tints: .ansi16)
+        state.updateModelCatalog(CodexModelCatalog.fallback)
+        let _ = state.handleRawInput(Data("/model\r".utf8))
+        let pickerPlain = CodexTUIWidth.stripANSI(state.buildLiveLines().lines.joined(separator: "\n"))
+        XCTAssertTrue(pickerPlain.contains("GPT-6.3-Astra"), "Expected GPT-6.3-Astra in picker:\n\(pickerPlain)")
+        XCTAssertTrue(pickerPlain.contains("persistent"), "Expected persistent effort visible even at 48 cols:\n\(pickerPlain)")
+
+        let switched = state.handleRawInput(Data("\u{1B}/model gpt-6.3-astra persistent\r".utf8))
+        XCTAssertEqual(state.modelSlug, "gpt-6.3-astra")
+        XCTAssertEqual(state.reasoningEffort, "persistent")
+        XCTAssertTrue(switched.actions.contains(.selectModel(slug: "gpt-6.3-astra", effort: "persistent")))
+        let headerPlain = CodexTUIWidth.stripANSI(state.buildLiveLines().lines.joined(separator: "\n"))
+        XCTAssertTrue(headerPlain.contains("codex · GPT-6.3-Astra · persistent"), "Expected header with GPT-6.3-Astra · persistent:\n\(headerPlain)")
+    }
+
+    func testDelightfulCraftHeroAnimationFreezeReceiptsRibbonAndLightDarkThemes() throws {
+        let darkPalette = try OmarchyPalette("""
+        background = "#1a1b26"
+        foreground = "#c0caf5"
+        accent = "#7aa2f7"
+        color0 = "#15161e"
+        color1 = "#f7768e"
+        color2 = "#9ece6a"
+        color3 = "#e0af68"
+        color4 = "#7aa2f7"
+        color5 = "#bb9af7"
+        color6 = "#7dcfff"
+        color7 = "#a9b1d6"
+        color8 = "#414868"
+        color9 = "#f7768e"
+        color10 = "#9ece6a"
+        color11 = "#e0af68"
+        color12 = "#7aa2f7"
+        color13 = "#bb9af7"
+        color14 = "#7dcfff"
+        color15 = "#c0caf5"
+        """)
+        let lightPalette = try OmarchyPalette("""
+        background = "#faf4ed"
+        foreground = "#575279"
+        accent = "#907aa9"
+        color0 = "#f2e9e1"
+        color1 = "#b4637a"
+        color2 = "#286983"
+        color3 = "#ea9d34"
+        color4 = "#56949f"
+        color5 = "#907aa9"
+        color6 = "#d7827e"
+        color7 = "#575279"
+        color8 = "#9893a5"
+        color9 = "#b4637a"
+        color10 = "#286983"
+        color11 = "#ea9d34"
+        color12 = "#56949f"
+        color13 = "#907aa9"
+        color14 = "#d7827e"
+        color15 = "#575279"
+        """)
+        XCTAssertFalse(darkPalette.light)
+        XCTAssertTrue(lightPalette.light)
+
+        var state = CodexTUIState(
+            cols: 96,
+            rows: 26,
+            cwd: "/workspace",
+            model: "gpt-6.3-astra",
+            reasoningEffort: "high",
+            catalog: .fallback,
+            tints: CodexTUITints(palette: darkPalette)
+        )
+
+        // 1. Fresh start renders living CODEX block wordmark + 24-bit aurora shader + metadata + session hairline
+        let start = state.startFrame()
+        XCTAssertTrue(state.heroLive)
+        XCTAssertTrue(state.isHeroAnimating)
+        XCTAssertTrue(start.ansiOutput.contains("\u{1B}[38;2;"), "Hero header must emit 24-bit aurora shader")
+        let startPlain = CodexTUIWidth.stripANSI(start.ansiOutput)
+        XCTAssertTrue(startPlain.contains("█▀▀▀ █▀▀█ █▀▀▄ █▀▀▀ █  █"))
+        XCTAssertTrue(startPlain.contains("GPT-6.3-Astra · high"))
+        XCTAssertTrue(startPlain.contains("Alpine 3.25 · riscv64"))
+        XCTAssertTrue(startPlain.contains("OPad · ~/ipad"))
+        XCTAssertTrue(startPlain.contains("Alpine 3.25 · riscv64 · 0.177.1"))
+        XCTAssertTrue(startPlain.contains("OPad ─┐"))
+        XCTAssertTrue(startPlain.contains("── session"))
+        XCTAssertTrue(startPlain.contains("┌─ codex · GPT-6.3-Astra · high"))
+        XCTAssertTrue(startPlain.contains("└─"))
+        XCTAssertFalse(startPlain.contains("╭─"), "Must use sharp ┌─ borders, not rounded ╭─")
+
+        // 2. Advancing tick animates hero shader phase smoothly before first prompt
+        let tick1 = state.advanceTick()
+        XCTAssertTrue(state.heroLive)
+        XCTAssertNotEqual(tick1.ansiOutput, start.ansiOutput)
+        for line in state.buildLiveLines().lines {
+            XCTAssertFalse(line.contains("\n"))
+            XCTAssertFalse(line.contains("\r"))
+            XCTAssertLessThanOrEqual(CodexTUIWidth.displayWidth(CodexTUIWidth.stripANSI(line)), state.cols)
+        }
+
+        // 3. First prompt freezes hero header ONCE into static history + emits ┃ user band + working mini-aurora ribbon + Braille spinner
+        let sent = state.handleRawInput(Data("audit perf\r".utf8), now: 50.0)
+        XCTAssertFalse(state.heroLive)
+        XCTAssertFalse(state.isHeroAnimating)
+        let headerItems = state.items.filter { if case .header = $0 { return true }; return false }
+        XCTAssertEqual(headerItems.count, 1, "Hero header must freeze into static history exactly once")
+        let sentPlain = CodexTUIWidth.stripANSI(sent.ansiOutput)
+        XCTAssertTrue(sentPlain.contains("┃  audit perf"), "User band must have ┃ accent left bar")
+        XCTAssertTrue(sent.ansiOutput.contains("\u{1B}[38;2;"), "Working status must emit 10-cell 24-bit mini-aurora ribbon")
+        XCTAssertTrue(sentPlain.contains("Thinking…"))
+        XCTAssertTrue(sentPlain.contains("⠙"))
+
+        // 4. Tool step renders hairline working header + color-coded badge + right-aligned duration
+        _ = state.applyCodexEvent(
+            .itemStarted(.commandExecution(id: "s1", command: "opad-ctl state", output: "", exitCode: nil, status: .inProgress)),
+            now: 50.5
+        )
+        let workingStep = state.applyCodexEvent(
+            .itemCompleted(.commandExecution(id: "s1", command: "opad-ctl state", output: "ok", exitCode: 0, status: .completed)),
+            now: 50.9
+        )
+        let stepPlain = CodexTUIWidth.stripANSI(workingStep.ansiOutput)
+        XCTAssertTrue(stepPlain.contains("── working · 1 step"))
+        XCTAssertTrue(stepPlain.contains("0.4s ✓"))
+
+        // 5. Assistant completion uses ◆ diamond + single-line editorial hairline done receipt (zero hollow box!)
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "a1", text: "Looks great.")), now: 51.5)
+        let done = state.applyCodexEvent(
+            .turnCompleted(usage: CodexTurnUsage(inputTokens: 12_000, cachedInputTokens: 0, outputTokens: 2_200)),
+            now: 52.4
+        )
+        let donePlain = CodexTUIWidth.stripANSI(done.ansiOutput)
+        XCTAssertTrue(donePlain.contains("◆ Looks great."), "Assistant lead marker must be ◆")
+        XCTAssertTrue(donePlain.contains("── ● done · 2.4s · 1 step · 14.2k tok ·"))
+        XCTAssertTrue(donePlain.contains("GPT-6.3-Astra"))
+
+        // 6. Failure receipt renders crisp red hairline
+        _ = state.beginTurn(prompt: "fail test", now: 60.0)
+        let fail = state.applyCodexEvent(.turnFailed(message: "timeout"), now: 62.1)
+        let failPlain = CodexTUIWidth.stripANSI(fail.ansiOutput)
+        XCTAssertTrue(failPlain.contains("── ✗ failed · 2.1s"))
+
+        // 7. Model switch emits sleek ◆ Switched to badge; /clear revives living hero
+        let sw = state.handleRawInput(Data("/model gpt-6.3-astra persistent\r".utf8))
+        XCTAssertTrue(CodexTUIWidth.stripANSI(sw.ansiOutput).contains("◆ Switched to GPT-6.3-Astra · persistent"))
+        _ = state.handleRawInput(Data("/clear\r".utf8))
+        XCTAssertTrue(state.heroLive)
+        XCTAssertTrue(state.isHeroAnimating)
+
+        // 8. Light theme + narrow split widths stay strictly <= cols with zero crashes
+        for width in [100, 72, 48, 28] {
+            var lightState = CodexTUIState(
+                cols: width,
+                rows: 20,
+                cwd: "/workspace",
+                model: "gpt-6.3-astra",
+                reasoningEffort: "low",
+                catalog: .fallback,
+                tints: CodexTUITints(palette: lightPalette)
+            )
+            _ = lightState.startFrame()
+            for line in lightState.buildLiveLines().lines {
+                XCTAssertFalse(line.contains("\n"))
+                XCTAssertFalse(line.contains("\r"))
+                XCTAssertLessThanOrEqual(
+                    CodexTUIWidth.displayWidth(CodexTUIWidth.stripANSI(line)),
+                    width,
+                    "Light theme hero/composer exceeded width \(width): \(CodexTUIWidth.stripANSI(line))"
+                )
+            }
+            _ = lightState.beginTurn(prompt: "hello", now: 10.0)
+            for line in lightState.buildLiveLines().lines {
+                XCTAssertLessThanOrEqual(
+                    CodexTUIWidth.displayWidth(CodexTUIWidth.stripANSI(line)),
+                    width,
+                    "Light theme working ribbon exceeded width \(width): \(CodexTUIWidth.stripANSI(line))"
+                )
+            }
+        }
+    }
+
+    // MARK: - Bottom-Anchored Composer (Sticky liveFloor + Scrolled-Thread Refill + Exact Visual Rows)
+
+    func testBottomAnchorFreshNewClearAndShortThreadExpandShrink() {
+        let rows = 24
+        var state = CodexTUIState(cols: 80, rows: rows, cwd: "/workspace", model: "gpt-6.3-astra", catalog: .fallback, tints: .ansi16)
+
+        // 1. Fresh start pins composer dead-flush on row `rows` (bottom border on index rows - 1)
+        _ = state.startFrame()
+        let fresh = state.buildLiveLines()
+        XCTAssertEqual(fresh.lines.count, rows)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(fresh.lines[rows - 1]).contains("└─"))
+        XCTAssertTrue(CodexTUIWidth.stripANSI(fresh.lines[rows - 1]).contains("─┘"))
+
+        // 2. Short thread (`staticLineCount < rows`): opening & closing /model expands upward & shrinks downward with zero drift
+        _ = state.beginTurn(prompt: "hello", now: 1.0)
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "a1", text: "hi there")), now: 1.5)
+        _ = state.applyCodexEvent(.turnCompleted(usage: nil), now: 2.0)
+        XCTAssertLessThan(state.staticLineCount, rows)
+        XCTAssertEqual(state.staticLineCount + state.liveLineCount, rows)
+
+        _ = state.handleRawInput(Data("/model\r".utf8))
+        let withPicker = state.buildLiveLines()
+        XCTAssertTrue(CodexTUIWidth.stripANSI(withPicker.lines.last ?? "").contains("└─"))
+        _ = state.handleRawInput(Data("\u{1B}".utf8)) // Esc closes /model
+        XCTAssertEqual(state.staticLineCount + state.liveLineCount, rows)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(state.buildLiveLines().lines.last ?? "").contains("└─"))
+
+        // Multi-line typing (Shift+Enter) expands upward and Backspace shrinks downward while staying pinned to row `rows`
+        _ = state.handleRawInput(Data("line1\u{1B}[13;2uline2\u{1B}[13;2uline3".utf8))
+        XCTAssertEqual(state.staticLineCount + state.liveLineCount, rows)
+        _ = state.handleRawInput(Data(repeating: 0x7F, count: 17))
+        XCTAssertEqual(state.staticLineCount + state.liveLineCount, rows)
+
+        // 3. /new and /clear restore fresh hero + bottom-anchored composer at index rows - 1
+        _ = state.handleRawInput(Data("/new\r".utf8))
+        let afterNew = state.buildLiveLines()
+        XCTAssertEqual(afterNew.lines.count, rows)
+        XCTAssertEqual(state.liveFloor, 4)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(afterNew.lines[rows - 1]).contains("└─"))
+
+        _ = state.handleRawInput(Data("/clear\r".utf8))
+        let afterClear = state.buildLiveLines()
+        XCTAssertEqual(afterClear.lines.count, rows)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(afterClear.lines[rows - 1]).contains("└─"))
+    }
+
+    func testLongScrolledThreadRefillsOnOverlayCloseTurnCompleteAndPinsFloorOnBackspace() {
+        let rows = 20
+        var state = CodexTUIState(cols: 76, rows: rows, cwd: "/workspace", model: "gpt-6.3-astra", catalog: .fallback, tints: .ansi16)
+        _ = state.startFrame()
+
+        // Push static history well past `rows` (20) so thread is scrolled
+        for i in 1...6 {
+            _ = state.beginTurn(prompt: "turn \(i)", now: Double(i * 10))
+            _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "m\(i)", text: "reply line \(i)a\nreply line \(i)b")), now: Double(i * 10 + 1))
+            _ = state.applyCodexEvent(.turnCompleted(usage: nil), now: Double(i * 10 + 2))
+        }
+        XCTAssertGreaterThan(state.staticLineCount, rows, "Thread must be scrolled beyond viewport")
+        XCTAssertEqual(state.liveLineCount, 4)
+        XCTAssertEqual(state.liveFloor, 4)
+
+        // 1. Open /model overlay on scrolled thread (grows liveFloor) -> Esc triggers atomic scrolled-thread refill
+        _ = state.handleRawInput(Data("/model\r".utf8))
+        XCTAssertGreaterThan(state.liveFloor, 8)
+        let closedModel = state.handleRawInput(Data("\u{1B}".utf8))
+        XCTAssertTrue(closedModel.ansiOutput.contains(CodexTUIState.syncStart))
+        XCTAssertTrue(closedModel.ansiOutput.contains("\u{1B}[2J\u{1B}[3J\u{1B}[H"), "Closing /model on scrolled thread must refill chat area")
+        XCTAssertTrue(closedModel.ansiOutput.contains(CodexTUIState.syncEnd))
+        XCTAssertEqual(state.liveLineCount, 4, "Refilled composer must have zero stranded blank spacer")
+        XCTAssertEqual(state.liveFloor, 4)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(state.buildLiveLines().lines.last ?? "").contains("└─"))
+
+        // 2. Open `/` slash palette on scrolled thread -> Esc triggers atomic scrolled-thread refill
+        _ = state.handleRawInput(Data("/".utf8))
+        XCTAssertGreaterThan(state.liveFloor, 8)
+        let closedSlash = state.handleRawInput(Data("\u{1B}".utf8))
+        XCTAssertTrue(closedSlash.ansiOutput.contains("\u{1B}[2J\u{1B}[3J\u{1B}[H"), "Closing / palette on scrolled thread must refill chat area")
+        XCTAssertEqual(state.liveLineCount, 4)
+        _ = state.handleRawInput(Data([0x7F])) // delete "/"
+
+        // 3. Tool-heavy turn with multiple live steps + streaming text completing into compact fold + receipt refills cleanly
+        _ = state.beginTurn(prompt: "run diagnostics", now: 100.0)
+        for s in 1...4 {
+            _ = state.applyCodexEvent(
+                .itemStarted(.commandExecution(id: "t\(s)", command: "check_\(s) --all", output: "", exitCode: nil, status: .inProgress)),
+                now: 100.0 + Double(s) * 0.2
+            )
+            _ = state.applyCodexEvent(
+                .itemCompleted(.commandExecution(id: "t\(s)", command: "check_\(s) --all", output: "ok", exitCode: 0, status: .completed)),
+                now: 100.0 + Double(s) * 0.2 + 0.1
+            )
+        }
+        _ = state.applyCodexEvent(
+            .itemUpdated(.agentMessage(id: "final", text: (1...8).map { "stream \($0)" }.joined(separator: "\n"))),
+            now: 102.0
+        )
+        XCTAssertGreaterThan(state.liveFloor, 12)
+        // Complete with a compact 1-line final answer -> huge live-region shrink -> scrolled refill!
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "final", text: "All checks green.")), now: 102.5)
+        let doneRefill = state.applyCodexEvent(.turnCompleted(usage: nil), now: 103.0)
+        XCTAssertTrue(doneRefill.ansiOutput.contains("\u{1B}[2J\u{1B}[3J\u{1B}[H"), "Tool-heavy turn collapsing on scrolled thread must refill cleanly")
+        XCTAssertEqual(state.liveLineCount, 4)
+        XCTAssertEqual(state.liveFloor, 4)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(state.buildLiveLines().lines.last ?? "").contains("└─"))
+
+        // 4. Multi-line composer growing to 6 lines and backspacing down to 1 line keeps liveFloor pinning composer to row `rows`
+        _ = state.handleRawInput(Data("a\u{1B}[13;2ub\u{1B}[13;2uc\u{1B}[13;2ud\u{1B}[13;2ue\u{1B}[13;2uf".utf8))
+        let grownHeight = state.liveLineCount
+        XCTAssertEqual(grownHeight, 9) // 1 blank + 2 borders + 6 editor rows
+        XCTAssertEqual(state.liveFloor, 9)
+
+        // Backspace back down to 1 line: must NOT fullRedraw per keystroke AND must keep liveLineCount == liveFloor (9) with composer at bottom!
+        let shrunk = state.handleRawInput(Data(repeating: 0x7F, count: 10))
+        XCTAssertFalse(shrunk.ansiOutput.contains("\u{1B}[2J\u{1B}[3J\u{1B}[H"), "Keystroke backspace must stay smooth without full redraw")
+        XCTAssertEqual(state.liveFloor, 9)
+        XCTAssertEqual(state.liveLineCount, 9, "Sticky liveFloor must hold erased height so composer never floats mid-screen")
+        let builtAfterBackspace = state.buildLiveLines()
+        XCTAssertEqual(builtAfterBackspace.lines.count, 9)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(builtAfterBackspace.lines.last ?? "").contains("└─"), "Composer bottom border must remain on the final row")
+    }
+
+    func testVisualRowCountTracksSoftWrappedStaticLines() {
+        XCTAssertEqual(CodexTUIState.visualRowCount(of: "", cols: 40), 1)
+        XCTAssertEqual(CodexTUIState.visualRowCount(of: String(repeating: "a", count: 40), cols: 40), 1)
+        XCTAssertEqual(CodexTUIState.visualRowCount(of: String(repeating: "a", count: 41), cols: 40), 2)
+        XCTAssertEqual(CodexTUIState.visualRowCount(of: "\u{1B}[36m" + String(repeating: "x", count: 85) + "\u{1B}[0m", cols: 40), 3)
+
+        // Verify a long unbroken URL in a static assistant reply advances staticLineCount by its exact wrapped visual rows
+        var state = CodexTUIState(cols: 40, rows: 30, cwd: "/workspace", tints: .ansi16)
+        _ = state.startFrame()
+        let before = state.staticLineCount
+        let longToken = "https://example.com/" + String(repeating: "segment/", count: 12)
+        _ = state.beginTurn(prompt: "link", now: 1.0)
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "u1", text: longToken)), now: 2.0)
+        _ = state.applyCodexEvent(.turnCompleted(usage: nil), now: 3.0)
+        XCTAssertGreaterThan(state.staticLineCount - before, 10)
+        XCTAssertEqual(state.staticLineCount + state.liveLineCount, 30, "Exact visual row counting must keep total height pinned to rows without overshooting")
+    }
+
+    func testOPadDeviceLabelInHeroHeaderAndComposerBorder() {
+        // Home cwd (~ / /root) shows `OPad · Alpine 3.25 · riscv64` in hero and `OPad` on composer right edge
+        var homeState = CodexTUIState(cols: 92, rows: 24, cwd: "/root", model: "gpt-6.3-astra", reasoningEffort: "high", catalog: .fallback, tints: .ansi16)
+        let homePlain = CodexTUIWidth.stripANSI(homeState.startFrame().ansiOutput)
+        XCTAssertTrue(homePlain.contains("OPad · Alpine 3.25 · riscv64"), "Expected OPad · Alpine 3.25 · riscv64:\n\(homePlain)")
+        XCTAssertTrue(homePlain.contains("on-device · 0.177.1"))
+        XCTAssertTrue(homePlain.contains("OPad ─┐"), "Composer top-right border must display OPad:\n\(homePlain)")
+        XCTAssertFalse(homePlain.contains(" ~ ─┐"), "Composer top-right border must never display bare ~")
+
+        // Narrow home width shows `OPad · Alpine 3.25`
+        var narrowHome = CodexTUIState(cols: 54, rows: 20, cwd: "~", model: "gpt-6.3-astra", catalog: .fallback, tints: .ansi16)
+        let narrowPlain = CodexTUIWidth.stripANSI(narrowHome.startFrame().ansiOutput)
+        XCTAssertTrue(narrowPlain.contains("OPad · Alpine 3.25"), "Expected narrow OPad · Alpine 3.25:\n\(narrowPlain)")
+
+        // Non-home cwd shows `OPad · <cwd>` in hero while keeping `OPad` on composer top-right edge
+        var projState = CodexTUIState(cols: 92, rows: 24, cwd: "/workspace/Sites/demo", model: "gpt-6.3-astra", catalog: .fallback, tints: .ansi16)
+        let projPlain = CodexTUIWidth.stripANSI(projState.startFrame().ansiOutput)
+        XCTAssertTrue(projPlain.contains("OPad · ~/ipad/Sites/demo"), "Expected folder context in hero:\n\(projPlain)")
+        XCTAssertTrue(projPlain.contains("OPad ─┐"), "Composer top-right must stay OPad:\n\(projPlain)")
+    }
+
+    func testDoneReceiptHairlineNoSparklineAndUniformPadding() {
+        var state = CodexTUIState(cols: 92, rows: 30, cwd: "/root", model: "gpt-6.3-astra", reasoningEffort: "high", catalog: .fallback, tints: .ansi16)
+        _ = state.startFrame()
+        _ = state.beginTurn(prompt: "check padding", now: 10.0)
+        // Skewed step durations that previously produced an uneven ▁▁▁█ sparkline
+        _ = state.applyCodexEvent(.itemStarted(.commandExecution(id: "s1", command: "ls", output: "", exitCode: nil, status: .inProgress)), now: 10.1)
+        _ = state.applyCodexEvent(.itemCompleted(.commandExecution(id: "s1", command: "ls", output: "ok", exitCode: 0, status: .completed)), now: 10.2)
+        _ = state.applyCodexEvent(.itemStarted(.commandExecution(id: "s2", command: "build", output: "", exitCode: nil, status: .inProgress)), now: 10.3)
+        _ = state.applyCodexEvent(.itemCompleted(.commandExecution(id: "s2", command: "build", output: "ok", exitCode: 0, status: .completed)), now: 58.3)
+        // Assistant text with trailing blank lines should trim cleanly to uniform 1-blank-line padding
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "a1", text: "All done.\n\n\n")), now: 58.4)
+        let doneFrame = state.applyCodexEvent(.turnCompleted(usage: CodexTurnUsage(inputTokens: 200_000, cachedInputTokens: 0, outputTokens: 24_400)), now: 58.5)
+        let plain = CodexTUIWidth.stripANSI(doneFrame.ansiOutput)
+
+        XCTAssertTrue(plain.contains("── ● done · 48.5s · 2 steps · 224.4k tok · GPT-6.3-Astra"), "Expected crisp hairline done receipt:\n\(plain)")
+        for blockChar in ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] {
+            XCTAssertFalse(plain.contains(blockChar), "Receipt hairline must not contain sparkline block \(blockChar):\n\(plain)")
+        }
+
+        // Verify exact 1-blank-line spacing between assistant reply and receipt (no double blank lines)
+        let doneLines = plain.components(separatedBy: "\r\n")
+        let replyIdx = doneLines.firstIndex { $0.contains("All done.") }
+        let receiptIdx = doneLines.firstIndex { $0.contains("── ● done") }
+        XCTAssertNotNil(replyIdx)
+        XCTAssertNotNil(receiptIdx)
+        if let rIdx = replyIdx, let recIdx = receiptIdx {
+            XCTAssertEqual(recIdx - rIdx, 2, "Expected exactly 1 blank line between assistant reply and done hairline:\n\(plain)")
+            XCTAssertEqual(CodexTUIWidth.displayWidth(doneLines[recIdx]), state.cardWidth + 1, "Hairline receipt should align to cardWidth")
+        }
+
+        // Verify consecutive turns have uniform single-blank-line spacing with no double-blank gaps
+        _ = state.beginTurn(prompt: "second turn", now: 130.0)
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "a2", text: "Second reply.\n\n")), now: 131.0)
+        let secondDone = state.applyCodexEvent(.turnCompleted(usage: nil), now: 131.5)
+        let secondPlain = CodexTUIWidth.stripANSI(secondDone.ansiOutput)
+        let secondLines = secondPlain.components(separatedBy: "\r\n")
+        let reply2Idx = secondLines.firstIndex { $0.contains("Second reply.") }
+        let receipt2Idx = secondLines.firstIndex { $0.contains("── ● done") }
+        XCTAssertNotNil(reply2Idx)
+        XCTAssertNotNil(receipt2Idx)
+        if let r2 = reply2Idx, let rec2 = receipt2Idx {
+            XCTAssertEqual(rec2 - r2, 2, "Expected exactly 1 blank line between second reply and done hairline:\n\(secondPlain)")
+        }
+    }
+
+    func testSplitLivePaneKeepsComposerPinnedWithoutTouchingTranscript() {
+        var state = CodexTUIState(
+            cols: 88,
+            rows: 26,
+            cwd: "/root",
+            model: "gpt-6.3-astra",
+            reasoningEffort: "high",
+            catalog: .fallback,
+            tints: .ansi16,
+            splitLivePane: true
+        )
+
+        // 1. Start frame: hero only in transcript, pinned 3-row composer in livePaneANSI with explicit inverse caret
+        let start = state.startFrame()
+        let startTranscript = CodexTUIWidth.stripANSI(start.ansiOutput)
+        let startLive = CodexTUIWidth.stripANSI(start.livePaneANSI)
+        XCTAssertTrue(start.scrollTranscriptToBottom)
+        XCTAssertTrue(startTranscript.contains("OPad · Alpine 3.25 · riscv64"), "Top transcript must render hero header")
+        XCTAssertFalse(startTranscript.contains("OPad ─┐"), "Top transcript must NOT render composer in split mode")
+        XCTAssertEqual(start.livePaneRows, 3)
+        XCTAssertTrue(startLive.contains("OPad ─┐"), "Bottom pinned pane must render OPad composer")
+        XCTAssertTrue(startLive.contains("└─"), "Bottom pinned pane must render composer bottom border")
+        XCTAssertFalse(start.livePaneANSI.hasSuffix("\r\n"), "Bottom pinned pane must not end with trailing newline")
+        XCTAssertTrue(start.livePaneANSI.contains("\u{1B}[1;7;35m"), "Pinned pane must draw explicit accent inverse caret cell")
+
+        // 2. Typing updates only the bottom pinned pane (transcript untouched!)
+        let typed = state.handleRawInput(Data("hello".utf8))
+        XCTAssertEqual(typed.ansiOutput, "", "Typing in composer must not write to top transcript")
+        XCTAssertEqual(typed.livePaneRows, 3)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(typed.livePaneANSI).contains("hello"))
+        XCTAssertTrue(typed.livePaneANSI.contains("\u{1B}[1;7;35m"))
+
+        // 3. Opening /model grows bottom pane while leaving top transcript 100% untouched
+        _ = state.handleRawInput(Data(repeating: 0x7F, count: 5))
+        let openModel = state.handleRawInput(Data("/model\r".utf8))
+        XCTAssertEqual(openModel.ansiOutput, "", "Opening /model must not touch or clear transcript scrollback")
+        XCTAssertGreaterThan(openModel.livePaneRows, 5)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(openModel.livePaneANSI).contains("effort:"))
+
+        // Height-only resize (triggered when pinned pane grows) must NEVER clear transcript!
+        let heightResize = state.handleResize(cols: 88, rows: 16)
+        XCTAssertEqual(heightResize.ansiOutput, "", "Height-only resize in split mode must never clear or redraw transcript")
+        XCTAssertEqual(state.rows, 16)
+
+        // Pressing Esc closes /model and shrinks bottom pane back to 3 rows with zero transcript output
+        let closeModel = state.handleRawInput(Data([0x1B]))
+        XCTAssertEqual(closeModel.ansiOutput, "", "Closing /model must not touch transcript")
+        XCTAssertEqual(closeModel.livePaneRows, 3)
+
+        // 4. Submitting a prompt snaps transcript to bottom, commits user prompt to transcript, shows working ribbon in pinned pane
+        let turnStart = state.beginTurn(prompt: "summarize repo", now: 50.0)
+        XCTAssertTrue(turnStart.scrollTranscriptToBottom)
+        let turnTranscript = CodexTUIWidth.stripANSI(turnStart.ansiOutput)
+        XCTAssertTrue(turnTranscript.contains("summarize repo"))
+        XCTAssertGreaterThan(turnStart.livePaneRows, 3)
+        let turnLive = CodexTUIWidth.stripANSI(turnStart.livePaneANSI)
+        XCTAssertTrue(turnLive.contains("esc to stop"), "Working ribbon should render in pinned pane")
+        XCTAssertTrue(turnLive.contains("OPad ─┐"), "Composer remains pinned during active turn")
+
+        // 5. Streaming assistant reply goes to transcript; completion commits hairline receipt without sparkline
+        let stream = state.applyCodexEvent(.itemUpdated(.agentMessage(id: "m1", text: "Streaming answer...")), now: 51.0)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(stream.ansiOutput).contains("Streaming answer..."))
+        _ = state.applyCodexEvent(.itemCompleted(.agentMessage(id: "m1", text: "Final answer.")), now: 52.0)
+        let done = state.applyCodexEvent(.turnCompleted(usage: CodexTurnUsage(inputTokens: 1200, cachedInputTokens: 0, outputTokens: 300)), now: 52.5)
+        let doneTranscript = CodexTUIWidth.stripANSI(done.ansiOutput)
+        XCTAssertTrue(doneTranscript.contains("Final answer."))
+        XCTAssertTrue(doneTranscript.contains("── ● done · 2.5s · 1.5k tok · GPT-6.3-Astra"))
+        XCTAssertEqual(done.livePaneRows, 3)
+
+        // 6. /clear clears transcript, snaps to bottom, and preserves pinned 3-row composer
+        let cleared = state.handleRawInput(Data("/clear\r".utf8))
+        XCTAssertTrue(cleared.scrollTranscriptToBottom)
+        XCTAssertTrue(cleared.ansiOutput.contains("\u{1B}[2J\u{1B}[3J\u{1B}[H"))
+        XCTAssertEqual(cleared.livePaneRows, 3)
+        XCTAssertTrue(CodexTUIWidth.stripANSI(cleared.livePaneANSI).contains("OPad ─┐"))
     }
 }

@@ -505,7 +505,82 @@ final class ShellTerminalView: TerminalView {
     private var setupOSCScanner = SetupOSCScanner()
     @Published var inlineCodexRequest: CodexInlineRequest? = nil
     @Published private(set) var codexTUIActive: Bool = false
+    @Published private(set) var codexLivePaneRows: Int = 0
     private(set) var codexTUIBridge: CodexTUIBridge? = nil
+    private var codexLiveViewStorage: ShellTerminalView? = nil
+    private var codexLiveDelegate: CodexLiveTerminalDelegate? = nil
+    private var lastCodexLiveFontSet: (normal: UIFont, bold: UIFont, italic: UIFont, boldItalic: UIFont)? = nil
+
+    /// Dedicated non-scrolling bottom SwiftTerm view for Codex TUI's pinned composer, working ribbon, and pickers.
+    var codexLiveView: ShellTerminalView {
+        if let existing = codexLiveViewStorage { return existing }
+        ShellTerminalView.installEditBubbleGuard()
+        let lv = ShellTerminalView(
+            frame: CGRect(x: 0, y: 0, width: max(120, view.bounds.width), height: 64),
+            options: TerminalOptions(cursorStyle: .steadyBlock, scrollback: 0)
+        )
+        lv.isScrollEnabled = false
+        lv.bounces = false
+        lv.showsVerticalScrollIndicator = false
+        lv.showsHorizontalScrollIndicator = false
+        lv.lineSpacing = view.lineSpacing
+        lv.ownsKeys = { false }
+        lv.onTapToType = { [weak self] in
+            _ = self?.view.becomeFirstResponder()
+        }
+        let del = CodexLiveTerminalDelegate(session: self)
+        codexLiveDelegate = del
+        lv.terminalDelegate = del
+        if let fonts = lastCodexLiveFontSet {
+            lv.setFonts(normal: fonts.normal, bold: fonts.bold, italic: fonts.italic, boldItalic: fonts.boldItalic)
+        } else {
+            lv.font = view.font
+        }
+        lv.nativeBackgroundColor = view.nativeBackgroundColor
+        lv.nativeForegroundColor = view.nativeForegroundColor
+        codexLiveViewStorage = lv
+        return lv
+    }
+
+    var hasCodexLiveView: Bool { codexLiveViewStorage != nil }
+
+    func codexLivePaneHeight() -> CGFloat {
+        guard codexLivePaneRows > 0 else { return 0 }
+        let font = view.font
+        let cellHeight = max(1, ceil((CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)) * view.lineSpacing))
+        return ceil(CGFloat(codexLivePaneRows) * cellHeight) + 2
+    }
+
+    func applyCachedFonts(to liveView: ShellTerminalView) {
+        if let fonts = lastCodexLiveFontSet {
+            if liveView.font != fonts.normal {
+                liveView.setFonts(normal: fonts.normal, bold: fonts.bold, italic: fonts.italic, boldItalic: fonts.boldItalic)
+            }
+        } else if liveView.font != view.font {
+            liveView.font = view.font
+        }
+        if liveView.lineSpacing != view.lineSpacing {
+            liveView.lineSpacing = view.lineSpacing
+        }
+    }
+
+    func syncCodexLiveViewFonts(normal: UIFont?, bold: UIFont?, italic: UIFont?, boldItalic: UIFont?, fallback: UIFont) {
+        if let normal, let bold, let italic, let boldItalic {
+            lastCodexLiveFontSet = (normal, bold, italic, boldItalic)
+        } else {
+            lastCodexLiveFontSet = nil
+        }
+        guard let lv = codexLiveViewStorage else { return }
+        if let normal, let bold, let italic, let boldItalic {
+            lv.setFonts(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic)
+        } else {
+            lv.font = fallback
+        }
+        if codexTUIActive && codexLivePaneRows > 0 {
+            objectWillChange.send()
+            codexTUIBridge?.replayLivePane()
+        }
+    }
     private var codexOSCScanner = CodexInlineOSCScanner()
     private var localLinuxDocuments: URL? = nil
     private var localLinuxCustomBundle: OnDeviceLinuxImageManager.ResolvedBundle? = nil
@@ -514,6 +589,7 @@ final class ShellTerminalView: TerminalView {
     var codexSkipAuthCheck: Bool = false
     var onOpenCodexURL: ((String) -> Void)?
     var onCodexNotification: ((AgentNotificationEvent) -> Void)?
+    var onCodexLongScreenshot: (() -> Void)?
     var onStandaloneCodexExit: (() -> Void)?
     var onCodexANSIOutputForTests: ((String) -> Void)?
     var onInlineCodexExited: (() -> Void)?
@@ -1053,6 +1129,13 @@ final class ShellTerminalView: TerminalView {
         }
     }
 
+    private func currentCodexTerminalDimensions() -> (cols: Int, rows: Int) {
+        if let dims = view.terminalInputStateSnapshot()?.dimensions, dims.cols > 0, dims.rows > 0 {
+            return (max(40, dims.cols), max(12, dims.rows))
+        }
+        return (max(40, grid.columns), max(12, grid.rows))
+    }
+
     /// Launches the native ARM64 Swift ANSI Codex TUI directly inside this `TerminalView`
     /// for standalone App Grid → Codex tiles (`TileKind.codex`).
     func startStandaloneCodexTUI(
@@ -1076,6 +1159,7 @@ final class ShellTerminalView: TerminalView {
         localLinuxCustomBundle = customBundle
         if let palette { codexTUIPalette = palette }
 
+        let dims = currentCodexTerminalDimensions()
         let bridge = CodexTUIBridge(
             linux: controller,
             documents: documents,
@@ -1083,15 +1167,25 @@ final class ShellTerminalView: TerminalView {
             workingDirectory: workingDirectory,
             initialPrompt: initialPrompt,
             initialModel: initialModel,
-            cols: max(40, grid.columns),
-            rows: max(12, grid.rows),
+            cols: dims.cols,
+            rows: dims.rows,
             palette: codexTUIPalette,
             hostsProvider: { [weak self] in self?.knownHosts?() ?? [] },
             customBundle: customBundle,
             extraConfigOverrides: codexExtraConfigOverrides,
             skipAuthCheck: codexSkipAuthCheck,
+            splitLivePane: true,
             feedANSI: { [weak self] ansi in
                 self?.view.feed(text: ansi)
+            },
+            feedLiveANSI: { [weak self] ansi in
+                self?.codexLiveView.feed(text: ansi)
+            },
+            onLivePaneRowsChanged: { [weak self] rows in
+                self?.codexLivePaneRows = rows
+            },
+            onScrollTranscriptToBottom: { [weak self] in
+                self?.view.scroll(toPosition: 1.0)
             },
             onOpenURL: { [weak self] url in
                 self?.onOpenCodexURL?(url)
@@ -1099,10 +1193,14 @@ final class ShellTerminalView: TerminalView {
             onNotification: { [weak self] event in
                 self?.onCodexNotification?(event)
             },
+            onLongScreenshot: { [weak self] in
+                self?.onCodexLongScreenshot?()
+            },
             onExit: { [weak self] in
                 guard let self else { return }
                 self.codexTUIBridge = nil
                 self.codexTUIActive = false
+                self.codexLivePaneRows = 0
                 self.onStandaloneCodexExit?()
             }
         )
@@ -1119,6 +1217,7 @@ final class ShellTerminalView: TerminalView {
         codexTUIBridge?.stop()
         codexTUIBridge = nil
 
+        let dims = currentCodexTerminalDimensions()
         let bridge = CodexTUIBridge(
             linux: controller,
             documents: documents,
@@ -1126,21 +1225,34 @@ final class ShellTerminalView: TerminalView {
             workingDirectory: request.cwd,
             initialPrompt: request.prompt,
             initialModel: request.model,
-            cols: max(40, grid.columns),
-            rows: max(12, grid.rows),
+            cols: dims.cols,
+            rows: dims.rows,
             palette: codexTUIPalette,
             hostsProvider: { [weak self] in self?.knownHosts?() ?? [] },
             customBundle: localLinuxCustomBundle,
             extraConfigOverrides: codexExtraConfigOverrides,
             skipAuthCheck: codexSkipAuthCheck,
+            splitLivePane: true,
             feedANSI: { [weak self] ansi in
                 self?.view.feed(text: ansi)
+            },
+            feedLiveANSI: { [weak self] ansi in
+                self?.codexLiveView.feed(text: ansi)
+            },
+            onLivePaneRowsChanged: { [weak self] rows in
+                self?.codexLivePaneRows = rows
+            },
+            onScrollTranscriptToBottom: { [weak self] in
+                self?.view.scroll(toPosition: 1.0)
             },
             onOpenURL: { [weak self] url in
                 self?.onOpenCodexURL?(url)
             },
             onNotification: { [weak self] event in
                 self?.onCodexNotification?(event)
+            },
+            onLongScreenshot: { [weak self] in
+                self?.onCodexLongScreenshot?()
             },
             onExit: { [weak self] in
                 self?.finishInlineCodexReturnToShell()
@@ -1149,7 +1261,7 @@ final class ShellTerminalView: TerminalView {
         bridge.onANSIOutputForTests = onCodexANSIOutputForTests
         codexTUIBridge = bridge
         codexTUIActive = true
-        bridge.start(clearScreen: false)
+        bridge.start(clearScreen: true)
     }
 
     /// Exits the terminal-inline native Codex TUI, erases its live composer cleanly (preserving scrollback),
@@ -1166,6 +1278,7 @@ final class ShellTerminalView: TerminalView {
         codexTUIBridge?.stop()
         codexTUIBridge = nil
         codexTUIActive = false
+        codexLivePaneRows = 0
         guard inlineCodexRequest != nil else { return }
         inlineCodexRequest = nil
         if let sid = localLinuxSessionID, let controller = localLinuxController {
@@ -1176,6 +1289,9 @@ final class ShellTerminalView: TerminalView {
 
     func rethemeCodexTUIIfActive(theme: Theme) {
         codexTUIPalette = theme.palette
+        if hasCodexLiveView {
+            theme.apply(to: codexLiveView)
+        }
         codexTUIBridge?.updateTheme(palette: theme.palette)
     }
 
@@ -2364,13 +2480,16 @@ struct TerminalSurface: UIViewRepresentable {
             case .courierNew: names = ("CourierNewPSMT", "CourierNewPS-BoldMT", "CourierNewPS-ItalicMT", "CourierNewPS-BoldItalicMT")
             case .systemMono: names = ("", "", "", "")
             }
+            let fallbackFont = UIFont.monospacedSystemFont(ofSize: pt, weight: .regular)
             if let normal = UIFont(name: names.0, size: pt),
                let bold = UIFont(name: names.1, size: pt),
                let italic = UIFont(name: names.2, size: pt),
                let boldItalic = UIFont(name: names.3, size: pt) {
                 view.setFonts(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic)
+                session.syncCodexLiveViewFonts(normal: normal, bold: bold, italic: italic, boldItalic: boldItalic, fallback: fallbackFont)
             } else {
-                view.font = .monospacedSystemFont(ofSize: pt, weight: .regular)
+                view.font = fallbackFont
+                session.syncCodexLiveViewFonts(normal: nil, bold: nil, italic: nil, boldItalic: nil, fallback: fallbackFont)
             }
             appliedFamily = family; appliedDelta = delta
             font = clamped
@@ -2490,5 +2609,102 @@ struct TerminalSurface: UIViewRepresentable {
             session.rerenderSetupTUIIfActive(theme: theme)
             session.rethemeCodexTUIIfActive(theme: theme)
         }
+    }
+}
+
+/// Lightweight delegate for `TerminalSession.codexLiveView` (pinned bottom Codex composer & overlay pane).
+/// Forwards any direct input to `CodexTUIBridge` and replays the latest pinned ANSI frame on bounds changes.
+private final class CodexLiveTerminalDelegate: NSObject, TerminalViewDelegate {
+    weak var session: TerminalSession?
+
+    init(session: TerminalSession) {
+        self.session = session
+    }
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        let bytes = Data(data)
+        Task { @MainActor [weak session] in
+            session?.codexTUIBridge?.handleInput(bytes)
+        }
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        Task { @MainActor [weak session] in
+            session?.codexTUIBridge?.replayLivePane()
+        }
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        Task { @MainActor [weak session] in
+            session?.openLink?(request.link)
+        }
+    }
+    func clipboardCopy(source: TerminalView, content: Data) {}
+    func bell(source: TerminalView, style: BellStyle) {}
+}
+
+/// Hosts `session.codexLiveView` as a crisp, non-scrolling pinned bottom pane inside `TerminalTileView`
+/// so the Codex composer, working ribbon, and `/model` picker stay permanently anchored even while
+/// scrolling up through chat history in the main `TerminalSurface`.
+struct CodexPinnedLiveSurface: UIViewRepresentable {
+    let session: TerminalSession
+    let theme: Theme
+    let shown: Bool
+
+    final class Coordinator: NSObject {
+        weak var session: TerminalSession?
+        var theme: Theme?
+
+        @objc func focusPrimaryTerminal() {
+            _ = session?.view.becomeFirstResponder()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        context.coordinator.session = session
+        let container = UIView(frame: .zero)
+        container.backgroundColor = .clear
+        container.clipsToBounds = true
+        let lv = session.codexLiveView
+        lv.removeFromSuperview()
+        lv.frame = container.bounds
+        lv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        lv.metalShown = shown
+        theme.apply(to: lv)
+        context.coordinator.theme = theme
+        container.addSubview(lv)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.focusPrimaryTerminal))
+        tap.cancelsTouchesInView = false
+        container.addGestureRecognizer(tap)
+
+        DispatchQueue.main.async { [weak session] in
+            session?.codexTUIBridge?.replayLivePane()
+        }
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context: Context) {
+        context.coordinator.session = session
+        let lv = session.codexLiveView
+        if lv.superview !== container {
+            lv.removeFromSuperview()
+            lv.frame = container.bounds
+            lv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.addSubview(lv)
+        }
+        lv.metalShown = shown
+        if context.coordinator.theme != theme {
+            theme.apply(to: lv)
+            context.coordinator.theme = theme
+        }
+        session.applyCachedFonts(to: lv)
+        session.codexTUIBridge?.replayLivePane()
     }
 }

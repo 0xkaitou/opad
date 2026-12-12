@@ -11,8 +11,8 @@ final class CaptureCardTests: XCTestCase {
     }
 
     func testModesAndTheirKeys() {
-        XCTAssertEqual(CaptureMode.allCases.map(\.key), ["W", "F", "S", "L", "R"])
-        XCTAssertEqual(CaptureMode.available(hostEnabled: false), [.window, .full, .screenRecord])
+        XCTAssertEqual(CaptureMode.allCases.map(\.key), ["W", "F", "L", "S", "H", "R"])
+        XCTAssertEqual(CaptureMode.available(hostEnabled: false), [.window, .full, .long, .screenRecord])
         XCTAssertEqual(CaptureMode.available(hostEnabled: true), CaptureMode.allCases)
         XCTAssertEqual(CaptureMode.window.action, "capture-annotate")
         XCTAssertEqual(CaptureMode.full.action, "capture-workspace")
@@ -26,7 +26,8 @@ final class CaptureCardTests: XCTestCase {
         XCTAssertEqual(picker.press(.down), .stay)
         XCTAssertEqual(picker.press(.down), .stay)
         XCTAssertEqual(picker.press(.enter), .run(.full))
-        XCTAssertEqual(picker.press(.letter("l")), .run(.scroll), "letters in either case")
+        XCTAssertEqual(picker.press(.letter("l")), .run(.long), "letters in either case")
+        XCTAssertEqual(picker.press(.letter("h")), .run(.scroll), "host scroll uses H")
         XCTAssertEqual(picker.press(.other), .stay)
         XCTAssertEqual(picker.press(.escape), .cancel)
         var local = CaptureModePicker(modes: [.window, .full])

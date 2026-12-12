@@ -138,6 +138,14 @@ enum KeybindingsCatalog {
             entry(forAction: "capture-annotate", title: "Capture", category: .captureDelight, keywords: "screenshot capture window card copy share board cmd shift 4 png", leader: leader),
             entry(forAction: "capture-window", title: "Focused Window Screenshot", overrideShortcut: "⌘ ⇧ 4", category: .captureDelight, keywords: "screenshot capture window cmd shift 4 png", leader: leader),
             entry(forAction: "capture-workspace", title: "Full Workspace Screenshot", overrideShortcut: "⌘ ⇧ 3", category: .captureDelight, keywords: "screenshot workspace full screen cmd shift 3 png", leader: leader),
+            entry(
+                forAction: "capture-long",
+                title: "Long Screenshot (Scroll)",
+                overrideShortcut: (BindingKey.all.first { $0.action == "capture-annotate" }.map { "Hold " + $0.hint(leader: leader) } ?? "Hold \(leader.glyph) ⇧ C") + " → L",
+                category: .captureDelight,
+                keywords: "long screenshot scroll codex terminal web full capture png",
+                leader: leader
+            ),
             entry(forAction: "capture-record", title: "Record Screen (Start / Stop)", overrideShortcut: "⌘ ⇧ 5 / \(optRecordHint)", category: .captureDelight, keywords: "screen record video mp4 capture cmd shift 5 opt shift r", leader: leader),
             entry(forAction: "capture-pencil", title: "Capture to Pencil (annotate)", category: .captureDelight, keywords: "screenshot pencil annotate sketch markup png", leader: leader),
             entry(forAction: "capture-modes", title: "Capture modes", overrideShortcut: BindingKey.all.first { $0.action == "capture-annotate" }.map { "Hold " + $0.hint(leader: leader) },
@@ -229,7 +237,7 @@ enum KeybindingsCatalog {
         if action == "Settings / Hosts" || action.hasPrefix("terminal-") {
             return .terminalSSH
         }
-        if ["capture-annotate", "capture-pencil", "capture-modes", "capture-host-display", "capture-host-window", "capture-host-scroll", "capture-host-record", "cycle-wallpaper", "Clipboard", "toggle-dnd", "clipboard-push", "clipboard-pull", "open-share",
+        if ["capture-annotate", "capture-long", "capture-pencil", "capture-modes", "capture-host-display", "capture-host-window", "capture-host-scroll", "capture-host-record", "cycle-wallpaper", "Clipboard", "toggle-dnd", "clipboard-push", "clipboard-pull", "open-share",
             "replay-notifications", "voice-dictation"].contains(action) {
             return .captureDelight
         }
@@ -288,6 +296,7 @@ enum KeybindingsCatalog {
         case "capture-workspace": return "Full Workspace Screenshot"
         case "capture-window": return "Focused Window Screenshot"
         case "capture-annotate": return "Capture"
+        case "capture-long": return "Long Screenshot (Scroll)"
         case "capture-record": return "Record Screen"
         case "capture-pencil": return "Capture to Pencil"
         case "capture-modes": return "Capture modes"

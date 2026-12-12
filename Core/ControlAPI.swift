@@ -84,6 +84,8 @@ struct ControlRouter: Sendable {
     var config: ControlConfig
     /// The device name sent in `X-OPad-Host`.
     var host = "opad"
+    /// Local `Documents/Sites` directory served loopback-only at `/sites/<project>/`.
+    var sitesRoot: URL? = nil
 
     /// The bearer token matches (never true without a token).
     func bearer(_ req: HTTPRequest) -> Bool {
@@ -108,6 +110,10 @@ struct ControlRouter: Sendable {
                 bgScreen: (@Sendable (String, ControlScreenQuery) async -> ControlSightResult)? = nil,
                 drive: (@Sendable (ControlAction) async -> ControlReply)? = nil,
                 execute: @Sendable (ControlCommand) async -> [String: Any]) async -> HTTPResponse {
+        if LocalSitesPreview.isSitesRoute(req.path) {
+            guard let sitesRoot else { return .json(404, ["ok": false, "error": "sites unavailable"]) }
+            return LocalSitesPreview.handle(req, sitesRoot: sitesRoot, authorized: bearer(req))
+        }
         guard let route = ControlRoute.find(req.path) else {
             if let refused = admit(req, .drive) { return refused }
             return .json(404, ["error": "not found"])

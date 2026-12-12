@@ -11,13 +11,20 @@ final class CodexTUIBridge {
     private(set) var state: CodexTUIState
 
     private let feedANSI: (String) -> Void
+    private let feedLiveANSI: ((String) -> Void)?
+    private let onLivePaneRowsChanged: ((Int) -> Void)?
+    private let onScrollTranscriptToBottom: (() -> Void)?
     private let onOpenURL: ((String) -> Void)?
     private let onNotification: ((AgentNotificationEvent) -> Void)?
+    private let onLongScreenshot: (() -> Void)?
     private let onExit: () -> Void
 
     private var tickTask: Task<Void, Never>?
     private var resizeTask: Task<Void, Never>?
     private var pendingResize: (cols: Int, rows: Int)?
+    private var hasSettledInitialGeometry = false
+    private var lastLivePaneANSI: String = ""
+    private var lastReportedLiveRows: Int = -1
     private var pendingInitialPrompt: String?
     private var lastCopiedAuthCode: String?
     private var openedAuthBrowserForCurrentLogin = false
@@ -45,14 +52,23 @@ final class CodexTUIBridge {
         customBundle: OnDeviceLinuxImageManager.ResolvedBundle? = nil,
         extraConfigOverrides: [String] = [],
         skipAuthCheck: Bool = false,
+        splitLivePane: Bool = false,
         feedANSI: @escaping (String) -> Void,
+        feedLiveANSI: ((String) -> Void)? = nil,
+        onLivePaneRowsChanged: ((Int) -> Void)? = nil,
+        onScrollTranscriptToBottom: (() -> Void)? = nil,
         onOpenURL: ((String) -> Void)? = nil,
         onNotification: ((AgentNotificationEvent) -> Void)? = nil,
+        onLongScreenshot: (() -> Void)? = nil,
         onExit: @escaping () -> Void
     ) {
         self.feedANSI = feedANSI
+        self.feedLiveANSI = feedLiveANSI
+        self.onLivePaneRowsChanged = onLivePaneRowsChanged
+        self.onScrollTranscriptToBottom = onScrollTranscriptToBottom
         self.onOpenURL = onOpenURL
         self.onNotification = onNotification
+        self.onLongScreenshot = onLongScreenshot
         self.onExit = onExit
 
         let trimmedPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,7 +102,8 @@ final class CodexTUIBridge {
             model: ctrl.selectedModel,
             reasoningEffort: ctrl.selectedEffort,
             catalog: ctrl.modelCatalog,
-            tints: CodexTUITints(palette: palette)
+            tints: CodexTUITints(palette: palette),
+            splitLivePane: splitLivePane
         )
 
         wireControllerCallbacks()
@@ -167,8 +184,12 @@ final class CodexTUIBridge {
 
     func start(clearScreen: Bool = true) {
         guard !stopped else { return }
+        hasSettledInitialGeometry = false
+        lastLivePaneANSI = ""
+        lastReportedLiveRows = -1
         let frame = state.startFrame(clearScreen: clearScreen)
         emit(frame)
+        syncTickTimer()
         controller.prepare(force: true)
         handleControllerState(controller.state)
     }
@@ -198,10 +219,28 @@ final class CodexTUIBridge {
         syncTickTimer()
     }
 
-    /// Debounces split-pane tile resize bursts (90 ms) before performing one clean clear + static re-emit.
+    /// Applies the initial launch geometry immediately (0 ms lag, zero mid-screen flash) and debounces
+    /// active split-pane drag bursts (90 ms) before performing one clean clear + static re-emit.
     func scheduleResize(cols: Int, rows: Int) {
         guard !stopped, cols > 0, rows > 0 else { return }
-        guard cols != state.cols || rows != state.rows else { return }
+        guard cols != state.cols || rows != state.rows else {
+            hasSettledInitialGeometry = true
+            return
+        }
+        let splitRowOnly = state.splitLivePane && cols == state.cols
+        let immediateLaunchSettle = !hasSettledInitialGeometry
+            || splitRowOnly
+            || (state.items.isEmpty && !state.isRunningTurn && state.overlay == .none && state.editor.isEmpty)
+        if immediateLaunchSettle {
+            hasSettledInitialGeometry = true
+            pendingResize = nil
+            resizeTask?.cancel()
+            resizeTask = nil
+            let frame = state.handleResize(cols: cols, rows: rows)
+            emit(frame)
+            syncTickTimer()
+            return
+        }
         pendingResize = (cols, rows)
         resizeTask?.cancel()
         resizeTask = Task { @MainActor [weak self] in
@@ -210,6 +249,7 @@ final class CodexTUIBridge {
             self.pendingResize = nil
             let frame = self.state.handleResize(cols: size.cols, rows: size.rows)
             self.emit(frame)
+            self.syncTickTimer()
         }
     }
 
@@ -289,10 +329,39 @@ final class CodexTUIBridge {
         }
     }
 
+    /// Replays the latest pinned bottom pane frame after `codexLiveView` mounts or changes bounds.
+    func replayLivePane() {
+        guard !stopped, state.splitLivePane else { return }
+        if lastLivePaneANSI.isEmpty {
+            let built = state.buildPinnedLivePane()
+            if built.rows != lastReportedLiveRows {
+                lastReportedLiveRows = built.rows
+                onLivePaneRowsChanged?(built.rows)
+            }
+            lastLivePaneANSI = built.ansi
+        }
+        if !lastLivePaneANSI.isEmpty {
+            feedLiveANSI?(lastLivePaneANSI)
+        }
+    }
+
     private func emit(_ frame: CodexTUIFrame) {
         if !frame.ansiOutput.isEmpty {
             feedANSI(frame.ansiOutput)
             onANSIOutputForTests?(frame.ansiOutput)
+        }
+        if state.splitLivePane {
+            if frame.livePaneRows != lastReportedLiveRows {
+                lastReportedLiveRows = frame.livePaneRows
+                onLivePaneRowsChanged?(frame.livePaneRows)
+            }
+            if !frame.livePaneANSI.isEmpty && frame.livePaneANSI != lastLivePaneANSI {
+                lastLivePaneANSI = frame.livePaneANSI
+                feedLiveANSI?(frame.livePaneANSI)
+            }
+            if frame.scrollTranscriptToBottom {
+                onScrollTranscriptToBottom?()
+            }
         }
         for action in frame.actions {
             execute(action)
@@ -352,6 +421,9 @@ final class CodexTUIBridge {
         case .requestModelCatalogRefresh:
             controller.fetchModelCatalog()
 
+        case .captureLongScreenshot:
+            onLongScreenshot?()
+
         case .exitToShell:
             // `handleRawInput` already emitted `renderExitSequence()` in `frame.ansiOutput`
             stop()
@@ -361,6 +433,7 @@ final class CodexTUIBridge {
 
     private func syncTickTimer() {
         let needsTick: Bool = {
+            if state.isHeroAnimating { return true }
             if state.isRunningTurn { return true }
             if case .login(_, _, let running) = state.overlay, running { return true }
             return false
@@ -369,9 +442,10 @@ final class CodexTUIBridge {
             guard tickTask == nil else { return }
             tickTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(100))
+                    try? await Task.sleep(for: .milliseconds(75))
                     guard let self, !Task.isCancelled, !self.stopped else { return }
                     let stillActive: Bool = {
+                        if self.state.isHeroAnimating { return true }
                         if self.state.isRunningTurn { return true }
                         if case .login(_, _, let r) = self.state.overlay, r { return true }
                         return false

@@ -14,6 +14,16 @@ enum ControlPeer {
         }
     }
 
+    /// Strictly loopback (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`); never matches LAN or mesh peers.
+    static func isLoopback(_ address: String?) -> Bool {
+        guard let raw = address?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return false }
+        let text = raw.hasPrefix("[") && raw.hasSuffix("]") ? String(raw.dropFirst().dropLast()) : raw
+        if let v4 = ipv4(text) { return v4[0] == 127 }
+        guard let v6 = ipv6(text) else { return false }
+        if v6[0..<10].allSatisfy({ $0 == 0 }) && v6[10] == 0xff && v6[11] == 0xff { return v6[12] == 127 }
+        return v6[0..<15].allSatisfy({ $0 == 0 }) && v6[15] == 1
+    }
+
     static func isLoopbackOrMesh(_ address: String?) -> Bool {
         guard let raw = address?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return false }
         let text = raw.hasPrefix("[") && raw.hasSuffix("]") ? String(raw.dropFirst().dropLast()) : raw
