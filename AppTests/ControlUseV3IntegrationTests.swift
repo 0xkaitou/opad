@@ -593,4 +593,75 @@ import XCTest
             }
         }
     }
+
+    func testTileMoveMinimizedFloatingTileDoesNotDuplicateOrCorruptDesktop() throws {
+        let wm = WindowManager(storage: dir)
+        wm.agentUsage.stop()
+        wm.area = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        wm.desk.spaces = Array(repeating: Workspace(), count: 9)
+        wm.desk.active = 0
+
+        let tileID = try XCTUnwrap(wm.open(.terminal))
+        wm.run("layout") // tiling -> floating
+        wm.run("minimize")
+        XCTAssertTrue(wm.desk.spaces[0].floating?.minimized.contains(tileID) == true)
+        XCTAssertNil(wm.desk.spaces[0].focus)
+
+        let reply = ControlController.tileMove(wm: wm, id: tileID.uuidString, workspace: 2)
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertNil(wm.desk.spaces[0].root, "minimized tile must be removed from source workspace")
+        XCTAssertNil(wm.desk.spaces[0].focus)
+        XCTAssertEqual(wm.desk.spaces[1].root?.tiles.map(\.id), [tileID])
+
+        let savedFile = dir.appendingPathComponent("move-minimized-roundtrip.json")
+        try wm.desk.save(to: savedFile)
+        let restored = Desktop.restore(from: savedFile, config: wm.config)
+        XCTAssertEqual(restored.spaces[1].root?.tiles.map(\.id), [tileID], "workspace.json must remain valid on relaunch")
+    }
+
+    func testControlFocusUnminimizesMinimizedFloatingTile() throws {
+        let wm = WindowManager(storage: dir)
+        wm.agentUsage.stop()
+        wm.area = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        wm.desk.spaces = Array(repeating: Workspace(), count: 9)
+        wm.desk.active = 0
+        let ctrl = ControlController()
+        ctrl.wm = wm
+
+        let tileID = try XCTUnwrap(wm.open(.terminal))
+        wm.run("layout")
+        wm.run("minimize")
+        XCTAssertTrue(wm.desk.spaces[0].floating?.minimized.contains(tileID) == true)
+
+        let reply = try XCTUnwrap(ctrl.driveSyncIfPossible(.focus(id: tileID.uuidString)))
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertFalse(wm.desk.spaces[0].floating?.minimized.contains(tileID) == true, "POST /v1/focus must unminimize a minimized floating tile")
+        XCTAssertEqual(wm.desk.spaces[0].focus, tileID)
+    }
+
+    func testBgCleanPurgesClipboardOnlySessionsAndPeekMotion() async throws {
+        let wm = WindowManager(storage: dir)
+        wm.agentUsage.stop()
+        wm.area = CGRect(x: 0, y: 0, width: 1194, height: 800)
+
+        let openReply = ControlController.bgOpenSync(
+            wm: wm,
+            session: "worker",
+            spec: ControlAction.Open(kind: .browser, url: "about:blank", isPrivate: false)
+        )
+        XCTAssertEqual(openReply.status, 200)
+        XCTAssertNotNil(wm.agentPeekMotion[.bgSession("worker")])
+
+        _ = ControlController.bgClipSet(wm: wm, session: "ghost", text: "clipboard-only-secret")
+        XCTAssertEqual(wm.agentClipboards["ghost"], "clipboard-only-secret")
+
+        let cleanedSingle = await wm.cleanAgentSpace(session: "worker", all: false)
+        XCTAssertEqual(cleanedSingle, ["worker"])
+        XCTAssertNil(wm.agentPeekMotion[.bgSession("worker")], "single bg clean must remove agentPeekMotion entry")
+
+        let cleanedAll = await wm.cleanAgentSpace(session: nil, all: true)
+        XCTAssertEqual(cleanedAll, ["ghost"])
+        XCTAssertTrue(wm.agentClipboards.isEmpty, "bg clean --all must purge clipboard-only sessions")
+        XCTAssertTrue(wm.desk.agentSpaces.isEmpty)
+    }
 }

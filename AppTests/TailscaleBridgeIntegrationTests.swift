@@ -441,4 +441,34 @@ private final class ClientCollectorHandler: ChannelInboundHandler, @unchecked Se
         XCTAssertGreaterThanOrEqual(mockDialer.startCount, 2)
         XCTAssertTrue(bridge.state.isConnected)
     }
+
+    func testRepeatedBackgroundAfterIdleTeardownStillReconnectsOnForeground() async throws {
+        let dir = try temporaryDirectory()
+        let store = InMemoryTailscaleSecretStore()
+        let mockDialer = MockTailscaleDialer()
+        let bridge = TailscaleBridgeController(
+            secretStore: store,
+            dialerFactory: { mockDialer },
+            idleTimeoutSeconds: 0.08,
+            observeAppLifecycle: false
+        )
+        let config = Config(tailscale: TailscaleConfig(enabled: true))
+        _ = bridge.configure(documents: dir, appSupport: dir, config: config)
+        try await bridge.ensureStarted(config: config)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(bridge.state.isConnected)
+
+        bridge.handleDidEnterBackground()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(bridge.state, .idle)
+
+        // Second background notification (e.g. multi-scene iPadOS) after idle teardown must not clear pending reconnect.
+        bridge.handleDidEnterBackground()
+        XCTAssertEqual(bridge.state, .idle)
+
+        bridge.handleWillEnterForeground()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertGreaterThanOrEqual(mockDialer.startCount, 2)
+        XCTAssertTrue(bridge.state.isConnected)
+    }
 }

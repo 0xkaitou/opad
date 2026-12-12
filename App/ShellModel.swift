@@ -3368,9 +3368,15 @@ extension WindowManager {
     func cleanAgentSpace(session: String?, all: Bool) async -> [String] {
         let targets: [String]
         if all {
-            targets = desk.agentSessionNames
+            var names = Set(desk.agentSessionNames)
+            names.formUnion(agentClipboards.keys)
+            for key in agentPeekMotion.keys {
+                if case .bgSession(let name) = key { names.insert(name) }
+            }
+            targets = names.sorted()
         } else if let session, let norm = AgentSpacePolicy.normalizeSession(session) {
-            targets = desk.agentSpaces[norm] != nil || agentClipboards[norm] != nil ? [norm] : []
+            let hasMotion = agentPeekMotion[.bgSession(norm)] != nil
+            targets = desk.agentSpaces[norm] != nil || agentClipboards[norm] != nil || hasMotion ? [norm] : []
         } else {
             targets = []
         }
@@ -3390,6 +3396,7 @@ extension WindowManager {
             }
             desk.agentSpaces.removeValue(forKey: name)
             agentClipboards.removeValue(forKey: name)
+            agentPeekMotion.removeValue(forKey: .bgSession(name))
             if #available(iOS 17.0, *) {
                 let storeID = AgentSpacePolicy.storeUUID(for: name)
                 try? await WKWebsiteDataStore.remove(forIdentifier: storeID)

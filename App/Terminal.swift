@@ -808,7 +808,7 @@ final class ShellTerminalView: TerminalView {
         asleep = true
         stopSetupAnimationTimer()
         resumeDeadline = nil
-        wasLiveAtBackground = connected || reconnecting
+        wasLiveAtBackground = (host != nil && !isLocalLinux && !codexTUIActive) && (connected || reconnecting)
         recoveryTask?.cancel(); recoveryTask = nil
     }
     @objc private func foreground() {
@@ -819,6 +819,7 @@ final class ShellTerminalView: TerminalView {
         }
         guard wasLiveAtBackground, !stopped else { return }
         wasLiveAtBackground = false
+        guard host != nil, !isLocalLinux, !codexTUIActive else { return }
         if connected && transport?.isActive == true {
             resumeDeadline = .now.advanced(by: .seconds(65))
             return
@@ -826,8 +827,12 @@ final class ShellTerminalView: TerminalView {
         startWakeRecovery()
     }
     private func startWakeRecovery() {
+        guard let wakeHostID = host?.id, !isLocalLinux, !codexTUIActive else {
+            reconnecting = false
+            return
+        }
         resumeDeadline = nil
-        wakeHost = host?.id
+        wakeHost = wakeHostID
         reconnecting = true
         status = ""
         scheduleRecovery()
@@ -2100,7 +2105,7 @@ final class ShellTerminalView: TerminalView {
             codex.handleInput(Data(data))
             return
         }
-        if reconnecting, wakeHost == host?.id {
+        if reconnecting, let wakeHost, wakeHost == host?.id {
             wakeInput.append(contentsOf: data)
             return
         }

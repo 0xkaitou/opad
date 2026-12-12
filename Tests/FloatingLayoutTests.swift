@@ -130,4 +130,15 @@ final class FloatingLayoutTests: XCTestCase {
         let back = try JSONDecoder().decode(Workspace.self, from: JSONEncoder().encode(ws))
         XCTAssertEqual(back, ws)
     }
+
+    func testRaiseFloatingUnminimizesMinimizedTile() {
+        var (ws, a, _) = twoTileWorkspace()
+        ws.setMode(.floating, in: area)
+        ws.setMinimized(a.id, true)
+        XCTAssertTrue(ws.floating?.minimized.contains(a.id) == true)
+        ws.raiseFloating(a.id)
+        XCTAssertFalse(ws.floating?.minimized.contains(a.id) == true, "raising a minimized floating window must unminimize it instead of stranding focus on a hidden tile")
+        XCTAssertEqual(ws.focus, a.id)
+        XCTAssertEqual(ws.floatingFrames(in: area).last?.0.id, a.id)
+    }
 }

@@ -206,4 +206,13 @@ import UIKit
         XCTAssertFalse(wm.desk.focusCovered(in: wm.area), "keys must never stay parked on a tile hidden under pinned pop-outs")
         XCTAssertNotNil(wm.desk.guestTile, "a covering pinned pop-out takes guest focus when every tile on the workspace is hidden")
     }
+
+    func testScreensaverStartNowRespectsLockScreenSuppression() {
+        let wm = WindowManager(storage: dir)
+        wm.agentUsage.stop()
+        wm.lock.lock()
+        XCTAssertTrue(wm.lock.isLocked)
+        wm.screensaver.startNow()
+        XCTAssertFalse(wm.screensaver.isActive, "screensaver.startNow() must respect isSuppressed?() while Lock Screen is active")
+    }
 }

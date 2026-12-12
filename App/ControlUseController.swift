@@ -386,9 +386,17 @@ import UIKit
         wm.desk.spaces[targetIndex].floatNewTile(tile.id, in: wm.area)
 
         if let sourceIndex {
+            let previousFocus = wm.desk.spaces[sourceIndex].focus
+            wm.desk.spaces[sourceIndex].setMinimized(tile.id, false)
             wm.desk.spaces[sourceIndex].focus = tile.id
             wm.desk.spaces[sourceIndex].close()
             wm.desk.spaces[sourceIndex].pruneFloating()
+            if previousFocus != tile.id,
+               let prev = previousFocus,
+               wm.desk.spaces[sourceIndex].root?.tiles.contains(where: { $0.id == prev }) == true,
+               wm.desk.spaces[sourceIndex].floating?.minimized.contains(prev) != true {
+                wm.desk.spaces[sourceIndex].focus = prev
+            }
         } else if fromScratchpad {
             wm.desk.scratchpad = nil
         }

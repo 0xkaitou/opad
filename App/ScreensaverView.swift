@@ -86,7 +86,7 @@ import UIKit
     func keyGraceHolds(at now: Date = Date()) -> Bool { model.keyGraceHolds(at: now) }
 
     func startNow(at now: Date = Date()) {
-        if model.triggerNow(suppressed: false, at: now) {
+        if model.triggerNow(suppressed: isSuppressed?() ?? false, at: now) {
             syncPublished()
         }
     }

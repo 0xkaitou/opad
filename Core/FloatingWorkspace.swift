@@ -117,6 +117,7 @@ extension Workspace {
 
     mutating func raiseFloating(_ id: UUID) {
         guard var state = floating, state.order.contains(id) else { return }
+        state.minimized.removeAll { $0 == id }
         state.order = FloatingLayout.raised(id, in: state.order)
         floating = state
         focus = id

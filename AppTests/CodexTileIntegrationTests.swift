@@ -466,4 +466,28 @@ srv.serve_forever()
         XCTAssertEqual(wm.desk.active, 1)
         XCTAssertFalse(wm.urgent.contains(1))
     }
+
+    func testStandaloneCodexSessionDoesNotEnterSSHReconnectAcrossBackgroundAndForeground() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opad-codex-bg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wm = WindowManager(storage: dir)
+        wm.agentUsage.stop()
+        let session = TerminalSession()
+        session.codexSkipAuthCheck = true
+        session.startStandaloneCodexTUI(controller: wm.onDeviceLinux, documents: dir)
+        defer { session.stop() }
+
+        XCTAssertTrue(session.connected)
+        XCTAssertNil(session.host)
+        XCTAssertFalse(session.reconnecting)
+
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.post(name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.post(name: UIScene.didActivateNotification, object: nil)
+
+        XCTAssertFalse(session.reconnecting, "local Codex/Linux terminal sessions without an SSH host must never enter SSH wake-recovery")
+    }
 }

@@ -1036,6 +1036,9 @@ final class LibTailscaleDialer: TailscaleStreamDialer, @unchecked Sendable {
             dialer = nil
             await existing.stop()
         }
+        if backgroundedAt == nil {
+            wasActiveBeforeBackground = false
+        }
         state = TailscaleBridgePolicy.shouldAutoStart(config: lastConfig) && isBackendAvailable ? .idle : .disabled
     }
 
@@ -1043,7 +1046,9 @@ final class LibTailscaleDialer: TailscaleStreamDialer, @unchecked Sendable {
 
     @objc func handleDidEnterBackground() {
         backgroundedAt = Date()
-        wasActiveBeforeBackground = state.isConnected || state == .starting
+        if state.isConnected || state == .starting {
+            wasActiveBeforeBackground = true
+        }
         if activeForwardCount == 0 {
             scheduleBackgroundIdleStop()
         }
@@ -1053,11 +1058,12 @@ final class LibTailscaleDialer: TailscaleStreamDialer, @unchecked Sendable {
         backgroundedAt = nil
         idleStopTask?.cancel()
         idleStopTask = nil
-        if wasActiveBeforeBackground,
+        let shouldReconnect = wasActiveBeforeBackground
+        wasActiveBeforeBackground = false
+        if shouldReconnect,
            dialer == nil,
            TailscaleBridgePolicy.shouldAutoStart(config: lastConfig),
            isBackendAvailable {
-            wasActiveBeforeBackground = false
             Task { [weak self] in
                 guard let self else { return }
                 try? await self.ensureStarted(config: self.lastConfig)
