@@ -310,4 +310,41 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(totalWrites, 2, "25 rapid burst schedules should coalesce into 1 write")
         XCTAssertEqual(Desktop.restore(from: file, config: Config()).active, 24 % 5)
     }
+
+    func testRestorePreservesFloatingWorkspaceWithAllWindowsMinimized() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        var desk = Desktop(config: Config(workspaces: [[], [.web]]))
+        desk.spaces[0].setMode(.floating, in: bounds)
+        let tile = Tile(kind: .terminal)
+        XCTAssertTrue(desk.spaces[0].add(tile, in: bounds))
+        desk.spaces[0].floatNewTile(tile.id, in: bounds)
+        desk.spaces[0].setMinimized(tile.id, true)
+        XCTAssertNil(desk.spaces[0].focus)
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("all-min-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try desk.save(to: file)
+
+        let restored = Desktop.restore(from: file, config: Config())
+        XCTAssertEqual(restored, desk, "all-minimized floating workspace must restore intact instead of wiping the desktop")
+
+        // Corrupt nil focus on a tiled workspace or a floating workspace with visible windows is still rejected.
+        var bad = desk
+        bad.spaces[1].focus = nil
+        try bad.save(to: file)
+        XCTAssertNotEqual(Desktop.restore(from: file, config: Config()), bad)
+    }
+
+    func testDirectionalMoveOnFloatingWorkspaceNeverFocusesMinimizedWindow() {
+        let bounds = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        var space = Workspace()
+        let left = Tile(kind: .terminal), right = Tile(kind: .terminal)
+        XCTAssertTrue(space.add(left, in: bounds))
+        XCTAssertTrue(space.add(right, in: bounds))
+        space.setMode(.floating, in: bounds)
+        space.setMinimized(right.id, true)
+        XCTAssertEqual(space.focus, left.id)
+        space.move(.right, in: bounds)
+        XCTAssertEqual(space.focus, left.id, "directional move must never focus a minimized floating window")
+    }
 }

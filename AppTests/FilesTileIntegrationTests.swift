@@ -177,4 +177,32 @@ import UIKit
         XCTAssertTrue(titles.contains("Duplicate"))
         XCTAssertTrue(titles.contains { $0.hasPrefix("Unpin") || $0.hasPrefix("Pin") })
     }
+
+    func testPathBarStaysInsideLocalDocumentsRoot() async throws {
+        _ = try write("Work/plan.md", "hi")
+        let files = try await loaded()
+        let docsLoc = files.documentsLocation
+
+        // Typing `..` or `/etc` must not escape Documents or change root to `/`.
+        for escape in ["..", "/etc", "/etc/hosts"] {
+            files.field = .path
+            files.fieldText = escape
+            files.submitPath()
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(files.panes[0].location, docsLoc, "path-bar '\(escape)' must not leave Documents")
+            XCTAssertTrue(files.status.contains("must stay inside"), "expected containment status for '\(escape)', got: \(files.status)")
+        }
+
+        // Paths inside Documents still navigate cleanly.
+        files.field = .path
+        files.fieldText = "~/Work"
+        files.submitPath()
+        try await until("navigate into ~/Work") { files.panes[0].location?.path == docs.appendingPathComponent("Work").path }
+        XCTAssertEqual(files.panes[0].location?.root, docsLoc.root)
+
+        files.field = .path
+        files.fieldText = "~"
+        files.submitPath()
+        try await until("navigate back to ~") { files.panes[0].location == docsLoc }
+    }
 }

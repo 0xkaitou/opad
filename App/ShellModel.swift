@@ -992,7 +992,9 @@ struct TileContext: Equatable {
             }
             if desk.spaces[index].add(tile, in: area) {
                 desk.spaces[index].floatNewTile(tile.id, in: area); desk.scratchpad?.visible = false; desk.active = index
-                desk.bringNewTileIntoSight(tile.id, in: area); editAddressID = tile.kind == .web && tile.address == nil ? tile.id : nil; dismiss(); return tile.id }
+                desk.bringNewTileIntoSight(tile.id, in: area)
+                if desk.focusCovered(in: area) { desk.uncoverFocus(in: area) }
+                editAddressID = tile.kind == .web && tile.address == nil ? tile.id : nil; dismiss(); return tile.id }
         }
         notice = "No room for another tile"
         Task { try? await Task.sleep(for: .milliseconds(600)); if notice == "No room for another tile" { notice = "" } }
@@ -1719,7 +1721,12 @@ struct TileContext: Equatable {
                 desk.scratchpad = nil; return
             }
             if action == "monocle" || action == "fullscreen" { desk.scratchpad?.monocle.toggle(); return }
-            if action == "togglesplit" || action.hasPrefix("resize-") || action.hasPrefix("send") || Direction.allCases.contains(where: { action == $0.rawValue || action == "swap-" + $0.rawValue }) { return }
+            if action == "togglesplit" || action == "layout" || action == "layout-prev"
+                || action == "popout-toggle" || action == "popout-pin"
+                || action == "minimize" || action == "unminimize"
+                || action == "cycle-next" || action == "cycle-prev"
+                || action.hasPrefix("resize-") || action.hasPrefix("send")
+                || Direction.allCases.contains(where: { action == $0.rawValue || action == "swap-" + $0.rawValue }) { return }
         }
         if action.hasPrefix("send"), let num = Int(action.dropFirst(4)), (1...9).contains(num) {
             // R22c w-NEW-W1: every send action ends here. With no window to move (nothing focused, or the target is this

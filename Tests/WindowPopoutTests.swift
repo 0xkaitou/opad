@@ -125,6 +125,33 @@ final class WindowPopoutTests: XCTestCase {
         let json = #"{"monocle":false}"#.data(using: .utf8)!
         XCTAssertNil(try JSONDecoder().decode(Workspace.self, from: json).popouts)
     }
+
+    func testKeepFocusUncoveredNeverRestoresMinimizedTile() throws {
+        var desktop = Desktop(config: Config(workspaces: [[], []]))
+        // ws0: pinned pop-out covering ws1's floating window
+        let pin = Tile(kind: .terminal)
+        XCTAssertTrue(desktop.spaces[0].add(pin, in: area))
+        XCTAssertTrue(desktop.spaces[0].popOut(pin.id, pin: true, in: area))
+        let pinFrame = try XCTUnwrap(desktop.spaces[0].popouts?.frames[pin.id])
+
+        // ws1: floating workspace with tile B sitting directly under ws0's pinned pop-out and tile C focused
+        desktop.active = 1
+        let covered = Tile(kind: .terminal)
+        let focused = Tile(kind: .terminal)
+        XCTAssertTrue(desktop.current.add(covered, in: area))
+        XCTAssertTrue(desktop.current.add(focused, in: area))
+        desktop.current.setMode(.floating, in: area)
+        desktop.current.setFloatingFrame(covered.id, pinFrame, in: area)
+        desktop.current.raiseFloating(focused.id)
+
+        // Minimize C: focus falls to covered tile B, then keepFocusUncovered runs with before = C.
+        let before = desktop.current.focus
+        desktop.current.setMinimized(focused.id, true)
+        desktop.keepFocusUncovered(from: before, in: area)
+        XCTAssertNotEqual(desktop.current.focus, focused.id, "must never restore focus onto a minimized window")
+        XCTAssertFalse(desktop.current.floating?.minimized.contains(desktop.current.focus ?? UUID()) == true)
+        XCTAssertEqual(desktop.guestTile?.id, pin.id)
+    }
 }
 
 final class WindowPointerDragTests: XCTestCase {

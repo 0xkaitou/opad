@@ -94,4 +94,47 @@ final class ScratchpadTests: XCTestCase {
         XCTAssertNil(json["scratchpad"])
         XCTAssertEqual(Desktop.restore(from: file, config: Config()), desktop)
     }
+
+    func testReturnScratchpadOntoFloatingWorkspaceFloatsWindow() throws {
+        var desktop = Desktop(config: Config(workspaces: [[]]))
+        desktop.current.setMode(.floating, in: area)
+        desktop.toggleScratchpad()
+        let padID = try XCTUnwrap(desktop.scratchpad?.tile.id)
+        XCTAssertTrue(desktop.moveScratchpad(in: area))
+        XCTAssertNil(desktop.scratchpad)
+        XCTAssertEqual(desktop.current.root?.tiles.map(\.id), [padID])
+        XCTAssertEqual(desktop.current.floating?.order, [padID])
+        XCTAssertEqual(desktop.current.visibleWindowCount(in: area), 1)
+        XCTAssertEqual(desktop.current.floatingFrames(in: area).map(\.0.id), [padID])
+    }
+
+    func testSwapPoppedOutTileIntoScratchpadPrunesPopouts() throws {
+        var desktop = Desktop(config: Config(workspaces: [[]]))
+        desktop.toggleScratchpad()
+        let padTile = try XCTUnwrap(desktop.scratchpad?.tile)
+        desktop.toggleScratchpad() // hide scratchpad
+        let popped = Tile(kind: .terminal)
+        XCTAssertTrue(desktop.current.add(popped, in: area))
+        XCTAssertTrue(desktop.current.popOut(popped.id, pin: true, in: area))
+        XCTAssertTrue(desktop.moveScratchpad(in: area))
+        XCTAssertEqual(desktop.scratchpad?.tile.id, popped.id)
+        XCTAssertEqual(desktop.current.root?.tiles.map(\.id), [padTile.id])
+        XCTAssertNil(desktop.current.popouts, "swapping a popped-out tile to scratchpad must not leave an orphan pop-out")
+    }
+
+    func testSwapFloatingTileIntoScratchpadUpdatesFloatingState() throws {
+        var desktop = Desktop(config: Config(workspaces: [[]]))
+        desktop.toggleScratchpad()
+        let padTile = try XCTUnwrap(desktop.scratchpad?.tile)
+        desktop.toggleScratchpad() // hide scratchpad
+        let floated = Tile(kind: .terminal)
+        XCTAssertTrue(desktop.current.add(floated, in: area))
+        desktop.current.setMode(.floating, in: area)
+        XCTAssertTrue(desktop.moveScratchpad(in: area))
+        XCTAssertEqual(desktop.scratchpad?.tile.id, floated.id)
+        XCTAssertEqual(desktop.current.root?.tiles.map(\.id), [padTile.id])
+        XCTAssertEqual(desktop.current.floating?.order, [padTile.id])
+        XCTAssertNil(desktop.current.floating?.frames[floated.id])
+        XCTAssertEqual(desktop.current.visibleWindowCount(in: area), 1)
+    }
 }

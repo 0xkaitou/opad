@@ -403,14 +403,25 @@ struct FilesSidebarEntry: Identifiable, Equatable {
 
     func submitPath() {
         guard let loc = panes[active].location else { closeField(); return }
+        let i = active
         let target = FilePath.resolve(fieldText, from: loc.path, root: loc.root)
         closeField()
+        // Local iPad panes stay inside their root (Documents or a mounted folder): never walk out into the app container or `/`.
+        if !loc.isRemote, !FilePath.contains(loc.root, target) {
+            status = "Path must stay inside “\(FilePath.name(loc.root))”"
+            return
+        }
         Task {
             let b = backend(loc)
-            if let item = try? await b.list(FilePath.parent(target), hidden: true).first(where: { $0.path == target }), !item.isDirectory {
-                go(active, .folder(loc.at(FilePath.parent(target))), select: target)
+            if target != loc.root,
+               let item = try? await b.list(FilePath.parent(target), hidden: true).first(where: { $0.path == target }),
+               !item.isDirectory {
+                let parent = FilePath.parent(target)
+                let nextRoot = FilePath.contains(loc.root, parent) ? loc.root : "/"
+                go(i, .folder(FileLocation(host: loc.host, root: nextRoot, path: parent)), select: target)
             } else if await b.exists(target) {
-                go(active, .folder(FileLocation(host: loc.host, root: FilePath.contains(loc.root, target) ? loc.root : "/", path: target)))
+                let nextRoot = FilePath.contains(loc.root, target) ? loc.root : "/"
+                go(i, .folder(FileLocation(host: loc.host, root: nextRoot, path: target)))
             } else { status = "No folder “\(target)”" }
         }
     }

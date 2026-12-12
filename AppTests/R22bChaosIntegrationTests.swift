@@ -163,4 +163,47 @@ import UIKit
         let leftSlot = CGRect(x: 4, y: 500, width: 48, height: 48)
         XCTAssertGreaterThanOrEqual(DockView.menuRoom(stage, slot: leftSlot, position: .left).minX, leftSlot.maxX)
     }
+
+    func testScratchpadOverlayBlocksWorkspaceLayoutAndMinimizeActions() throws {
+        let wm = WindowManager(storage: dir)
+        wm.area = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        wm.desk.spaces = Array(repeating: Workspace(), count: 9)
+        wm.desk.active = 0
+        wm.run("scratchpad")
+        _ = try XCTUnwrap(wm.open(.terminal))
+        wm.run("layout")
+        XCTAssertEqual(wm.desk.current.mode, .floating)
+        wm.run("move-scratchpad")
+        XCTAssertTrue(wm.desk.scratchpad?.visible == true)
+
+        let tilesBefore = wm.desk.current.root?.tiles.map(\.id) ?? []
+        let focusBefore = wm.desk.current.focus
+        wm.run("minimize")
+        wm.run("layout")
+        wm.run("popout-toggle")
+        XCTAssertEqual(wm.desk.current.mode, .floating, "layout must not mutate workspace while scratchpad is visible")
+        XCTAssertEqual(wm.desk.current.floating?.minimized ?? [], [], "minimize must not act on workspace behind scratchpad")
+        XCTAssertEqual(wm.desk.current.focus, focusBefore)
+        XCTAssertTrue(tilesBefore.contains(try XCTUnwrap(wm.desk.current.focus)))
+    }
+
+    func testPlaceUncoversFocusWhenAllSlotsCoveredByPinnedPopouts() throws {
+        let wm = WindowManager(storage: dir)
+        wm.area = CGRect(x: 0, y: 0, width: 1194, height: 800)
+        wm.desk.spaces = Array(repeating: Workspace(), count: 9)
+        wm.desk.active = 0
+        // Pin two pop-outs on ws0 covering left and right halves of the stage.
+        let p1 = try XCTUnwrap(wm.open(.terminal))
+        let p2 = try XCTUnwrap(wm.open(.terminal))
+        wm.desk.spaces[0].popOut(p1, pin: true, in: wm.area)
+        wm.desk.spaces[0].popOut(p2, pin: true, in: wm.area)
+        wm.desk.spaces[0].setPopoutFrame(p1, CGRect(x: 0, y: 30, width: 600, height: 770), in: wm.area)
+        wm.desk.spaces[0].setPopoutFrame(p2, CGRect(x: 594, y: 30, width: 600, height: 770), in: wm.area)
+        // Open two tiles on ws1 directly via wm.open (as Dock / AppGrid / ControlAPI do).
+        wm.run("ws2")
+        _ = try XCTUnwrap(wm.open(.terminal))
+        _ = try XCTUnwrap(wm.open(.terminal))
+        XCTAssertFalse(wm.desk.focusCovered(in: wm.area), "keys must never stay parked on a tile hidden under pinned pop-outs")
+        XCTAssertNotNil(wm.desk.guestTile, "a covering pinned pop-out takes guest focus when every tile on the workspace is hidden")
+    }
 }

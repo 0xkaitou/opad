@@ -239,7 +239,7 @@ extension Desktop {
 
     /// R24j w-K1/K2/K3: true when the keys would go to a tiled window hidden under another workspace's pinned pop-out.
     func focusCovered(in area: CGRect) -> Bool {
-        guard guestTile == nil, coverable, let focus = current.focus else { return false }
+        guard scratchpad?.visible != true, guestTile == nil, coverable, let focus = current.focus else { return false }
         return coveringPopout(of: focus, in: area) != nil
     }
 
@@ -250,7 +250,9 @@ extension Desktop {
     mutating func keepFocusUncovered(from before: UUID?, in area: CGRect) {
         guard focusCovered(in: area), let focus = current.focus, let cover = coveringPopout(of: focus, in: area) else { return }
         guard focus != before else { return uncoverFocus(in: area) }
-        if let before, current.root?.tiles.contains(where: { $0.id == before }) == true, coveringPopout(of: before, in: area) == nil {
+        if let before, current.root?.tiles.contains(where: { $0.id == before }) == true,
+           current.floating?.minimized.contains(before) != true,
+           coveringPopout(of: before, in: area) == nil {
             current.focus = before
         } else {
             uncoverFocus(in: area)

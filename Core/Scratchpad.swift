@@ -80,6 +80,9 @@ extension Desktop {
         var origin: Scratchpad.Origin?
         if let previous = scratchpad {
             current.root = root.replacing(tile.id) { _ in .leaf(previous.tile) }
+            // Drop floating/popout bookkeeping for the tile moving into the scratchpad, and float the incoming one if needed.
+            current.pruneFloating()
+            current.floatNewTile(previous.tile.id, in: bounds)
             current.focus = previous.tile.id
             // The old slot is now occupied; move-back will split the focused leaf.
         } else {
@@ -95,20 +98,24 @@ extension Desktop {
             let index = origin.workspace
             if let slot = origin.slot, let root = spaces[index].root, root.tiles.count < 8,
                let restored = root.restoring(pad.tile, to: slot),
-               restored.layout(in: bounds, gap: ShellGeometry.innerGap).allSatisfy({ $0.1.width >= 160 && $0.1.height >= 100 }) {
+               spaces[index].isScrolling || spaces[index].isFloating
+                || restored.layout(in: bounds, gap: ShellGeometry.innerGap).allSatisfy({ $0.1.width >= 160 && $0.1.height >= 100 }) {
                 spaces[index].root = restored
+                spaces[index].floatNewTile(pad.tile.id, in: bounds)
                 spaces[index].focus = pad.tile.id
                 active = index
                 scratchpad = nil
                 return true
             }
             if origin.slot == nil, spaces[index].root == nil, spaces[index].add(pad.tile, in: bounds) {
+                spaces[index].floatNewTile(pad.tile.id, in: bounds)
                 active = index
                 scratchpad = nil
                 return true
             }
         }
         guard current.add(pad.tile, in: bounds) else { return false }
+        current.floatNewTile(pad.tile.id, in: bounds)
         scratchpad = nil
         return true
     }

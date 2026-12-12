@@ -218,7 +218,7 @@ struct Workspace: Codable, Equatable {
     mutating func move(_ direction: Direction, in bounds: CGRect, swap: Bool = false) {
         guard let root else { return }
         if isScrolling { moveScrolling(direction, swap: swap); return }
-        let frames = tiledFrames(in: bounds)
+        let frames = isFloating ? floatingTiledFrames(in: bounds) : tiledFrames(in: bounds)
         guard let (origin, frame) = frames.first(where: { $0.0.id == focus }) else { return }
         let horizontal = direction == .left || direction == .right
         struct Neighbor {
@@ -515,8 +515,12 @@ struct Desktop: Codable, Equatable {
                 if space.focus != nil || space.monocle || space.fullscreen == true { return Self(config: config) }
                 continue
             }
-            guard root.tiles.count <= 8, root.validate(ids: &ids),
-                  root.tiles.contains(where: { $0.id == space.focus }) else { return Self(config: config) }
+            let tiles = root.tiles
+            // A floating workspace whose windows are all minimized legitimately has nil focus (R22b w-NEW-1/2).
+            let allMinimizedFloating = space.isFloating && space.focus == nil && !tiles.isEmpty
+                && tiles.allSatisfy { space.floating?.minimized.contains($0.id) == true }
+            let validFocus = allMinimizedFloating || tiles.contains(where: { $0.id == space.focus })
+            guard tiles.count <= 8, root.validate(ids: &ids), validFocus else { return Self(config: config) }
         }
         if let pad = state.scratchpad, ids.contains(pad.tile.id) { return Self(config: config) }
         return state
