@@ -249,6 +249,8 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             agentsPillEnabled: agentUsage.enabled,
             barPosition: barPosition,
             barBackground: barBackground,
+            mogCapStyle: mogCap.style,
+            mogCapPalette: mogCap.mogNetPalette,
             leader: leader,
             activeHostName: activeHost?.name,
             focusedTilePrivate: currentTile?.isPrivate,
@@ -317,23 +319,6 @@ final class TUIPTYChannelHandler: ChannelDuplexHandler {
             notice = "Saved \(filename)"
         } catch {
             notice = "Capture save failed"
-        }
-    }
-
-    func shareActiveTile() {
-        guard let tile = currentTile else {
-            notice = "No active tile"
-            return
-        }
-        if tile.kind == .web, let address = tile.address, !address.isEmpty {
-            AppPasteboard.board.string = address
-            notice = "Copied URL to clipboard"
-        } else if tile.kind == .pencil {
-            NotificationCenter.default.post(name: .omarchyExportCanvas, object: nil)
-        } else {
-            let ctx = context(for: tile)
-            AppPasteboard.board.string = [ctx.title, ctx.host].compactMap { $0 }.joined(separator: " · ")
-            notice = "Copied tile context"
         }
     }
 }

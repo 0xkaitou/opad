@@ -43,6 +43,7 @@ struct BarDropdown: View {
         .padding(14)
         .frame(width: Self.width, alignment: .leading)
         .background(Color(t.bg))
+        .clipped()
         .overlay { Rectangle().strokeBorder(Color(t.accent), lineWidth: 2) }
         .accessibilityIdentifier("bar-panel-\(kind.title.lowercased())")
         .onChange(of: wm.keyEvent?.0) { if let key = wm.keyEvent?.1, wm.panel == kind.rawValue { handle(key) } }
@@ -693,12 +694,15 @@ struct AgentsPanel: View {
                     }
                 }
                 .frame(maxHeight: 420).fixedSize(horizontal: false, vertical: true)
+                .scrollClipDisabled(false)
+                .clipped()
             }
         }
         .font(StockAppearance.font(size: 12)).foregroundStyle(Color(t.fg))
         .padding(14)
         .frame(width: BarPanelLayout.width, alignment: .leading)
         .background(Color(t.bg))
+        .clipped()
         .overlay { Rectangle().strokeBorder(Color(t.accent), lineWidth: 2) }
         .accessibilityIdentifier("bar-panel-agents")
         .onAppear { usage.refresh() }

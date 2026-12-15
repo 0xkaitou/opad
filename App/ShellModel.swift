@@ -257,13 +257,15 @@ struct TileContext: Equatable {
     let notifications = NotificationCenterController()
     /// The bottom-right capture card (iPad and host captures).
     let capturePreview = CapturePreviewController()
+    /// Native MogCap Quick Capture memory, Region Selector, and Astra v3 AI Review & Annotate layer.
+    let mogCap = MogCapController()
     /// True while the capture host reports a screen recording (bar indicator).
     @Published var hostRecording = false { didSet { if hostRecording != oldValue { capturePreview.recording(hostRecording) } } }
     /// Widgets added at run time over the control API (`POST /v1/bar/widget`): indicators, or entries in a bar zone.
     @Published var barWidgets = BarWidgetRegistry()
     /// True for the frames a capture waits so the card, toasts and OSD are not baked into the picture.
     /// Batch B r2 P1: the overlays hidden for the shot being taken, each on its own (never one flag for all).
-    @Published private(set) var hiddenForShot: Set<CaptureOverlay> = []
+    @Published var hiddenForShot: Set<CaptureOverlay> = []
     /// The host capture or recording toggle in flight; one at a time.
     var captureTask: Task<Void, Never>?
     let screensaver = ScreensaverController()
@@ -885,7 +887,14 @@ struct TileContext: Equatable {
     }
     /// Window area after an always-visible dock has reserved its edge (windows of either layout never sit under it).
     /// True when the bottom screen edge has no iPadOS Home pill / system Dock zone (Guided Access ON or external display).
-    var dockEdgeFlush: Bool { isExternal || guidedAccessEnabled }
+    var dockEdgeFlush: Bool {
+        if isExternal { return true }
+        switch DockModel.bottomClearance(config.dock) {
+        case .flush: return true
+        case .lifted: return false
+        case .auto: return guidedAccessEnabled
+        }
+    }
 
     func tileBounds(in bounds: CGRect) -> CGRect {
         let v = DockModel.visibility(config.dock)
@@ -1042,6 +1051,7 @@ struct TileContext: Equatable {
         )
         open(.gameStream, req.encoded(), overflow: true)
     }
+
 
     func openGUIApp(named name: String) {
         guard let preset = config.guiApps?.first(where: { $0.name == name }),
@@ -1469,21 +1479,10 @@ struct TileContext: Equatable {
 
     /// ⌘⇧5 / ⌥⇧R: Start or stop native in-app OPad H.264 screen recording (zero system popups, Guided Access safe).
     func toggleScreenRecording() {
-        screenRecorder.onFinished = { [weak self] media in
-            guard let self else { return }
-            self.notifications.post(title: "Screen recording saved", body: media.name, kind: .confirmation)
-            self.showCapture(media)
-        }
-        screenRecorder.onError = { [weak self] message in
-            self?.notifications.post(title: "Screen recording error", body: message, kind: .error)
-        }
-        if !screenRecorder.isRecording {
-            if capturePreview.shape != .hidden { capturePreview.dismiss() }
-            if screenRecorder.start(window: sceneWindow, documents: documents) {
-                notifications.post(title: "Recording screen", body: "Press ⌘⇧5 or tap ● REC to stop", kind: .info)
-            }
-        } else {
+        if screenRecorder.isRecording {
             screenRecorder.stop()
+        } else {
+            startLocalScreenRecording(target: .fullDesktop)
         }
     }
 
@@ -1505,8 +1504,10 @@ struct TileContext: Equatable {
             notifications.post(title: "Could not capture screen", kind: .error)
             return
         }
-        // The corner card: Annotate opens the sketch, Copy / Shared Folder / Board / Send act on the PNG.
-        let media = CapturedMedia(kind: .image, data: png, width: cg.width, height: cg.height, name: CapturedMedia.fileName(kind: .image))
+        let fileName = CapturedMedia.fileName(kind: .image)
+        let savedURL = persistCaptureMediaIfNeeded(data: png, fileName: fileName)
+        // The corner card: Review opens Astra v3 AI Review, Open/Copy Path/Annotate/Copy/Send act on the PNG.
+        let media = CapturedMedia(kind: .image, data: png, width: cg.width, height: cg.height, name: fileName, fileURL: savedURL)
         showCapture(media)
         then?(media)
     }
@@ -1601,6 +1602,17 @@ struct TileContext: Equatable {
             return
         }
         if action == "escape" {
+            if mogCap.hotkeyPickerVisible { mogCap.closeHotkeyPicker(); return }
+            if mogCap.activeReview != nil {
+                if mogCap.isReviewShowingExportSheet || mogCap.isEditingReviewComment {
+                    mogCap.dispatchReviewKey(.escape)
+                } else {
+                    mogCap.closeReview()
+                }
+                return
+            }
+            if mogCap.regionSelectionActive { mogCap.cancelRegionSelection(); return }
+            if mogCap.quickBarVisible { mogCap.dismissQuickBar(); return }
             if dictation.state.isListening { dictation.stopAndCommit(); return }
             if contextBarOpen { contextBarOpen = false; return }
             if titlebarMenu != nil { titlebarMenu = nil; return }
@@ -1644,10 +1656,74 @@ struct TileContext: Equatable {
         }
         if action.hasPrefix("modal-") { keyEvent = (UUID(), action); return }
         if action.hasPrefix("web-") { webCommand = (UUID(), action); return }
-        if action == "capture-annotate" || action == "capture-window" { dismiss(); captureAndAnnotate(wholeWorkspace: false); return }
-        if action == "capture-workspace" { dismiss(); captureAndAnnotate(wholeWorkspace: true); return }
-        if action == "capture-long" { dismiss(); captureLongScreenshot(); return }
-        if action == ScreenRecorderPolicy.actionName { dismiss(); toggleScreenRecording(); return }
+        if action == "capture-annotate" || action == "capture-window" {
+            dismiss()
+            mogCap.memory = MogCapQuickCaptureMemory(kind: .shot, target: .currentTile)
+            captureAndAnnotate(wholeWorkspace: false)
+            return
+        }
+        if action == "capture-workspace" {
+            dismiss()
+            mogCap.memory = MogCapQuickCaptureMemory(kind: .shot, target: .fullDesktop)
+            captureAndAnnotate(wholeWorkspace: true)
+            return
+        }
+        if action == "capture-region" {
+            dismiss()
+            mogCap.memory = MogCapQuickCaptureMemory(kind: .shot, target: .region)
+            mogCap.startRegionSelection()
+            return
+        }
+        if action == "capture-review" { dismiss(); openMogCapReview(); return }
+        if action == "capture-quick" { dismiss(); mogCap.toggleQuickBar(isRecording: isAnyRecordingActive); return }
+        if action == "capture-hotkey" { dismiss(); mogCap.openHotkeyPicker(); return }
+        if action == "mogcap-style-omarchy" {
+            mogCap.setStyle(.omarchy)
+            notifications.post(title: "MogCap style: Omarchy", kind: .confirmation)
+            return
+        }
+        if action == "mogcap-style-mognet" {
+            mogCap.setStyle(.mognet)
+            notifications.post(title: "MogCap style: MogNet", kind: .confirmation)
+            return
+        }
+        if action == "mogcap-style-toggle" {
+            let next = mogCap.toggleStyle()
+            notifications.post(title: "MogCap style: \(next.label)", kind: .confirmation)
+            return
+        }
+        if action == "mogcap-palette-pistachio" {
+            mogCap.setMogNetPalette(.pistachio)
+            notifications.post(title: "MogNet palette: Pistachio", kind: .confirmation)
+            return
+        }
+        if action == "mogcap-palette-post" {
+            mogCap.setMogNetPalette(.post)
+            notifications.post(title: "MogNet palette: Post", kind: .confirmation)
+            return
+        }
+        if action == "mogcap-palette-ivalice" {
+            mogCap.setMogNetPalette(.ivalice)
+            notifications.post(title: "MogNet palette: Ivalice", kind: .confirmation)
+            return
+        }
+        if action == "capture-long" {
+            dismiss()
+            mogCap.memory = MogCapQuickCaptureMemory(
+                kind: .shot,
+                target: .longScroll,
+                recordMic: mogCap.memory.recordMic,
+                recordSystemAudio: mogCap.memory.recordSystemAudio
+            )
+            captureLongScreenshot()
+            return
+        }
+        if action == ScreenRecorderPolicy.actionName {
+            dismiss()
+            mogCap.memory.kind = .record
+            toggleScreenRecording()
+            return
+        }
         if action == "capture-pencil" { dismiss(); captureToPencil(); return }
         if action == "capture-modes" { dismiss(); openCaptureModes(); return }
         if action == "cycle-wallpaper" { WallpaperCycler.cycle(wm: self); return }
@@ -1754,6 +1830,7 @@ struct TileContext: Equatable {
         case "Settings / Hosts":
             if let settings = desk.current.root?.layout(in:area).first(where:{ $0.0.kind == .settings }) { desk.scratchpad?.visible = false; desk.current.focus = settings.0.id; dismiss() } else { open(.settings) }
         case "setup-tui": openSetupTUI()
+        case "setup-lock", "Lock Setup": panel = "Lock Setup"
         case "terminal":
             if OnDeviceLinux.shouldOpenNewTerminalInLocalLinux(documents: documents, config: config) {
                 dismiss()
@@ -1944,6 +2021,10 @@ final class ShellController: UIHostingController<AnyView> {
         // Always claim ⌘⇧3, ⌘⇧4, and ⌘⇧5 with wantsPriorityOverSystemBehavior = true regardless of leader mode.
         bindings.append(contentsOf: SystemCaptureShortcut.keyCommands)
         let captureActive = manager.currentTile.map(CaptureAnnotate.isCaptureTile) == true
+            || manager.mogCap.activeReview != nil
+            || manager.mogCap.regionSelectionActive
+            || manager.mogCap.quickBarVisible
+            || manager.mogCap.hotkeyPickerVisible
         let fullscreenEscapable = manager.panel == nil && FullscreenEscape.takes(fullscreen: manager.desk.current.isFullscreen,
             terminal: manager.currentTile?.kind.isTerminalSurface == true, chromeWantsEscape: manager.webWantsEscape, page: manager.pageEscape)
         if manager.panel != nil || manager.contextBarOpen || manager.dictation.state.isListening || captureActive || fullscreenEscapable || manager.webWantsEscape {
@@ -2504,6 +2585,116 @@ final class ShellWindow: UIWindow {
         if !hold.fired, !cancelled { runOrdered("capture-annotate") }
     }
 
+    /// Keys while the unified MogCap Hold Menu (`MogCapQuickCaptureBar`) is open.
+    static func mogCapHoldMenuKey(_ code: UIKeyboardHIDUsage) -> MogCapHoldMenu.Key {
+        switch code {
+        case .keyboardUpArrow: return .up
+        case .keyboardDownArrow: return .down
+        case .keyboardLeftArrow: return .left
+        case .keyboardRightArrow: return .right
+        case .keyboardTab: return .tab
+        case .keyboardReturnOrEnter, .keypadEnter, .keyboardSpacebar: return .enter
+        case .keyboardEscape: return .escape
+        case .keyboard1: return .digit(1)
+        case .keyboard2: return .digit(2)
+        case .keyboard3: return .digit(3)
+        case .keyboard4: return .digit(4)
+        case .keyboardW: return .letter("W")
+        case .keyboardF: return .letter("F")
+        case .keyboardD: return .letter("D")
+        case .keyboardL: return .letter("L")
+        case .keyboardR: return .letter("R")
+        case .keyboardA: return .letter("A")
+        case .keyboardM: return .letter("M")
+        case .keyboardH: return .letter("H")
+        default: return .other
+        }
+    }
+
+    /// Hardware-keyboard shortcuts inside AI Note (matching Omarchy Linux `mogcap_review_ui.py:1385`).
+    static func mogCapReviewKey(code: UIKeyboardHIDUsage, flags: UIKeyModifierFlags) -> MogCapReviewKey? {
+        let relevant = flags.intersection([.command, .control, .alternate, .shift])
+        let ctrlOrCmd = relevant == .command || relevant == .control
+        if code == .keyboardEscape { return .escape }
+        if ctrlOrCmd && (code == .keyboardReturnOrEnter || code == .keypadEnter) { return .done }
+        if ctrlOrCmd && code == .keyboardZ { return .undo }
+        guard relevant.isEmpty else { return nil }
+        switch code {
+        case .keyboardP, .keyboardC: return .pin
+        case .keyboardD: return .draw
+        case .keyboardE: return .erase
+        case .keyboardZ: return .undo
+        case .keyboardSpacebar: return .togglePlayPause
+        case .keyboardLeftArrow: return .scrubBackward
+        case .keyboardRightArrow: return .scrubForward
+        case .keyboardReturnOrEnter, .keypadEnter: return .done
+        case .keyboard1: return .colorDigit(1)
+        case .keyboard2: return .colorDigit(2)
+        case .keyboard3: return .colorDigit(3)
+        case .keyboard4: return .colorDigit(4)
+        case .keyboard5: return .colorDigit(5)
+        case .keyboard6: return .colorDigit(6)
+        case .keyboard7: return .colorDigit(7)
+        case .keyboard8: return .colorDigit(8)
+        case .keyboard9: return .colorDigit(9)
+        case .keyboard0: return .colorDigit(0)
+        default: return nil
+        }
+    }
+
+    /// Converts a HID key press + modifiers into a `MogCapHotkey` (for Set Hotkey picker and custom trigger matching).
+    static func mogCapHotkey(from code: UIKeyboardHIDUsage, flags: UIKeyModifierFlags) -> MogCapHotkey? {
+        let letter: String?
+        switch code {
+        case .keyboardA: letter = "A"
+        case .keyboardB: letter = "B"
+        case .keyboardC: letter = "C"
+        case .keyboardD: letter = "D"
+        case .keyboardE: letter = "E"
+        case .keyboardF: letter = "F"
+        case .keyboardG: letter = "G"
+        case .keyboardH: letter = "H"
+        case .keyboardI: letter = "I"
+        case .keyboardJ: letter = "J"
+        case .keyboardK: letter = "K"
+        case .keyboardL: letter = "L"
+        case .keyboardM: letter = "M"
+        case .keyboardN: letter = "N"
+        case .keyboardO: letter = "O"
+        case .keyboardP: letter = "P"
+        case .keyboardQ: letter = "Q"
+        case .keyboardR: letter = "R"
+        case .keyboardS: letter = "S"
+        case .keyboardT: letter = "T"
+        case .keyboardU: letter = "U"
+        case .keyboardV: letter = "V"
+        case .keyboardW: letter = "W"
+        case .keyboardX: letter = "X"
+        case .keyboardY: letter = "Y"
+        case .keyboardZ: letter = "Z"
+        case .keyboard0: letter = "0"
+        case .keyboard1: letter = "1"
+        case .keyboard2: letter = "2"
+        case .keyboard3: letter = "3"
+        case .keyboard4: letter = "4"
+        case .keyboard5: letter = "5"
+        case .keyboard6: letter = "6"
+        case .keyboard7: letter = "7"
+        case .keyboard8: letter = "8"
+        case .keyboard9: letter = "9"
+        default: letter = nil
+        }
+        guard let letter else { return nil }
+        let hk = MogCapHotkey(
+            key: letter,
+            alternate: flags.contains(.alternate),
+            shift: flags.contains(.shift),
+            control: flags.contains(.control),
+            command: flags.contains(.command)
+        )
+        return hk.isValid ? hk : nil
+    }
+
     /// Keys while the capture mode list is open: W F L R pick, arrows move, Return runs, Esc closes; the rest are held.
     static func captureModeKey(_ code: UIKeyboardHIDUsage) -> CaptureModePicker.Key {
         switch code {
@@ -2768,6 +2959,37 @@ final class ShellWindow: UIWindow {
                 consumed = true
                 continue
             }
+            // Floating Set Hotkey picker owns keyboard chords while open (Esc cancels; any valid chord updates draft).
+            if manager.mogCap.hotkeyPickerVisible, !modifierKey {
+                if intercepted.press(code) {
+                    if code == .keyboardEscape {
+                        manager.mogCap.closeHotkeyPicker()
+                    } else if let captured = Self.mogCapHotkey(from: code, flags: flags) {
+                        manager.mogCap.draftHotkey = captured
+                    }
+                }
+                consumed = true
+                continue
+            }
+            // Unified MogCap Hold Menu owns single-key navigation while open (`↑/↓`, `←/→/Tab`, `W/F/D/L`, `R`, `A/M`, `1-4`, `H`, `Enter`, `Esc`).
+            if manager.mogCap.quickBarVisible, !modifierKey {
+                if intercepted.press(code) || (press.phase == .changed && [.keyboardUpArrow, .keyboardDownArrow].contains(code)) {
+                    manager.handleMogCapHoldMenuKey(Self.mogCapHoldMenuKey(code))
+                }
+                consumed = true
+                continue
+            }
+            // Full-screen AI Note review owns shortcuts (`P/C`, `D`, `E`, `0-9`, `Z/Cmd+Z`, `Space`, `←/→`, `Enter`, `Esc`)
+            // whenever a pin comment TextField is NOT actively being edited.
+            if manager.mogCap.activeReview != nil, !manager.mogCap.isEditingReviewComment, !modifierKey {
+                if let reviewKey = Self.mogCapReviewKey(code: code, flags: flags) {
+                    if intercepted.press(code) || (press.phase == .changed && [.keyboardLeftArrow, .keyboardRightArrow].contains(code)) {
+                        manager.mogCap.dispatchReviewKey(reviewKey)
+                    }
+                    consumed = true
+                    continue
+                }
+            }
             // R24h P0-3/4/5: the press right after an ⌥ dead-key chord. Any key press (Esc, another chord) ends UIKit's
             // pending accent, so it ends the arm too; only a key whose text carries the accent is performed by the shell.
             let deadFollow: DeadKeyFollow = press.phase == .began && !modifierKey
@@ -2884,12 +3106,24 @@ final class ShellWindow: UIWindow {
                 consumed = true
                 continue
             }
+            // User-customized MogCap capture hotkey (replaces stock `⌥⇧C` trigger when customized).
+            let customHotkey = manager.mogCap.hotkey
+            if customHotkey != .defaultHotkey,
+               let pressedHotkey = Self.mogCapHotkey(from: code, flags: flags),
+               pressedHotkey == customHotkey {
+                if intercepted.press(code) { startCaptureHold(code, manager: manager) }
+                if press.phase == .began, flags.contains(.alternate) { DeadKeyReset.chordFired(code) }
+                consumed = true
+                continue
+            }
             let command = action(code, flags, destination, rightOption: rightOptionHeldNow)
-            if command == "capture-annotate" && code == .keyboardC {
+            if command == "capture-annotate" && code == .keyboardC && customHotkey == .defaultHotkey {
                 // Tap to capture, hold for the mode list: decided at key-up or at the hold threshold.
                 if intercepted.press(code) { startCaptureHold(code, manager: manager) }
                 if press.phase == .began, flags.contains(.alternate) { DeadKeyReset.chordFired(code) }
                 consumed = true
+            } else if command == "capture-annotate" && code == .keyboardC && customHotkey != .defaultHotkey {
+                // Stock chord is free once user reassigned capture hotkey.
             } else if let command {
                 let fresh = intercepted.press(code)
                 if fresh || command.hasPrefix("resize-") || Direction.allCases.contains(where: { command == $0.rawValue || command == "swap-" + $0.rawValue }) {
@@ -2993,9 +3227,10 @@ final class ShellWindow: UIWindow {
         case .keyboardEscape: return .escape
         case .keyboardDeleteOrBackspace: return .backspace
         default:
-            let text = key.charactersIgnoringModifiers
+            let control = key.modifierFlags.contains(.control)
+            let text = control ? key.charactersIgnoringModifiers : (key.characters.isEmpty ? key.charactersIgnoringModifiers : key.characters)
             if text.isEmpty { return .other }
-            return .character(text, control: key.modifierFlags.contains(.control))
+            return .character(text, control: control)
         }
     }
     private func interceptSetup(_ presses: Set<UIPress>, event: UIEvent, flow: SetupFlow) -> Bool {

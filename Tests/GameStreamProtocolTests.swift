@@ -366,6 +366,8 @@ final class GameStreamProtocolTests: XCTestCase {
         XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/play")!))
         XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/en-US/play/games/halo")!))
         XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://xbox.com/play")!))
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://play.xbox.com/")!))
+        XCTAssertTrue(CloudGamingPWAShim.matches(url: URL(string: "https://play.xbox.com/en-US/games/bioshock")!))
 
         XCTAssertFalse(CloudGamingPWAShim.matches(url: URL(string: "https://www.xbox.com/en-US/consoles")!))
         XCTAssertFalse(CloudGamingPWAShim.matches(url: URL(string: "https://play.geforcenow.com.evil.example/")!))

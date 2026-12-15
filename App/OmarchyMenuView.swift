@@ -19,9 +19,21 @@ struct OmarchyMenuView: View {
         case installTUI
     }
 
-    init(wm: WindowManager) {
+    init(wm: WindowManager, initialSubmenuIDs: [String] = [], initialQuery: String = "", initialSelection: Int = 0) {
         self.wm = wm
-        _navigator = State(initialValue: OmarchyMenuNavigator(root: wm.buildOmarchyMenuRoot()))
+        var nav = OmarchyMenuNavigator(root: wm.buildOmarchyMenuRoot())
+        for id in initialSubmenuIDs {
+            if let item = nav.visibleItems.first(where: { $0.id == id }) {
+                _ = nav.activate(item)
+            }
+        }
+        if !initialQuery.isEmpty {
+            nav.query = initialQuery
+        }
+        if !nav.visibleItems.isEmpty {
+            nav.selectedIndex = max(0, min(nav.visibleItems.count - 1, initialSelection))
+        }
+        _navigator = State(initialValue: nav)
     }
 
     private var theme: Theme { wm.theme }
@@ -44,10 +56,11 @@ struct OmarchyMenuView: View {
     private func rowsHeight(in size: CGSize) -> CGFloat {
         let count = navigator.visibleItems.count
         let row = navigator.rowHeight
-        guard count > 0 else { return row }
+        let available = max(0, size.height - Metrics.gapOut * 2 - Metrics.padding * 2 - Metrics.header - Metrics.spacing)
+        let cap = min(size.height * 0.7, available)
+        guard count > 0 else { return min(Metrics.row * 2, cap) }
         let full = CGFloat(count) * row + CGFloat(count - 1) * Metrics.rowSpacing
-        let available = size.height - Metrics.gapOut * 2 - Metrics.padding * 2 - Metrics.header - Metrics.spacing
-        return min(full, max(row, min(size.height * 0.7, available)))
+        return min(full, cap)
     }
 
     /// Lowest top that keeps the whole card on screen (the pinned top must not push a grown submenu off the bottom).
@@ -71,6 +84,7 @@ struct OmarchyMenuView: View {
                 cardContent(in: size)
                     .frame(width: cardWidth(in: size))
                     .background(Color(theme.bg))
+                    .clipped()
                     .overlay { Rectangle().strokeBorder(Color(theme.fg), lineWidth: ShellGeometry.borderWidth) }
                     .padding(.top, isListMode ? min(frozenTop ?? centeredTop(in: size), maxTop(in: size)) : 0)
             }
@@ -283,6 +297,13 @@ struct OmarchyMenuView: View {
                 }
             }
             .frame(height: height)
+            .scrollClipDisabled(false)
+            .clipped()
+            .onAppear {
+                if let current = navigator.selectedItem, navigator.selectedIndex > 0 {
+                    scroll.scrollTo(current.id, anchor: .center)
+                }
+            }
             .onChange(of: navigator.selectedIndex) {
                 if let current = navigator.selectedItem {
                     scroll.scrollTo(current.id)
@@ -625,6 +646,18 @@ struct OmarchyMenuView: View {
         case .toggleAgentsPill:
             wm.agentUsage.setEnabled(!wm.agentUsage.enabled)
             navigator.refresh(root: wm.buildOmarchyMenuRoot())
+        case let .setMogCapStyle(style):
+            wm.mogCap.setStyle(style)
+            wm.notifications.post(title: "MogCap style: \(style.label)", kind: .confirmation)
+            navigator.refresh(root: wm.buildOmarchyMenuRoot())
+        case let .setMogCapPalette(pal):
+            wm.mogCap.setStyle(.mognet)
+            wm.mogCap.setMogNetPalette(pal)
+            wm.notifications.post(title: "MogNet palette: \(pal.title)", kind: .confirmation)
+            navigator.refresh(root: wm.buildOmarchyMenuRoot())
+        case .openMogCapHotkeyPicker:
+            wm.dismiss()
+            wm.mogCap.openHotkeyPicker()
         case .toggleTelemetry:
             wm.widgets.setTelemetryEnabled(!wm.widgets.telemetryEnabled)
             navigator.refresh(root: wm.buildOmarchyMenuRoot())
@@ -648,15 +681,18 @@ struct OmarchyMenuView: View {
         case .captureActiveTile:
             wm.dismiss()
             wm.run("capture-annotate")
+        case .captureReview:
+            wm.dismiss()
+            wm.run("capture-review")
+        case .captureRegion:
+            wm.dismiss()
+            wm.run("capture-region")
         case .captureLong:
             wm.dismiss()
             wm.run("capture-long")
         case .toggleScreenRecording:
             wm.dismiss()
             wm.run("capture-record")
-        case .shareActiveTile:
-            wm.dismiss()
-            wm.shareActiveTile()
         case .copyClipboardHistory:
             let hardware = wm.hardwarePanel
             wm.dismiss()

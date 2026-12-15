@@ -46,9 +46,10 @@ struct PickerScrim: View {
 }
 
 extension View {
-    /// The shared menu card: bg fill, 2px fg border, square corners.
+    /// The shared menu card: bg fill, hard clip inside the frame, 2px fg border, square corners.
     func pickerCard(_ theme: Theme) -> some View {
         background(Color(theme.bg))
+            .clipped()
             .overlay { Rectangle().strokeBorder(Color(theme.fg), lineWidth: ShellGeometry.borderWidth) }
     }
 }
@@ -104,6 +105,8 @@ struct AppGridView: View {
             let columns = Self.columns(forWidth: geo.size.width)
             let items = filtered
             let rows = max(1, min(Self.maxRows, (items.count + columns - 1) / columns))
+            let maxGridHeight = max(Self.cell, geo.size.height - 20 - Self.padding * 2 - Self.header - Self.gap)
+            let gridHeight = min(CGFloat(rows) * Self.cell, maxGridHeight)
             let width = CGFloat(columns) * Self.cell + Self.padding * 2
             ZStack {
                 PickerScrim(theme: theme) { wm.dismiss() }
@@ -124,7 +127,9 @@ struct AppGridView: View {
                                 }
                             }
                         }
-                        .frame(height: CGFloat(rows) * Self.cell)
+                        .frame(height: gridHeight)
+                        .scrollClipDisabled(false)
+                        .clipped()
                         // More apps than fit: keep the scroller visible and flash it on open so the rows below are found.
                         .scrollIndicators(items.count > rows * columns ? .visible : .hidden)
                         .scrollIndicatorsFlash(onAppear: true)
@@ -273,6 +278,8 @@ struct EmojiPickerView: View {
                                     }
                                 }
                             }
+                            .scrollClipDisabled(false)
+                            .clipped()
                             .onChange(of: grid.selected) { scroll.scrollTo(grid.selected) }
                         }
                     }
@@ -380,6 +387,8 @@ struct KeybindingsMenuView: View {
                             }
                         }
                         .frame(height: listHeight)
+                        .scrollClipDisabled(false)
+                        .clipped()
                         .onChange(of: selected) { if items.indices.contains(selected) { scroll.scrollTo(items[selected].id) } }
                     }
                 }

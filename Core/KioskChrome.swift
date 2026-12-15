@@ -11,12 +11,18 @@ public enum KioskChrome {
     public static let hidesHomeIndicator = true
     public static let deferredEdges: UIRectEdge = [.top, .left, .right]
 
+    /// Posted after system overlays (such as LocalAuthentication Face ID) dismiss so UIKit re-hides the Home Indicator.
+    public static let refreshRequestedNotification = Notification.Name("opad.kioskChromeRefresh")
+
     /// Events after which UIKit can forget the answer and redraw the pill until it is asked again: the scene coming
-    /// back (sleep, app switch), Guided Access starting or ending, and a window becoming key (a sheet or picker closing).
+    /// back (sleep, app switch), Guided Access starting or ending, a window becoming key (a sheet or picker closing),
+    /// or an explicit refresh requested after Face ID / Lock Screen dismissal.
     public static let refreshNotifications: [Notification.Name] = [
         UIApplication.didBecomeActiveNotification,
+        UIScene.didActivateNotification,
         UIAccessibility.guidedAccessStatusDidChangeNotification,
         UIWindow.didBecomeKeyNotification,
+        refreshRequestedNotification,
     ]
 
     /// Re-asks UIKit for `controller`'s answers after every refresh notification. Keep the returned tokens for the
@@ -31,6 +37,18 @@ public enum KioskChrome {
 
     public static func stopObserving(_ tokens: [NSObjectProtocol], center: NotificationCenter = .default) {
         tokens.forEach(center.removeObserver)
+    }
+
+    /// Asks every observing root controller to re-assert Home Indicator hiding immediately and after system overlays settle.
+    @MainActor public static func requestRefresh(delayedMs: Int = 350, center: NotificationCenter = .default) {
+        center.post(name: refreshRequestedNotification, object: nil)
+        guard delayedMs > 0 else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayedMs))
+            center.post(name: refreshRequestedNotification, object: nil)
+            try? await Task.sleep(for: .milliseconds(550))
+            center.post(name: refreshRequestedNotification, object: nil)
+        }
     }
 
     /// Asks UIKit to read the controller's answers again.

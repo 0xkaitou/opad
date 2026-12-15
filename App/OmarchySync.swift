@@ -42,9 +42,15 @@ import UIKit
         case .exportBundle: shareBundle()
         }
     }
-    /// The bundle folder through the share sheet: Save to Files, AirDrop, or any app that takes a folder.
+    /// Exports the portable bundle folder into Documents and opens it in Files (zero Apple sheets).
     func shareBundle() {
-        do { FilesController.presentShare(try exportBundle()) } catch {
+        do {
+            let bundleURL = try exportBundle()
+            let folderName = bundleURL.deletingLastPathComponent().lastPathComponent
+            status = "Exported bundle to \(bundleURL.lastPathComponent)"
+            wm?.notice = status
+            _ = wm?.open(.files, folderName == "Documents" ? "" : folderName, overflow: true)
+        } catch {
             status = "Export failed: \(error.localizedDescription)"
             wm?.notice = status
         }

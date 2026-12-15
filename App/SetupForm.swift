@@ -102,6 +102,8 @@ struct SetupForm: View {
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
                         }
                         .frame(height: min(bodyHeight, max(60, area.size.height * 0.8 - 150)))
+                        .scrollClipDisabled(false)
+                        .clipped()
                         .onChange(of: selected) { proxy.scrollTo(selected, anchor: .center) }
                         .onChange(of: flow.step) { proxy.scrollTo(0, anchor: .top) }
                     }
@@ -128,6 +130,7 @@ struct SetupForm: View {
                 .buttonStyle(SetupActionStyle(theme: theme))
                 .padding(24).frame(width: min(560, area.size.width * 0.9))
                 .background(Color(theme.bg))
+                .clipped()
                 .overlay { Rectangle().strokeBorder(Color(theme.fg), lineWidth: ShellGeometry.borderWidth).allowsHitTesting(false) }
                 .gesture(DetectSetupPencil {
                     if flow.flags["pencil"] != true { flow.flags["pencil"] = true }

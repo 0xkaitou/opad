@@ -267,6 +267,8 @@ struct PluginStoreView: View {
             .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollClipDisabled(false)
+        .clipped()
     }
 
     private func pluginRow(_ plugin: PluginManifest) -> some View {
@@ -389,6 +391,8 @@ struct PluginStoreView: View {
             .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollClipDisabled(false)
+        .clipped()
     }
 
     private func builtInRow(

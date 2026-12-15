@@ -249,6 +249,9 @@ struct ShellView: View {
                 if wm.presentation != nil {
                     PresentationView(wm: wm).accessibilityHidden(lock.isLocked).zIndex(90)
                 }
+                MogCapShellOverlays(wm: wm, mogCap: wm.mogCap, theme: theme)
+                    .accessibilityHidden(lock.isLocked)
+                    .zIndex(94)
                 ZStack {
                     if screensaver.isActive {
                         ScreensaverView(controller: screensaver, theme: theme)
@@ -275,6 +278,7 @@ struct ShellView: View {
             }
             .onAppear {
                 wm.lock.startMonitoring()
+                wm.lock.checkLaunchLock()
                 wm.area = tileArea
                 wm.isCompactLayout = isCompact
                 UIDevice.current.isBatteryMonitoringEnabled = true
@@ -573,8 +577,8 @@ private struct ShellPanelLayer: View {
                         .id(panel)
                         .transition(StockLayerTransition())
                 } else {
-                if isKeybindings {
-                    // Cheat sheet sits on a 0.5 black scrim like the upstream Omarchy menu; tapping it closes the sheet.
+                if isKeybindings || panel == "Lock Setup" {
+                    // Cheat sheet and Lock Setup sit on a 0.5 black scrim like the upstream Omarchy menu; tapping it closes the sheet.
                     Color.black.opacity(0.5)
                         .frame(width: size.width, height: size.height)
                         .contentShape(Rectangle())
@@ -585,9 +589,10 @@ private struct ShellPanelLayer: View {
                 let sheetTop = isKeybindings ? min(topPadding, max(8, (size.height - 470) / 2)) : topPadding
                 ShellPanel(wm: wm, name: panel)
                     .frame(width: min(size.width - 24, targetWidth))
-                    .frame(maxHeight: isKeybindings ? max(160, size.height - sheetTop - 12) : nil, alignment: .top)
+                    .frame(maxHeight: max(160, size.height - sheetTop - 12), alignment: .top)
                     .fixedSize(horizontal: false, vertical: isKeybindings)
                     .background(isWalker ? Color(wm.theme.bg).opacity(0.95) : Color(isKeybindings ? wm.theme.bg : wm.theme.surface))
+                    .clipped()
                     .overlay { Rectangle().strokeBorder(Color(isWalker || isKeybindings ? wm.theme.fg : wm.theme.borderActive), lineWidth: ShellGeometry.borderWidth) }
                     .padding(.top, sheetTop)
                     .id(panel)
@@ -668,7 +673,8 @@ struct Waybar: View {
     @ViewBuilder private func zone(_ layout: BarZoneLayout, _ zone: BarZone, slotIds: [Int]) -> some View {
         let modules = layout[zone]
         // The Agents pill leads the right zone unless `bar.layout` places `omarchy.agents` itself.
-        if zone == .right { ScreenRecordingBarPill(recorder: wm.screenRecorder, theme: t) { wm.run(ScreenRecorderPolicy.actionName) } }
+        if zone == .right { ScreenRecordingBarPill(recorder: wm.screenRecorder, mogCap: wm.mogCap, theme: t) { wm.run(ScreenRecorderPolicy.actionName) } }
+        if zone == .right { MogCapWaybarPill(wm: wm, mogCap: wm.mogCap, theme: t) }
         if zone == .right { AgentBgPill(wm: wm, theme: t) }
         if zone == .right && !layout.all.contains(.agents) { AgentsPill(wm: wm, usage: wm.agentUsage) }
         ForEach(Array(modules.enumerated()), id: \.offset) { _, module in self.module(module, slotIds: slotIds) }
@@ -834,22 +840,25 @@ struct Waybar: View {
             }
     }
 
-    /// Stock `omarchy.clock` (`dddd HH:mm`, tap cycles to `d MMMM 'W'ww yyyy`). A transient notice takes the clock's
-    /// place for a moment, as toasts do on the stock shell.
+    /// Stock `omarchy.clock` (`dddd HH:mm`, secondary click cycles to `d MMMM 'W'ww yyyy`). A transient notice takes
+    /// the clock's place for a moment, as toasts do on the stock shell. Primary click/tap toggles the Calendar;
+    /// secondary click only cycles the format and must never open the Calendar.
     @ViewBuilder private var clock: some View {
         let format = clockFormat
         TimelineView(.periodic(from:Date(timeIntervalSince1970:0),by:ClockFormat.needsSeconds(format) ? 1 : 60)) { time in
-            WaybarClockLabel(
-                transients: wm.transients,
-                clockText: ClockFormat.string(format, from: time.date),
-                fg: t.fg,
-                warn: t.warn
-            )
-            .fixedSize().frame(minHeight:ShellGeometry.waybarHeight).contentShape(Rectangle())
-            .onTapGesture { wm.run(BarPanelKind.calendar.rawValue) }
+            Button { wm.run(BarPanelKind.calendar.rawValue) } label: {
+                WaybarClockLabel(
+                    transients: wm.transients,
+                    clockText: ClockFormat.string(format, from: time.date),
+                    fg: t.fg,
+                    warn: t.warn
+                )
+                .fixedSize().frame(minHeight:ShellGeometry.waybarHeight).contentShape(Rectangle())
+            }
+            .buttonStyle(BarPressStyle())
             .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { wm.barIconFrames[BarPanelKind.calendar.rawValue] = $0 }
             .barSecondaryClick { clockFormat = ClockFormat.next(after: clockFormat) }
-            .accessibilityLabel("Clock").accessibilityAddTraits(.isButton).accessibilityIdentifier("waybar-clock")
+            .accessibilityLabel("Clock").accessibilityIdentifier("waybar-clock")
         }
     }
     /// The label format, cycled by secondary click and kept (upstream stores it in shell.json).
@@ -1197,32 +1206,34 @@ private struct WaybarTileActionsButton: View {
 }
 
 
-/// Omarchy-style Waybar red recording indicator pill (`● REC 00:12`). Observes `ScreenRecorderController`
-/// directly so the 1 Hz elapsed clock updates only this pill; tapping stops recording immediately.
+/// Omarchy Theme-Aware (default) / optional MogNet Waybar red recording indicator pill (`● REC 00:12`).
+/// Observes `ScreenRecorderController` and `MogCapController` directly so the 1 Hz elapsed clock updates only this pill.
 private struct ScreenRecordingBarPill: View {
     @ObservedObject var recorder: ScreenRecorderController
+    @ObservedObject var mogCap: MogCapController
     let theme: Theme
     let stop: () -> Void
 
     var body: some View {
         if recorder.isRecording {
+            let p = theme.mogCapPalette(style: mogCap.style, mogNetPalette: mogCap.mogNetPalette)
             Button(action: stop) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color(theme.err))
+                        .fill(p.warn.swiftUIColor)
                         .frame(width: 6, height: 6)
                     Text("REC")
                         .font(StockAppearance.font(size: 10, weight: .bold))
-                        .foregroundStyle(Color(theme.err))
+                        .foregroundStyle(p.warn.swiftUIColor)
                     Text(recorder.elapsedText)
                         .font(StockAppearance.font(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(theme.fg))
+                        .foregroundStyle(p.bfg.swiftUIColor)
                         .monospacedDigit()
                 }
                 .padding(.horizontal, 7)
                 .frame(height: ShellGeometry.waybarHeight - 6)
-                .background(Color(theme.err).opacity(0.16))
-                .overlay(Rectangle().strokeBorder(Color(theme.err).opacity(0.65), lineWidth: 1))
+                .background(p.isMogNet ? p.bg.swiftUIColor : p.warn.swiftUIColor.opacity(0.16))
+                .overlay(Rectangle().strokeBorder(p.isMogNet ? p.border.swiftUIColor : p.warn.swiftUIColor.opacity(0.65), lineWidth: 1))
                 .contentShape(Rectangle())
             }
             .buttonStyle(BarPressStyle())

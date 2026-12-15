@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import PDFKit
 import AVKit
+import GameController
+import UniformTypeIdentifiers
 
 /// The Files tile (after Omarchy's Folio): sidebar, one or two panes in Columns / List / Grid, a Space preview and
 /// Folio's keys. Square, quiet and in the active theme.
@@ -10,6 +12,8 @@ struct FilesTile: View {
     let tile: Tile
     let focused: Bool
     @StateObject private var files = FilesController()
+    @State private var coordBox = SecondaryClickViewBox()
+    @State private var shareButtonBox = SecondaryClickViewBox()
 
     private var theme: Theme { wm.theme }
     private var font: Font { StockAppearance.font(size: 12) }
@@ -38,6 +42,7 @@ struct FilesTile: View {
         .font(font)
         .foregroundStyle(Color(theme.fg))
         .background(Color(theme.bg))
+        .background(TileCoordinateProbe(box: coordBox))
         .overlay { overlays }
         .background(
             FilesKeyCatcher(files: files, tileID: tile.id, responders: wm.tileResponders,
@@ -61,6 +66,63 @@ struct FilesTile: View {
             guard !new.isEmpty else { return }
             Task { try? await Task.sleep(for: .seconds(4)); if files.status == new { files.status = "" } }
         }
+        .onDrop(of: [.fileURL, .png, .mpeg4Movie, .image], isTargeted: nil) { providers in
+            handleDroppedCaptures(providers)
+        }
+    }
+
+    private func handleDroppedCaptures(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let pane = files.panes[files.active]
+        let targetDirPath: String
+        if case .folder(let loc) = pane.nav.current, loc.host == nil {
+            targetDirPath = loc.path
+        } else {
+            targetDirPath = ScreenRecorderPolicy.capturesDirectory(in: wm.documents).path
+        }
+        let targetDir = URL(fileURLWithPath: targetDirPath, isDirectory: true)
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let srcURL: URL?
+                    if let url = item as? URL {
+                        srcURL = url
+                    } else if let data = item as? Data {
+                        srcURL = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        srcURL = nil
+                    }
+                    guard let srcURL else { return }
+                    try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                    let dest = targetDir.appendingPathComponent(srcURL.lastPathComponent)
+                    if srcURL.standardizedFileURL != dest.standardizedFileURL {
+                        try? FileManager.default.removeItem(at: dest)
+                        try? FileManager.default.copyItem(at: srcURL, to: dest)
+                    }
+                    Task { @MainActor in
+                        files.reload(files.active)
+                        wm.notifications.post(title: "Saved to Folio", body: dest.lastPathComponent, kind: .confirmation)
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: UIImage.self) {
+                accepted = true
+                let suggested = provider.suggestedName ?? CapturedMedia.fileName(kind: .image)
+                let fileName = suggested.lowercased().hasSuffix(".png") ? suggested : "\(suggested).png"
+                provider.loadObject(ofClass: UIImage.self) { obj, _ in
+                    guard let image = obj as? UIImage, let png = image.pngData() else { return }
+                    try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                    let dest = targetDir.appendingPathComponent(fileName)
+                    try? png.write(to: dest, options: [.atomic, .completeFileProtection])
+                    Task { @MainActor in
+                        files.reload(files.active)
+                        wm.notifications.post(title: "Saved to Folio", body: dest.lastPathComponent, kind: .confirmation)
+                    }
+                }
+            }
+        }
+        return accepted
     }
 
     private var rule: some View { Rectangle().fill(Color(theme.borderInactive)).frame(height: 1) }
@@ -133,6 +195,11 @@ struct FilesTile: View {
             .overlay(Rectangle().strokeBorder(Color(theme.borderInactive), lineWidth: 1))
             iconButton(0xF0E4D, files.panes.count == 2 ? "Close split" : "Split pane") { files.toggleSplit() }
                 .accessibilityIdentifier("files-split")
+            iconButton(0xF0496, "Share", enabled: pane.selectedItems.contains { files.canShare($0, in: files.active) }) {
+                files.share(pane.selectedItems, in: files.active, sourcePoint: shareButtonBox.centerInWindow)
+            }
+                .background(TileCoordinateProbe(box: shareButtonBox))
+                .accessibilityIdentifier("files-share")
             iconButton(0xF0257, "New folder", enabled: pane.location != nil) { files.newFolder() }
             iconButton(0xF02D7, "Shortcuts") { files.shortcuts = true }
         }
@@ -184,12 +251,7 @@ struct FilesTile: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
                     .onTapGesture { files.sidebarIndex = index; files.choose(entry) }
-                    .contextMenu {
-                        if case .place(.folder(let loc)) = entry.target, entry.section == "Pinned" {
-                            Button("Unpin") { files.pins = PinnedFolders.toggle(loc, in: files.pins); PinnedFolders.save(files.pins, files.defaults) }
-                        }
-                        if case .place(.trash) = entry.target { Button("Empty Trash", role: .destructive) { files.emptyTrash() } }
-                    }
+                    .modifier(FilesSidebarGestures(files: files, entry: entry))
                     .accessibilityIdentifier("files-sidebar-\(entry.title)")
                 }
                 if files.hosts.isEmpty {
@@ -262,32 +324,60 @@ struct FilesTile: View {
         if let error = pane.error { return error }
         if let results = pane.results { return "\(results.count) found" }
         var text = FilesController.itemCount(pane.items.count)
-        if let s = pane.selected { text += " · " + s.name + (s.isDirectory ? "" : " · " + FileSizeText.text(s.size)) }
-        if !files.clipboard.items.isEmpty { text += files.clipboard.cut ? " · 1 cut" : " · 1 copied" }
+        let selectedItems = pane.selectedItems
+        if selectedItems.count > 1 {
+            let total = selectedItems.reduce(Int64(0)) { $0 + ($1.isDirectory ? 0 : ($1.size ?? 0)) }
+            text += " · \(selectedItems.count) selected" + (total > 0 ? " · " + FileSizeText.text(total) : "")
+        } else if let s = pane.selected {
+            text += " · " + s.name + (s.isDirectory ? "" : " · " + FileSizeText.text(s.size))
+        }
+        if !files.clipboard.items.isEmpty {
+            let n = files.clipboard.items.count
+            text += files.clipboard.cut ? " · \(n) cut" : " · \(n) copied"
+        }
         return text
     }
 
     @ViewBuilder private var overlays: some View {
         if let item = files.menu {
-            let list = files.actions(for: item, in: files.active)
-            Color.black.opacity(0.001).onTapGesture { files.menu = nil; files.keyToken += 1 }
-            VStack(alignment: .leading, spacing: 0) {
-                Text(item.name).foregroundStyle(Color(theme.fgMuted)).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 6)
-                ForEach(Array(list.enumerated()), id: \.element) { index, action in
-                    Text(files.title(action, for: item, in: files.active))
-                        .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                        .background(index == files.menuIndex ? Color(theme.accent).opacity(0.22) : .clear)
-                        .foregroundStyle(Color(action == .delete ? theme.err : theme.fg))
-                        .contentShape(Rectangle())
-                        .onTapGesture { files.perform(action, on: item, in: files.active) }
+            let pane = files.panes.indices.contains(files.menuPane) ? files.menuPane : files.active
+            let capturedAnchor = files.menuWindowPoint
+            let rows = itemMenuRows(for: item, in: pane, sourcePoint: capturedAnchor)
+            GeometryReader { geo in
+                let stage = CGRect(origin: .zero, size: geo.size)
+                let localAnchor = capturedAnchor.flatMap { coordBox.localPoint(fromWindow: $0) }
+                StockPopupLayer(
+                    theme: theme,
+                    anchor: localAnchor ?? CGPoint(x: stage.midX, y: stage.midY),
+                    stage: stage,
+                    rows: rows,
+                    dismiss: { withAnimation(StockMotion.fadeLayersOut) { files.dismissMenus() } },
+                    place: localAnchor == nil ? { size in
+                        CGPoint(x: (stage.width - size.width) / 2, y: (stage.height - size.height) / 2)
+                    } : nil,
+                    selectedIndex: localAnchor == nil ? files.menuIndex : nil
+                )
+                .accessibilityIdentifier("files-menu")
+            }
+        }
+        if let side = files.sidebarMenu {
+            let rows = sidebarMenuRows(for: side.entry)
+            if !rows.isEmpty {
+                GeometryReader { geo in
+                    let stage = CGRect(origin: .zero, size: geo.size)
+                    let localAnchor = coordBox.localPoint(fromWindow: side.windowPoint) ?? CGPoint(x: 16, y: stage.midY)
+                    StockPopupLayer(
+                        theme: theme,
+                        anchor: localAnchor,
+                        stage: stage,
+                        rows: rows,
+                        dismiss: { withAnimation(StockMotion.fadeLayersOut) { files.dismissMenus() } }
+                    )
+                    .accessibilityIdentifier("files-sidebar-menu")
                 }
             }
-            .padding(.bottom, 4)
-            .frame(width: 240)
-            .background(Color(theme.surface))
-            .overlay(Rectangle().strokeBorder(Color(theme.accent), lineWidth: 1))
-            .accessibilityIdentifier("files-menu")
         }
+        FilesShareOverlay(share: files.shareController, theme: theme, coordBox: coordBox)
         if files.shortcuts {
             Color.black.opacity(0.001).onTapGesture { files.shortcuts = false; files.keyToken += 1 }
             VStack(alignment: .leading, spacing: 4) {
@@ -304,6 +394,41 @@ struct FilesTile: View {
             .overlay(Rectangle().strokeBorder(Color(theme.accent), lineWidth: 1))
             .accessibilityIdentifier("files-shortcuts")
         }
+    }
+
+    private func itemMenuRows(for item: FileItem, in pane: Int, sourcePoint: CGPoint?) -> [StockMenuRow] {
+        files.actions(for: item, in: pane).map { action in
+            if action == .sendToDevice && files.hosts.count > 1 {
+                return StockMenuRow("Send to Device", id: action.rawValue, submenu: files.hosts.map { host in
+                    StockMenuRow(host.name, id: "send-\(host.id)") {
+                        files.sendToDevice(item, from: pane, hostID: host.id)
+                    }
+                })
+            }
+            return StockMenuRow(
+                files.title(action, for: item, in: pane),
+                id: action.rawValue,
+                destructive: action == .delete
+            ) {
+                files.perform(action, on: item, in: pane, sourcePoint: sourcePoint)
+            }
+        }
+    }
+
+    private func sidebarMenuRows(for entry: FilesSidebarEntry) -> [StockMenuRow] {
+        var rows: [StockMenuRow] = []
+        if case .place(.folder(let loc)) = entry.target, entry.section == "Pinned" {
+            rows.append(StockMenuRow("Unpin", id: "unpin") {
+                files.pins = PinnedFolders.toggle(loc, in: files.pins)
+                PinnedFolders.save(files.pins, files.defaults)
+            })
+        }
+        if case .place(.trash) = entry.target {
+            rows.append(StockMenuRow("Empty Trash", id: "empty-trash", destructive: true) {
+                files.emptyTrash()
+            })
+        }
+        return rows
     }
 }
 
@@ -407,35 +532,80 @@ struct FilesRow: View {
     }
 }
 
-/// Row behaviour shared by the views: tap selects, double tap opens, long press / right click shows the actions.
+/// Sidebar context trigger: opens Omarchy's StockPopupMenu on right-click or touch long-press (never iPadOS's menu).
+struct FilesSidebarGestures: ViewModifier {
+    @ObservedObject var files: FilesController
+    let entry: FilesSidebarEntry
+    @State private var rowBox = SecondaryClickViewBox()
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if files.sidebarHasMenu(entry) {
+            content
+                .onSecondaryClickInWindow(viewBox: rowBox) { pt in
+                    withAnimation(StockMotion.fadeLayersIn) { files.openSidebarMenu(for: entry, windowPoint: pt) }
+                }
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                    guard let pt = rowBox.centerInWindow else { return }
+                    withAnimation(StockMotion.fadeLayersIn) { files.openSidebarMenu(for: entry, windowPoint: pt) }
+                })
+        } else {
+            content
+        }
+    }
+}
+
+/// Row behaviour shared by the views: tap selects, double tap opens, secondary click / long press shows Omarchy's menu.
 struct FilesRowGestures: ViewModifier {
     @ObservedObject var files: FilesController
     let index: Int
     let item: FileItem
     var tap: (() -> Void)? = nil
+    @State private var rowBox = SecondaryClickViewBox()
 
     func body(content: Content) -> some View {
         content
             .onTapGesture(count: 2) { files.open(item, in: index) }
-            .onTapGesture { if let tap { tap() } else { files.select(index, item.path) } }
-            .contextMenu {
-                ForEach(files.actions(for: item, in: index)) { action in
-                    if action == .sendToDevice && files.hosts.count > 1 {
-                        Menu("Send to Device") {
-                            ForEach(files.hosts) { host in
-                                Button(host.name) {
-                                    files.sendToDevice(item, from: index, hostID: host.id)
-                                }
-                            }
-                        }
-                    } else {
-                        Button(files.title(action, for: item, in: index), role: action == .delete ? .destructive : nil) {
-                            files.perform(action, on: item, in: index)
-                        }
-                    }
+            .onTapGesture {
+                let mods = Self.hardwareModifiers()
+                if mods.command || mods.shift {
+                    files.select(index, item.path, toggle: mods.command, range: mods.shift && !mods.command)
+                } else if let tap {
+                    tap()
+                } else {
+                    files.select(index, item.path)
                 }
             }
+            .onSecondaryClickInWindow(viewBox: rowBox) { pt in
+                withAnimation(StockMotion.fadeLayersIn) { files.openMenu(for: item, in: index, windowPoint: pt) }
+            }
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                withAnimation(StockMotion.fadeLayersIn) { files.openMenu(for: item, in: index, windowPoint: rowBox.centerInWindow) }
+            })
             .accessibilityIdentifier("files-item-\(item.name)")
+    }
+
+    private static func hardwareModifiers() -> (command: Bool, shift: Bool) {
+        guard let kb = GCKeyboard.coalesced?.keyboardInput else { return (false, false) }
+        let cmd = kb.button(forKeyCode: .leftGUI)?.isPressed == true || kb.button(forKeyCode: .rightGUI)?.isPressed == true
+        let shift = kb.button(forKeyCode: .leftShift)?.isPressed == true || kb.button(forKeyCode: .rightShift)?.isPressed == true
+        return (cmd, shift)
+    }
+}
+
+/// Dedicated observer for `FilesController.shareController` so SwiftUI updates immediately on Share state changes.
+private struct FilesShareOverlay: View {
+    @ObservedObject var share: OmarchyShareController
+    let theme: Theme
+    let coordBox: SecondaryClickViewBox
+
+    var body: some View {
+        if share.isOpen {
+            GeometryReader { geo in
+                let stage = CGRect(origin: .zero, size: geo.size)
+                let localAnchor = share.anchorWindowPoint.flatMap { coordBox.localPoint(fromWindow: $0) }
+                OmarchySharePopoverLayer(share: share, theme: theme, stage: stage, localAnchor: localAnchor)
+            }
+        }
     }
 }
 
@@ -457,7 +627,7 @@ struct FilesListView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
-                        FilesRow(item: row.item, selected: pane.selection == row.item.path, active: files.active == index, theme: theme,
+                        FilesRow(item: row.item, selected: pane.isSelected(row.item.path), active: files.active == index, theme: theme,
                                  depth: row.depth,
                                  expanded: tree && row.item.isDirectory ? pane.tree.expanded.contains(row.item.path) : nil,
                                  subtitle: subtitle(row.item, pane),
@@ -527,7 +697,7 @@ struct FilesColumnsView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(items) { item in
                         HStack(spacing: 0) {
-                            FilesRow(item: item, selected: marked == item.path, active: files.active == index && isCurrent, theme: theme, detail: false)
+                            FilesRow(item: item, selected: isCurrent ? pane.isSelected(item.path) : (marked == item.path), active: files.active == index && isCurrent, theme: theme, detail: false)
                             if item.isDirectory { NerdIcon(BarGlyph.g(0xF0142), size: 10).foregroundStyle(Color(theme.fgMuted)).padding(.trailing, 6) }
                         }
                         .id(item.path)
@@ -567,7 +737,7 @@ struct FilesGridView: View {
                         ForEach(pane.items) { item in
                             FilesGridCell(files: files, item: item, local: pane.location?.isRemote != true,
                                           photos: PhotosVirtualPath.isPhotos(pane.location),
-                                          selected: pane.selection == item.path, active: files.active == index, theme: theme)
+                                          selected: pane.isSelected(item.path), active: files.active == index, theme: theme)
                                 .id(item.path)
                                 .modifier(FilesRowGestures(files: files, index: index, item: item))
                         }

@@ -210,8 +210,9 @@ enum OmarchyMenuAction: Equatable {
     case toggleDoNotDisturb
     case captureActiveTile
     case captureLong
+    case captureReview
+    case captureRegion
     case toggleScreenRecording
-    case shareActiveTile
     case copyClipboardHistory
     case startScreensaver
     case insertEmoji(String)
@@ -225,6 +226,9 @@ enum OmarchyMenuAction: Equatable {
     case setBarPosition(BarPosition)
     case setBarBackground(BarBackground)
     case toggleAgentsPill
+    case setMogCapStyle(MogCapStyle)
+    case setMogCapPalette(MogCapMogNetPalette)
+    case openMogCapHotkeyPicker
     case lockOPad
     /// Hide the focused window from agents, or show it again.
     case toggleTilePrivate
@@ -317,6 +321,8 @@ struct OmarchyMenuContext {
     var agentsPillEnabled: Bool = true
     var barPosition: BarPosition = .top
     var barBackground: BarBackground = .none
+    var mogCapStyle: MogCapStyle = .omarchy
+    var mogCapPalette: MogCapMogNetPalette = .pistachio
     var leader: WMLeader
     var activeHostName: String?
     /// The focused window's agent-link privacy (nil when no window is focused).
@@ -459,9 +465,40 @@ enum OmarchyMenuCatalog {
         } + [
             OmarchyMenuItem(id: "appearance.style.bar.agents", icon: AgentUsage.glyph, label: "Agents Pill", description: "Coding agent usage from the host", aliases: ["agents", "claude", "codex", "usage", "limits"], checked: context.agentsPillEnabled, action: .toggleAgentsPill),
         ]
+        let mogCapStyleChildren: [OmarchyMenuItem] = MogCapStyle.allCases.map { style in
+            OmarchyMenuItem(
+                id: "appearance.style.mogcap.\(style.rawValue)",
+                icon: "󰄀",
+                label: style.title,
+                description: style == .omarchy ? "Adapts automatically to your active Omarchy theme" : "Cozy pixel-art stationery frame",
+                aliases: style == .omarchy ? ["mogcap", "omarchy", "default", "theme"] : ["mogcap", "mognet", "pixel", "cozy"],
+                checked: context.mogCapStyle == style,
+                action: .setMogCapStyle(style)
+            )
+        } + MogCapMogNetPalette.allCases.map { pal in
+            OmarchyMenuItem(
+                id: "appearance.style.mogcap.palette.\(pal.rawValue)",
+                icon: "󰏘",
+                label: "MogNet: \(pal.title)",
+                description: pal.subtitle,
+                aliases: ["mogcap", "mognet", "palette", pal.rawValue, pal.shortCode],
+                checked: context.mogCapStyle == .mognet && context.mogCapPalette == pal,
+                action: .setMogCapPalette(pal)
+            )
+        } + [
+            OmarchyMenuItem(
+                id: "appearance.style.mogcap.hotkey",
+                icon: "󰌌",
+                label: "Set Capture Hotkey…",
+                description: "Rebind trigger chord with conflict check",
+                aliases: ["mogcap", "hotkey", "shortcut", "trigger"],
+                action: .openMogCapHotkeyPicker
+            )
+        ]
         let styleChildren: [OmarchyMenuItem] = [
             OmarchyMenuItem(id: "appearance.style.bar", icon: "󱔓", label: "Bar", description: "Visibility, position, background", aliases: ["waybar", "menu bar", "panel"], children: barChildren),
             OmarchyMenuItem(id: "appearance.font", icon: "󰛖", label: "Font", description: "Family and size", aliases: ["typeface", "text size"], children: fontChildren),
+            OmarchyMenuItem(id: "appearance.style.mogcap", icon: "󰄀", label: "MogCap Style", description: context.mogCapStyle.title, aliases: ["mogcap", "mognet", "capture style", "ai note"], children: mogCapStyleChildren),
             OmarchyMenuItem(id: "appearance.style.headers", icon: "󰖯", label: "Tile Headers", checked: context.showsHeaders, action: .toggleHeaders),
             OmarchyMenuItem(id: "appearance.style.animations", icon: "󰾅", label: "Animations", checked: context.animationsEnabled, action: .toggleAnimations),
             OmarchyMenuItem(id: "appearance.style.glassy", icon: "󰂵", label: "Glassy", description: "See-through windows with a frosted blur", aliases: ["transparency", "opacity", "translucent"], checked: context.windowOpacity == .glassy, action: .setWindowOpacity(context.windowOpacity.toggledGlassy))
@@ -494,9 +531,10 @@ enum OmarchyMenuCatalog {
         var triggerChildren: [OmarchyMenuItem] = [
             OmarchyMenuItem(id: "trigger.toggle", icon: "󰔡", label: "Toggle", children: toggleChildren),
             OmarchyMenuItem(id: "trigger.capture", icon: "󰄀", label: "Capture", description: "Screenshot the focused window to a card", aliases: ["screenshot", "snap", "annotate"], action: .captureActiveTile),
+            OmarchyMenuItem(id: "trigger.captureReview", icon: "󰐃", label: "AI Note", description: "Pin comments or sketch on a capture as a self-contained PNG", aliases: ["mogcap", "ai note", "review", "annotate", "pin", "draw"], action: .captureReview),
+            OmarchyMenuItem(id: "trigger.captureRegion", icon: "󰆞", label: "Capture Region", description: "Drag to capture any area of the workspace", aliases: ["mogcap", "region", "crop", "area"], action: .captureRegion),
             OmarchyMenuItem(id: "trigger.captureLong", icon: "󰄀", label: "Long Screenshot", description: "Full scrollable capture of the focused window", aliases: ["long", "scroll", "screenshot", "codex"], action: .captureLong),
             OmarchyMenuItem(id: "trigger.record", icon: "󰻂", label: "Record Screen", description: context.screenRecording ? "Recording \(context.screenRecordingElapsed ?? "00:00") — tap to stop" : "Record OPad screen to MP4 (⌘⇧5)", aliases: ["record", "video", "mp4", "screen"], checked: context.screenRecording, action: .toggleScreenRecording),
-            OmarchyMenuItem(id: "trigger.share", icon: "󰌹", label: "Share", description: "Share active tile content", action: .shareActiveTile),
             OmarchyMenuItem(id: "trigger.clipboard", icon: "󰅌", label: "Clipboard History", description: "Copy latest clipboard entry", aliases: ["paste", "copy"], action: .copyClipboardHistory),
             OmarchyMenuItem(id: "trigger.emoji", icon: "󰞅", label: "Emoji", aliases: ["emoticon"], action: .openPanel("Emojis"))
         ]
@@ -564,6 +602,7 @@ enum OmarchyMenuCatalog {
             OmarchyMenuItem(id: "setup.input", icon: "󰍽", label: "Input", aliases: ["pointer", "mouse", "trackpad"], children: inputChildren),
             OmarchyMenuItem(id: "setup.keyboard", icon: "󰌌", label: "Keyboard", aliases: ["super", "leader", "modifiers"], children: keyboardChildren),
             OmarchyMenuItem(id: "setup.plugins", icon: "󰏗", label: "Plugins", description: "Waybar custom widgets", aliases: ["widgets", "waybar"], children: pluginChildren),
+            OmarchyMenuItem(id: "setup.security", icon: "󰌾", label: "Security", description: "Lock password, PIN & Face ID", aliases: ["lock", "password", "pin", "face id", "fingerprint", "privacy"], action: .openPanel("Lock Setup")),
             OmarchyMenuItem(id: "setup.config", icon: "󰒓", label: "Config", description: "Settings / Hosts", aliases: ["settings", "hosts"], action: .openSettings),
             OmarchyMenuItem(id: "setup.importSSHConfig", icon: "󰣀", label: "Import ~/.ssh/config…", description: "Import SSH hosts & ProxyJump", aliases: ["ssh", "config", "import", "proxyjump"], action: .importSSHConfig),
             OmarchyMenuItem(id: "setup.omarchySync", icon: "󰓦", label: "Omarchy Sync", description: "Theme, shell.json, web apps, notes",

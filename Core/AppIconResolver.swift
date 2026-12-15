@@ -86,6 +86,7 @@ enum AppIconResolver {
     /// Host suffix + path prefix → app name, for web apps served under a path of a shared host.
     static let paths: [(String, String, String)] = [
         ("google.com", "/maps", "Google Maps"),
+        ("play.xbox.com", "", "Xbox Cloud Gaming"),
         ("xbox.com", "/play", "Xbox Cloud Gaming")
     ]
 

@@ -773,7 +773,7 @@ static const char *const INT_SETTINGS[] = {
 };
 
 static const char *const STR_SETTINGS[] = {
-    "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution",
+    "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution", "mogCapStyle", "mogCapPalette",
     NULL
 };
 

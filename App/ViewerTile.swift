@@ -32,6 +32,8 @@ import UIKit
     @Published var keyToken = 0
 
     let documents: URL
+    /// Pure Omarchy anchored Share popover controller (Option A — zero Apple sheets).
+    let shareController = OmarchyShareController()
     var boxSize: CGSize = .zero
     weak var pdfView: PDFView?
     let canvas = PKCanvasView()
@@ -127,7 +129,45 @@ import UIKit
         playhead = 0
     }
 
-    func teardown() { stopPlayer() }
+    func teardown() {
+        stopPlayer()
+        shareController.dismiss()
+    }
+
+    func share(sourcePoint: CGPoint? = nil, wm: WindowManager? = nil) {
+        guard !path.isEmpty, !missing, FileManager.default.fileExists(atPath: path) else { return }
+        let fileURL = URL(fileURLWithPath: path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value
+        let item = ShareSourceItem(
+            id: path,
+            name: name,
+            path: path,
+            isDirectory: false,
+            size: size,
+            isImage: media == .image,
+            export: { (fileURL, false) }
+        )
+        shareController.onSendViaSFTP = { [weak wm] hostID, _ in
+            guard let wm, let host = (wm.config.hosts ?? []).first(where: { $0.id == hostID }) else {
+                throw FilesError.unsupported("Host is unavailable")
+            }
+            let remote = SFTPFilesBackend(host: host, wm: wm)
+            defer { remote.close() }
+            let home = try await remote.connect()
+            let plan = UniversalFilesTransferPlan.remoteUploadDirectory(hostID: hostID, otherPaneLocation: nil, remoteHome: home)
+            var targetDir = plan.directory
+            if plan.createIfMissing {
+                if (try? await remote.list(targetDir, hidden: true)) == nil {
+                    if (try? await remote.makeFolder(targetDir)) == nil { targetDir = home }
+                }
+            }
+            let fileItem = FileItem(path: fileURL.path, name: fileURL.lastPathComponent, isDirectory: false, size: size)
+            let made = try await FilesTransfer.paste([fileItem], from: LocalFilesBackend(), to: remote, into: targetDir, move: false)
+            return made.last.map(FilePath.name) ?? fileURL.lastPathComponent
+        }
+        shareController.open(items: [item], anchorWindowPoint: sourcePoint, wm: wm)
+    }
 
     private func refreshSiblings() {
         let folder = FilePath.parent(path)
@@ -169,8 +209,12 @@ import UIKit
         return true
     }
 
-    /// Esc backs out one level: find, then signing, then the trim bar, then zoom. Nothing left: the window manager's.
+    /// Esc backs out one level: share popover, find, then signing, then the trim bar, then zoom. Nothing left: the window manager's.
     func escape() -> Bool {
+        if shareController.isOpen {
+            if shareController.screen == .main { shareController.dismiss() } else { shareController.backToMain() }
+            return true
+        }
         if findOpen { closeFind(); return true }
         if signing { signing = false; canvas.drawing = PKDrawing(); return true }
         if trimming { trimming = false; return true }
@@ -343,6 +387,9 @@ struct ViewerTile: View {
     @StateObject private var viewer: ViewerController
     @GestureState private var pinch: CGFloat = 1
     @GestureState private var drag: CGSize = .zero
+    @State private var coordBox = SecondaryClickViewBox()
+    @State private var shareButtonBox = SecondaryClickViewBox()
+    @State private var contextWindowPoint: CGPoint?
 
     init(wm: WindowManager, tile: Tile, focused: Bool) {
         self.wm = wm
@@ -369,11 +416,33 @@ struct ViewerTile: View {
                 Color(theme.bg)
                 content(in: geo.size)
             }
+            .onSecondaryClickInWindow { pt in
+                guard viewer.media != nil, !viewer.missing else { return }
+                withAnimation(StockMotion.fadeLayersIn) { contextWindowPoint = pt }
+            }
             .onAppear { viewer.boxSize = geo.size }
             .onChange(of: geo.size) { _, size in viewer.boxSize = size }
         }
+        .background(TileCoordinateProbe(box: coordBox))
         .overlay(alignment: .bottom) { if focused || viewer.trimming || viewer.signing { controls } }
         .overlay(alignment: .topTrailing) { if viewer.findOpen { findBar } }
+        .overlay {
+            if let windowPoint = contextWindowPoint {
+                GeometryReader { geo in
+                    let stage = CGRect(origin: .zero, size: geo.size)
+                    let localAnchor = coordBox.localPoint(fromWindow: windowPoint) ?? CGPoint(x: stage.midX, y: stage.midY)
+                    StockPopupLayer(
+                        theme: theme,
+                        anchor: localAnchor,
+                        stage: stage,
+                        rows: viewerMenuRows(sourcePoint: windowPoint),
+                        dismiss: { withAnimation(StockMotion.fadeLayersOut) { contextWindowPoint = nil } }
+                    )
+                    .accessibilityIdentifier("viewer-menu")
+                }
+            }
+            ViewerShareOverlay(share: viewer.shareController, theme: theme, coordBox: coordBox)
+        }
         .overlay(alignment: .top) {
             if !viewer.status.isEmpty {
                 Text(viewer.status)
@@ -557,9 +626,18 @@ struct ViewerTile: View {
                 case nil:
                     EmptyView()
                 }
+                if viewer.media != nil, !viewer.missing {
+                    control(BarGlyph.g(0xF0496), "Share") {
+                        viewer.share(sourcePoint: shareButtonBox.centerInWindow, wm: wm)
+                    }
+                    .background(TileCoordinateProbe(box: shareButtonBox))
+                    .accessibilityIdentifier("viewer-share")
+                }
             }
-            .padding(.horizontal, 6).frame(height: 30)
+            .padding(.horizontal, 6)
+            .frame(height: 30, alignment: .center)
             .background(Color(theme.surface).opacity(0.92))
+            .clipped()
             .overlay { Rectangle().strokeBorder(Color(theme.borderInactive), lineWidth: 1).allowsHitTesting(false) }
             .padding(.bottom, viewer.media?.trims == true && !viewer.trimming ? 60 : 8)
         }
@@ -567,19 +645,51 @@ struct ViewerTile: View {
         .accessibilityElement(children: .contain).accessibilityIdentifier("viewer-controls")
     }
 
+    private func viewerMenuRows(sourcePoint: CGPoint) -> [StockMenuRow] {
+        var rows: [StockMenuRow] = [
+            StockMenuRow("Share", id: "viewer-share") { viewer.share(sourcePoint: sourcePoint, wm: wm) }
+        ]
+        if viewer.media == .image {
+            rows.append(StockMenuRow("Rotate", id: "viewer-rotate") { viewer.handle(.rotateRight) })
+            rows.append(StockMenuRow("Fit to Window", id: "viewer-fit") { viewer.handle(.fit) })
+        }
+        return rows
+    }
+
     private func control(_ glyph: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { NerdIcon(glyph).frame(width: 26, height: 26).contentShape(Rectangle()) }
+        Button(action: action) { NerdIcon(glyph).frame(width: 26, height: 24).contentShape(Rectangle()) }
+            .hoverEffectDisabled(true)
+            .focusEffectDisabled(true)
             .accessibilityLabel(label)
     }
 
     private func labelled(_ glyph: String, _ label: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) { NerdIcon(glyph); Text(label) }
-                .padding(.horizontal, 6).frame(height: 26)
+                .padding(.horizontal, 6).frame(height: 24)
                 .foregroundStyle(Color(on ? theme.accent : theme.fg))
                 .contentShape(Rectangle())
         }
+        .hoverEffectDisabled(true)
+        .focusEffectDisabled(true)
         .accessibilityLabel(label)
+    }
+}
+
+/// Dedicated observer for `ViewerController.shareController` so SwiftUI updates immediately on Share state changes.
+private struct ViewerShareOverlay: View {
+    @ObservedObject var share: OmarchyShareController
+    let theme: Theme
+    let coordBox: SecondaryClickViewBox
+
+    var body: some View {
+        if share.isOpen {
+            GeometryReader { geo in
+                let stage = CGRect(origin: .zero, size: geo.size)
+                let localAnchor = share.anchorWindowPoint.flatMap { coordBox.localPoint(fromWindow: $0) }
+                OmarchySharePopoverLayer(share: share, theme: theme, stage: stage, localAnchor: localAnchor)
+            }
+        }
     }
 }
 

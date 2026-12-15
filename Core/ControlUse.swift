@@ -18,6 +18,9 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
     case hostStats
     case agentsPill
     case doNotDisturb
+    case mogCapStyle
+    case mogCapPalette
+    case dockBottomClearance
 
     // Keyboard & Terminal
     case superKey
@@ -39,10 +42,11 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
     case popupAllowlist
     case searchEngine
 
-    // Lock (safe toggles only — never reads or writes PIN)
+    // Lock (safe toggles only — never reads or writes secret hash/salt)
     case lockIdleSeconds
     case lockBiometric
     case lockOnScreensaverWake
+    case lockOnReopen
 
     // GameStream (120Hz)
     case gameStreamBitrateMbps
@@ -57,7 +61,7 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
         switch self {
         case .screensaverIdleSeconds, .stayAwake:
             return "idleAndPower"
-        case .theme, .wallpaperIndex, .animations, .showTileHeaders, .hostStats, .agentsPill, .doNotDisturb:
+        case .theme, .wallpaperIndex, .animations, .showTileHeaders, .hostStats, .agentsPill, .doNotDisturb, .mogCapStyle, .mogCapPalette, .dockBottomClearance:
             return "appearanceAndBar"
         case .superKey, .graveAsEscape, .dictationHotkey, .instantDictation, .focusFollowsPointer,
              .passOptionArrows, .allowRemoteClipboardWrite, .persistClipboard, .gpuTerminal,
@@ -65,7 +69,7 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
             return "keyboardAndTerminal"
         case .adBlock, .popupAllowlist, .searchEngine:
             return "browser"
-        case .lockIdleSeconds, .lockBiometric, .lockOnScreensaverWake:
+        case .lockIdleSeconds, .lockBiometric, .lockOnScreensaverWake, .lockOnReopen:
             return "lock"
         case .gameStreamBitrateMbps, .gameStreamResolution:
             return "gameStream"
@@ -78,7 +82,7 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
         switch self {
         case .screensaverIdleSeconds, .wallpaperIndex, .terminalFontSize, .lockIdleSeconds, .gameStreamBitrateMbps, .onDeviceLinuxRamMB:
             return "int"
-        case .theme, .superKey, .dictationHotkey, .searchEngine, .gameStreamResolution:
+        case .theme, .superKey, .dictationHotkey, .searchEngine, .gameStreamResolution, .mogCapStyle, .mogCapPalette, .lockOnReopen, .dockBottomClearance:
             return "string"
         case .popupAllowlist:
             return "string[]"
@@ -108,6 +112,14 @@ enum ControlSettingKey: String, CaseIterable, Sendable {
             out["allowed"] = GameStreamBitrate.tiers
         case .gameStreamResolution:
             out["allowed"] = GameStreamResolution.allCases.map(\.rawValue)
+        case .mogCapStyle:
+            out["allowed"] = MogCapStyle.allCases.map(\.rawValue)
+        case .mogCapPalette:
+            out["allowed"] = MogCapMogNetPalette.allCases.map(\.rawValue)
+        case .lockOnReopen:
+            out["allowed"] = LockReopenPolicy.allCases.map(\.rawValue)
+        case .dockBottomClearance:
+            out["allowed"] = DockBottomClearance.allCases.map(\.rawValue)
         case .onDeviceLinuxRamMB:
             out["min"] = Int(OnDeviceLinux.minRAMMiB)
             out["max"] = Int(OnDeviceLinux.maxRAMMiB)
@@ -239,6 +251,34 @@ struct ControlSettingsPatch: Equatable, Sendable {
                     return .failure(.init(message: "\(rawKey) must be one of: \(allowed)"))
                 }
                 parsed[key] = .string(s)
+
+            case .mogCapStyle:
+                guard let s = ControlJSONType.nonEmptyString(raw), let style = MogCapStyle.parse(s) else {
+                    let allowed = MogCapStyle.allCases.map(\.rawValue).joined(separator: ", ")
+                    return .failure(.init(message: "\(rawKey) must be one of: \(allowed)"))
+                }
+                parsed[key] = .string(style.rawValue)
+
+            case .mogCapPalette:
+                guard let s = ControlJSONType.nonEmptyString(raw), let pal = MogCapMogNetPalette.parse(s) else {
+                    let allowed = MogCapMogNetPalette.allCases.map(\.rawValue).joined(separator: ", ")
+                    return .failure(.init(message: "\(rawKey) must be one of: \(allowed)"))
+                }
+                parsed[key] = .string(pal.rawValue)
+
+            case .lockOnReopen:
+                guard let s = ControlJSONType.nonEmptyString(raw), let policy = LockReopenPolicy(rawValue: s) else {
+                    let allowed = LockReopenPolicy.allCases.map(\.rawValue).joined(separator: ", ")
+                    return .failure(.init(message: "\(rawKey) must be one of: \(allowed)"))
+                }
+                parsed[key] = .string(policy.rawValue)
+
+            case .dockBottomClearance:
+                guard let s = ControlJSONType.nonEmptyString(raw), let clearance = DockBottomClearance(rawValue: s) else {
+                    let allowed = DockBottomClearance.allCases.map(\.rawValue).joined(separator: ", ")
+                    return .failure(.init(message: "\(rawKey) must be one of: \(allowed)"))
+                }
+                parsed[key] = .string(clearance.rawValue)
             }
         }
         return .success(ControlSettingsPatch(values: parsed))
@@ -290,9 +330,21 @@ enum ControlShellAction: String, CaseIterable, Sendable {
     case popoutPin = "popout-pin"
     case dismiss = "dismiss"
     case wake = "wake"
+    case lock = "lock"
+    case setupLock = "setup-lock"
     case startScreensaver = "start-screensaver"
     case cycleWallpaper = "cycle-wallpaper"
     case captureRecord = "capture-record"
+    case captureWindow = "capture-window"
+    case captureWorkspace = "capture-workspace"
+    case captureRegion = "capture-region"
+    case captureLong = "capture-long"
+    case captureReview = "capture-review"
+    case captureQuick = "capture-quick"
+    case captureHotkey = "capture-hotkey"
+    case mogCapStyleOmarchy = "mogcap-style-omarchy"
+    case mogCapStyleMogNet = "mogcap-style-mognet"
+    case mogCapStyleToggle = "mogcap-style-toggle"
     case toggleDND = "toggle-dnd"
     case toggleStayAwake = "toggle-stay-awake"
     case terminalZoomIn = "terminal-zoom-in"
@@ -308,6 +360,7 @@ enum ControlShellAction: String, CaseIterable, Sendable {
     case panelPluginStore = "panel:Plugin Store"
     case panelLocalLinux = "panel:Local Linux"
     case panelSetup = "panel:Setup"
+    case panelLockSetup = "panel:Lock Setup"
     case panelNone = "panel:none"
 
     // Sync
@@ -315,7 +368,7 @@ enum ControlShellAction: String, CaseIterable, Sendable {
     case syncPush = "sync-push"
 
     var countsAsActivity: Bool {
-        self != .startScreensaver
+        self != .startScreensaver && self != .lock
     }
 }
 

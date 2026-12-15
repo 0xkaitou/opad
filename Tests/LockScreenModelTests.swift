@@ -212,4 +212,96 @@ final class LockScreenModelTests: XCTestCase {
         XCTAssertEqual(LockPINPolicy.status(nil), "No PIN · tap or any key unlocks")
         XCTAssertEqual(LockPINPolicy.status(fourDigit), "4-digit PIN set")
     }
+
+    // MARK: Password, Parallel Face ID, and Sleep/Reopen Auto-Lock
+
+    func testPasswordModeAcceptsFullPrintableTextAndWaitsForReturn() {
+        var cfg = LockConfig(biometric: true)
+        cfg.credentialKind = .password
+        var s = LockScreenState()
+        s.lock(config: cfg, biometricAvailable: true)
+        XCTAssertEqual(s.methods, [.biometric, .password])
+        XCTAssertTrue(s.passwordRequired)
+        XCTAssertTrue(s.credentialRequired)
+        XCTAssertTrue(s.biometricUsesBiometricsOnly)
+        XCTAssertTrue(s.shouldAutoTriggerBiometric)
+        XCTAssertFalse(s.showsKeypad)
+        XCTAssertEqual(s.placeholder, "Enter password")
+
+        // Parallel Face ID runs without blocking password typing
+        XCTAssertEqual(s.activate(), .requestBiometric)
+        XCTAssertTrue(s.biometricScanning)
+        XCTAssertEqual(s.phase, .locked)
+
+        // User can type uppercase, symbols, and spaces while Face ID is scanning
+        for ch in "Omarchy! 42" {
+            XCTAssertEqual(s.type(ch, now: t0), LockEffect.none)
+        }
+        XCTAssertEqual(s.text, "Omarchy! 42")
+
+        // Biometric miss leaves password text intact and does not count as a password failure
+        XCTAssertEqual(s.biometricResult(success: false, cancelled: false), LockEffect.none)
+        XCTAssertFalse(s.biometricScanning)
+        XCTAssertTrue(s.biometricFailed)
+        XCTAssertEqual(s.failedAttempts, 0)
+        XCTAssertEqual(s.text, "Omarchy! 42")
+
+        XCTAssertEqual(s.submit(now: t0), .verifyPassword("Omarchy! 42"))
+        XCTAssertEqual(s.passwordResult(success: false, now: t0), LockEffect.none)
+        XCTAssertEqual(s.message, "Wrong password")
+        XCTAssertEqual(s.failedAttempts, 1)
+
+        s.edit("RightPass!")
+        XCTAssertEqual(s.phase, .locked)
+        XCTAssertEqual(s.submit(now: t0), .verifyPassword("RightPass!"))
+        XCTAssertEqual(s.passwordResult(success: true, now: t0), .unlocked)
+        XCTAssertFalse(s.isLocked)
+    }
+
+    func testParallelBiometricUnlocksPasswordLockDirectly() {
+        var cfg = LockConfig(biometric: true)
+        cfg.credentialKind = .password
+        var s = LockScreenState()
+        s.lock(config: cfg, biometricAvailable: true)
+        XCTAssertEqual(s.activate(), .requestBiometric)
+        // Duplicate activate while scanning is a no-op
+        XCTAssertEqual(s.activate(), LockEffect.none)
+        XCTAssertEqual(s.biometricResult(success: true), .unlocked)
+        XCTAssertFalse(s.isLocked)
+    }
+
+    func testHardwareKeyRoutingInPasswordMode() {
+        XCTAssertEqual(LockKeyAction.route(.character("A", control: false), mode: .password), .character("A"))
+        XCTAssertEqual(LockKeyAction.route(.character("!", control: false), mode: .password), .character("!"))
+        XCTAssertEqual(LockKeyAction.route(.character(" ", control: false), mode: .password), .character(" "))
+        XCTAssertEqual(LockKeyAction.route(.character("u", control: true), mode: .password), .clear)
+        XCTAssertEqual(LockKeyAction.route(.character("c", control: true), mode: .password), .ignore)
+        XCTAssertEqual(LockKeyAction.route(.returnKey, mode: .password), .submit)
+        XCTAssertEqual(LockKeyAction.route(.backspace, mode: .password), .backspace)
+        XCTAssertEqual(LockKeyAction.route(.escape, mode: .password), .clear)
+    }
+
+    func testLockReopenPolicyGraceWindowsAndColdLaunch() {
+        XCTAssertFalse(LockReopenPolicy.never.locksOnSleep)
+        XCTAssertFalse(LockReopenPolicy.never.shouldLockOnReopen(leftAt: nil, now: t0))
+        XCTAssertFalse(LockReopenPolicy.never.shouldLockOnReopen(leftAt: t0, now: t0.addingTimeInterval(9999)))
+
+        XCTAssertTrue(LockReopenPolicy.immediate.locksOnSleep)
+        XCTAssertTrue(LockReopenPolicy.immediate.shouldLockOnReopen(leftAt: nil, now: t0))
+        XCTAssertTrue(LockReopenPolicy.immediate.shouldLockOnReopen(leftAt: t0, now: t0))
+
+        XCTAssertTrue(LockReopenPolicy.oneMinute.shouldLockOnReopen(leftAt: nil, now: t0))
+        XCTAssertFalse(LockReopenPolicy.oneMinute.shouldLockOnReopen(leftAt: t0, now: t0.addingTimeInterval(59)))
+        XCTAssertTrue(LockReopenPolicy.oneMinute.shouldLockOnReopen(leftAt: t0, now: t0.addingTimeInterval(60)))
+
+        XCTAssertFalse(LockReopenPolicy.fiveMinutes.shouldLockOnReopen(leftAt: t0, now: t0.addingTimeInterval(299)))
+        XCTAssertTrue(LockReopenPolicy.fiveMinutes.shouldLockOnReopen(leftAt: t0, now: t0.addingTimeInterval(300)))
+    }
+
+    func testPasswordPolicyValidation() {
+        XCTAssertNotNil(LockPasswordPolicy.problem(password: "abc", confirm: "abc"))
+        XCTAssertNotNil(LockPasswordPolicy.problem(password: "abcd", confirm: "abce"))
+        XCTAssertNotNil(LockPasswordPolicy.problem(password: "ab\ncd", confirm: "ab\ncd"))
+        XCTAssertNil(LockPasswordPolicy.problem(password: "Omarchy!42", confirm: "Omarchy!42"))
+    }
 }

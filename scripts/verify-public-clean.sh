@@ -22,7 +22,8 @@ patterns = ["TelemetryClient", "TelemetryModel", "TelemetryDiff", "TelemetryConf
             "TelemetryInstrumentation", "AgentLink", "OPAD_PERSONAL", "AppIconPersonal",
             "CaptureBoardClient", "input-boards", "PocketTile", "FileShareConfig", "/v1/pocket",
             "FleetPresenceConfig", "HostCaptureTransport", "OPadShare",
-            "DictationLearning", "DictationLearnController", "opadDictationLearn"]
+            "DictationLearning", "DictationLearnController", "opadDictationLearn",
+            "ChiakiCore", "PS5RemotePlay", "build-chiaki-xcframework", "opad_chiaki", "libchiaki"]
 if os.path.isfile(private):
     patterns += [line.strip() for line in open(private, encoding="utf-8") if line.strip() and not line.startswith("#")]
 # Words that merely contain a pattern: a country in the emoji names, the public repo's owner.

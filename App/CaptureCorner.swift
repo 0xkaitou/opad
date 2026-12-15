@@ -16,6 +16,8 @@ import UIKit
     @Published var picker: CaptureModePicker?
     /// When the host recording started, for the pill's clock; nil when nothing records.
     @Published private(set) var recordingSince: Date?
+    /// Whether the user's pointer is hovering over the preview card (pauses auto-dismiss countdown, matching Astra 6.3).
+    @Published private(set) var isHovering: Bool = false
     /// The user's `capture-skin.json`, read again each time the card appears; nil is the Omarchy default.
     @Published var skin: CaptureSkin?
     let lifetime: TimeInterval
@@ -73,7 +75,22 @@ import UIKit
         thumbnail = nil
         busy = nil
         shownAt = nil
+        isHovering = false
         picker = nil
+    }
+
+    /// Pauses the dismiss countdown while the pointer hovers over the card, resuming cleanly on exit.
+    func setHovering(_ hovering: Bool) {
+        guard isHovering != hovering else { return }
+        isHovering = hovering
+        guard current != nil, busy == nil else { return }
+        if hovering {
+            expiry?.cancel()
+            expiry = nil
+            shownAt = nil
+        } else {
+            restartTimer()
+        }
     }
 
     var shape: CaptureCardShape {
@@ -95,7 +112,7 @@ import UIKit
     /// An action ended: the card gets a fresh full lifetime.
     func finish() {
         busy = nil
-        if current != nil { restartTimer() }
+        if current != nil && !isHovering { restartTimer() }
     }
 
     private func restartTimer() {
@@ -309,23 +326,52 @@ extension WindowManager {
 struct CapturePreviewCard: View {
     @ObservedObject var wm: WindowManager
     @ObservedObject var preview: CapturePreviewController
+    @ObservedObject private var mogCap: MogCapController
     let theme: Theme
 
+    init(wm: WindowManager, preview: CapturePreviewController, theme: Theme) {
+        self.wm = wm
+        self.preview = preview
+        self._mogCap = ObservedObject(wrappedValue: wm.mogCap)
+        self.theme = theme
+    }
+
     private struct Look {
-        var bg, fg, muted, accent, border, red: Color
+        var bg, normal, sel, fg, bfg, muted, accent, hi, onPrimary, border, red, hairline, edge: Color
+        var outerRim: Color?
+        var isMogNet: Bool
         var width, radius: CGFloat
-        var hairline: Color { fg.opacity(0.14) }
     }
 
     private var look: Look {
+        let p = theme.mogCapPalette(style: mogCap.style, mogNetPalette: mogCap.mogNetPalette)
         let skin = preview.skin
-        func pick(_ hex: String?, _ fallback: UIColor) -> Color {
-            guard let c = CaptureSkin.rgba(hex) else { return Color(fallback) }
+        func pick(_ hex: String?, _ fallback: Color) -> Color {
+            guard let c = CaptureSkin.rgba(hex) else { return fallback }
             return Color(red: c.0, green: c.1, blue: c.2, opacity: c.3)
         }
-        return Look(bg: pick(skin?.background, theme.bg), fg: pick(skin?.foreground, theme.fg), muted: pick(skin?.muted, theme.fgMuted),
-                    accent: pick(skin?.accent, theme.accent), border: pick(skin?.border, theme.borderActive), red: Color(theme.err),
-                    width: CGFloat(skin?.width ?? ShellGeometry.borderWidth), radius: CGFloat(skin?.radius ?? 0))
+        let bg = pick(skin?.background, p.bg.swiftUIColor)
+        let accent = pick(skin?.accent, p.hi.swiftUIColor)
+        let onPrimary = skin?.background != nil ? bg : p.onPrimary.swiftUIColor
+        return Look(
+            bg: bg,
+            normal: skin?.background != nil ? pick(skin?.foreground, p.fg.swiftUIColor).opacity(0.04) : p.normal.swiftUIColor,
+            sel: skin?.background != nil ? pick(skin?.foreground, p.fg.swiftUIColor).opacity(0.18) : p.sel.swiftUIColor,
+            fg: pick(skin?.foreground, p.fg.swiftUIColor),
+            bfg: pick(skin?.foreground, p.bfg.swiftUIColor),
+            muted: pick(skin?.muted, p.soft.swiftUIColor),
+            accent: accent,
+            hi: accent,
+            onPrimary: onPrimary,
+            border: pick(skin?.border, p.border.swiftUIColor),
+            red: p.warn.swiftUIColor,
+            hairline: skin?.foreground != nil ? pick(skin?.foreground, p.fg.swiftUIColor).opacity(0.14) : p.line.swiftUIColor,
+            edge: skin?.foreground != nil ? pick(skin?.foreground, p.fg.swiftUIColor).opacity(0.4) : p.edge.swiftUIColor,
+            outerRim: skin == nil ? p.outerRim?.swiftUIColor : nil,
+            isMogNet: skin == nil && p.isMogNet,
+            width: CGFloat(skin?.width ?? ShellGeometry.borderWidth),
+            radius: CGFloat(skin?.radius ?? 0)
+        )
     }
 
     private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { StockAppearance.font(size: size, weight: weight) }
@@ -347,9 +393,23 @@ struct CapturePreviewCard: View {
     private func framed<Content: View>(_ content: Content, _ look: Look, width: CGFloat?) -> some View {
         content
             .frame(width: width, alignment: .leading)
-            .background(look.bg, ignoresSafeAreaEdges: [])
             .clipShape(RoundedRectangle(cornerRadius: look.radius))
+            .background {
+                RoundedRectangle(cornerRadius: look.radius)
+                    .fill(look.bg)
+                    .shadow(
+                        color: look.isMogNet ? Color(red: 0x1e / 255.0, green: 0x22 / 255.0, blue: 0x30 / 255.0).opacity(0.32) : Color.black.opacity(0.22),
+                        radius: look.isMogNet ? 0 : 12,
+                        x: look.isMogNet ? 3 : 0,
+                        y: look.isMogNet ? 3 : 8
+                    )
+            }
             .overlay { RoundedRectangle(cornerRadius: look.radius).strokeBorder(look.border, lineWidth: look.width) }
+            .overlay {
+                if let rim = look.outerRim {
+                    Rectangle().strokeBorder(rim, lineWidth: 2).padding(-2)
+                }
+            }
             .transition(StockLayerTransition())
     }
 
@@ -382,22 +442,56 @@ struct CapturePreviewCard: View {
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 7)
-            let actions = wm.captureActions(for: media).filter { $0 != .close }
-            if !actions.isEmpty {
-                HStack(spacing: 0) {
-                    ForEach(Array(actions.enumerated()), id: \.element) { index, action in
-                        if index > 0 { look.hairline.frame(width: 1) }
-                        plain("opad-capture-\(action.rawValue)", action.title, action: { wm.performCaptureAction(action) }) {
-                            Text(action.short).font(font(11)).foregroundStyle(look.fg)
-                                .lineLimit(1).minimumScaleFactor(0.7)
-                                .frame(maxWidth: .infinity).padding(.vertical, 7)
-                        }
-                        .disabled(preview.busy != nil)
-                        .accessibilityHint(action == .annotate ? "Option Shift A" : "")
-                    }
+            // MogCap primary AI Note / Open / Copy Path row (Astra 6.3 `.actions`: solid primary AI Note button).
+            HStack(spacing: 0) {
+                plain("opad-capture-review", "AI Note", action: { wm.openMogCapReview(for: media) }) {
+                    Text("AI Note").font(font(11, .bold)).foregroundStyle(look.onPrimary)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(look.hi)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .overlay(alignment: .top) { look.hairline.frame(height: 1) }
+                .disabled(preview.busy != nil)
+                look.hairline.frame(width: 1)
+                plain("opad-capture-open", media.kind == .image ? "Open in Viewer" : "Open in Folio", action: { wm.openCaptureInViewer(media) }) {
+                    Text("Open").font(font(11)).foregroundStyle(look.fg)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                }
+                .disabled(preview.busy != nil)
+                look.hairline.frame(width: 1)
+                plain("opad-capture-copypath", "Copy Path", action: { _ = wm.copyCapturePath(for: media) }) {
+                    Text("Copy Path").font(font(11)).foregroundStyle(look.fg)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                }
+                .disabled(preview.busy != nil)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .overlay(alignment: .top) { look.hairline.frame(height: 1) }
+            // Keep default preview card to Astra 6.3's crisp single action row; show secondary row only when
+            // custom `capture.actions` or personal Share/Board endpoints are explicitly configured.
+            let configuredExtra = wm.config.capture?.actions != nil
+            let hasPersonalUpload: Bool = {
+                return false
+            }()
+            if configuredExtra || hasPersonalUpload {
+                let actions = wm.captureActions(for: media).filter { $0 != .close }
+                if !actions.isEmpty {
+                    HStack(spacing: 0) {
+                        ForEach(Array(actions.enumerated()), id: \.element) { index, action in
+                            if index > 0 { look.hairline.frame(width: 1) }
+                            plain("opad-capture-\(action.rawValue)", action.title, action: { wm.performCaptureAction(action) }) {
+                                Text(action.short).font(font(11)).foregroundStyle(look.fg)
+                                    .lineLimit(1).minimumScaleFactor(0.7)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 7)
+                            }
+                            .disabled(preview.busy != nil)
+                            .accessibilityHint(action == .annotate ? "Option Shift A" : "")
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .overlay(alignment: .top) { look.hairline.frame(height: 1) }
+                }
             }
             // The busy line's room is always kept, so the card never jumps when an action starts.
             Text(preview.busy ?? " ")
@@ -409,26 +503,43 @@ struct CapturePreviewCard: View {
             strip(look)
             countdown(look)
         }
+        .onHover { hovering in
+            preview.setHovering(hovering)
+        }
     }
 
     private func strip(_ look: Look) -> some View {
-        HStack(spacing: 4) {
-            ForEach(wm.captureModes, id: \.self) { mode in
-                plain("opad-capture-mode-\(mode.rawValue)", "Capture \(mode.short)", action: { wm.runCaptureMode(mode) }) {
-                    keycap(mode.key, look, side: 20, selected: false)
+        let retakeItems: [(id: String, key: String, title: String, run: () -> Void)] = [
+            ("window", "W", "Capture Focused Tile", { wm.run("capture-annotate") }),
+            ("full", "F", "Capture Full Workspace", { wm.run("capture-workspace") }),
+            ("region", "D", "Capture Drag Region", { wm.run("capture-region") }),
+            ("long", "L", "Scroll Capture", { wm.run("capture-long") }),
+            ("record", "R", wm.isAnyRecordingActive ? "Stop Recording" : "Record Screen", {
+                if wm.isAnyRecordingActive {
+                    wm.stopActiveRecording()
+                } else {
+                    wm.mogCap.openHoldMenu(kind: .record, isRecording: false)
+                }
+            })
+        ]
+        return HStack(spacing: 4) {
+            ForEach(retakeItems, id: \.id) { item in
+                plain("opad-capture-mode-\(item.id)", item.title, action: item.run) {
+                    keycap(item.key, look, side: 20, selected: false)
                 }
             }
             Spacer(minLength: 0)
             Text("retake").font(font(10)).foregroundStyle(look.muted)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
+        .overlay(alignment: .top) { look.hairline.frame(height: 1) }
     }
 
     private func keycap(_ key: String, _ look: Look, side: CGFloat, selected: Bool) -> some View {
-        Text(key).font(font(11, .bold)).foregroundStyle(selected ? look.accent : look.fg)
+        Text(key).font(font(11, .bold)).foregroundStyle(selected ? look.accent : look.bfg)
             .frame(width: side, height: side)
-            .background(look.fg.opacity(0.04))
-            .overlay { Rectangle().strokeBorder(selected ? look.accent : look.fg.opacity(0.4), lineWidth: 1) }
+            .background(look.normal)
+            .overlay { Rectangle().strokeBorder(selected ? look.accent : look.edge, lineWidth: 1) }
     }
 
     @ViewBuilder private func countdown(_ look: Look) -> some View {
@@ -446,8 +557,8 @@ struct CapturePreviewCard: View {
     }
 
     @ViewBuilder private func thumb(_ media: CapturedMedia, _ look: Look) -> some View {
-        plain("opad-capture-thumb", media.kind == .image ? CaptureCardAction.annotate.title : CaptureCardAction.folio.title, action: {
-            wm.performCaptureAction(media.kind == .image ? .annotate : .folio)
+        plain("opad-capture-thumb", "AI Note", action: {
+            wm.openMogCapReview(for: media)
         }) {
             ZStack(alignment: .bottomLeading) {
                 Group {
@@ -471,6 +582,7 @@ struct CapturePreviewCard: View {
                 }
             }
         }
+        .onDrag { wm.dragItemProvider(for: media) }
         .accessibilityHidden(true)
     }
 
@@ -488,16 +600,26 @@ struct CapturePreviewCard: View {
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 6).padding(.vertical, 4)
-                        .background(selected ? look.fg.opacity(0.18) : .clear)
+                        .background(selected ? look.sel : .clear)
                     }
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             .padding(6)
-            HStack {
+            HStack(spacing: 6) {
                 Text("↵ \(picker.current.short.lowercased())")
                 Spacer(minLength: 0)
-                Text("esc cancel")
+                plain("opad-capture-modes-hotkey", "Set capture hotkey", action: {
+                    preview.picker = nil
+                    wm.mogCap.openHotkeyPicker()
+                }) {
+                    Text("[\(mogCap.hotkey.badge)] Hotkey")
+                        .font(font(10, .semibold)).foregroundStyle(look.hi)
+                        .padding(.horizontal, 4).padding(.vertical, 2)
+                        .background(look.normal)
+                        .overlay { Rectangle().strokeBorder(look.edge, lineWidth: 1) }
+                }
+                Text("esc")
             }
             .font(font(10)).foregroundStyle(look.muted)
             .padding(.horizontal, 8).padding(.vertical, 7)
@@ -514,14 +636,19 @@ struct CapturePreviewCard: View {
             TimelineView(.periodic(from: since, by: 1)) { context in
                 Text(CaptureCountdown.clock(context.date.timeIntervalSince(since))).font(font(12)).foregroundStyle(look.fg).monospacedDigit()
             }
-            plain("opad-capture-stop", "Stop recording", action: { wm.run(CaptureMode.hostRecordAction) }) {
+            if wm.screenRecorder.recordingMicActive {
+                NerdIcon(BarGlyph.mic, size: 11)
+                    .foregroundStyle(look.hi)
+                    .accessibilityLabel("Microphone active")
+            }
+            plain("opad-capture-stop", "Stop recording", action: { wm.stopActiveRecording() }) {
                 HStack(spacing: 6) {
                     Rectangle().fill(look.fg).frame(width: 7, height: 7)
                     Text("Stop").font(font(12)).foregroundStyle(look.fg)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(look.fg.opacity(0.04))
-                .overlay { Rectangle().strokeBorder(look.fg.opacity(0.4), lineWidth: 1) }
+                .background(look.normal)
+                .overlay { Rectangle().strokeBorder(look.edge, lineWidth: 1) }
             }
             .padding(.leading, 6)
         }

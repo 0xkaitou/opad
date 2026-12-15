@@ -317,7 +317,7 @@ enum ZipListing {
 
 /// Folio's keys inside the Files tile, independent of UIKit: the tile maps a key press to one of these.
 enum FilesCommand: Equatable, Sendable {
-    case moveUp, moveDown, moveLeft, moveRight, open, openMenu
+    case moveUp, moveDown, moveLeft, moveRight, extendUp, extendDown, selectAll, open, openMenu
     case goUp, back, forward
     case pathBar, search, escape
     case copy, cut, paste, rename, trash, newFolder, pin
@@ -337,8 +337,8 @@ struct FilesKey: Equatable, Sendable {
         let m = modifiers
         let cmdOrCtrl = m == .command || m == .control
         switch key {
-        case .up: return m.isEmpty ? .moveUp : nil
-        case .down: return m.isEmpty ? .moveDown : nil
+        case .up: return m.isEmpty ? .moveUp : (m == .shift ? .extendUp : nil)
+        case .down: return m.isEmpty ? .moveDown : (m == .shift ? .extendDown : nil)
         case .left: return m == .option ? .back : (m.isEmpty ? .moveLeft : (m == .command ? .back : nil))
         case .right: return m == .option ? .forward : (m.isEmpty ? .moveRight : (m == .command ? .forward : nil))
         case .enter: return m.isEmpty ? .open : (m == .option ? .openMenu : nil)
@@ -361,6 +361,7 @@ struct FilesKey: Equatable, Sendable {
             guard cmdOrCtrl else { return nil }
             switch lower {
             case "1", "2", "3": return FilesViewMode(number: Int(String(lower))!).map { .view($0) }
+            case "a": return m == .command ? .selectAll : nil
             case "l": return .pathBar
             case "c": return m == .command ? .copy : nil
             case "x": return m == .command ? .cut : nil

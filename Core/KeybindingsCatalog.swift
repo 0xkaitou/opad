@@ -147,6 +147,8 @@ enum KeybindingsCatalog {
                 leader: leader
             ),
             entry(forAction: "capture-record", title: "Record Screen (Start / Stop)", overrideShortcut: "⌘ ⇧ 5 / \(optRecordHint)", category: .captureDelight, keywords: "screen record video mp4 capture cmd shift 5 opt shift r", leader: leader),
+            entry(forAction: "capture-review", title: "AI Note (MogCap)", category: .captureDelight, keywords: "mogcap ai note review annotate pin draw screenshot video png", leader: leader),
+            entry(forAction: "capture-region", title: "Capture Region", category: .captureDelight, keywords: "mogcap region crop screenshot drag area png", leader: leader),
             entry(forAction: "capture-pencil", title: "Capture to Pencil (annotate)", category: .captureDelight, keywords: "screenshot pencil annotate sketch markup png", leader: leader),
             entry(forAction: "capture-modes", title: "Capture modes", overrideShortcut: BindingKey.all.first { $0.action == "capture-annotate" }.map { "Hold " + $0.hint(leader: leader) },
                   category: .captureDelight, keywords: "screenshot capture window full scroll record mode picker", leader: leader),
@@ -237,7 +239,7 @@ enum KeybindingsCatalog {
         if action == "Settings / Hosts" || action.hasPrefix("terminal-") {
             return .terminalSSH
         }
-        if ["capture-annotate", "capture-long", "capture-pencil", "capture-modes", "capture-host-display", "capture-host-window", "capture-host-scroll", "capture-host-record", "cycle-wallpaper", "Clipboard", "toggle-dnd", "clipboard-push", "clipboard-pull", "open-share",
+        if ["capture-annotate", "capture-long", "capture-review", "capture-region", "capture-pencil", "capture-modes", "capture-host-display", "capture-host-window", "capture-host-scroll", "capture-host-record", "cycle-wallpaper", "Clipboard", "toggle-dnd", "clipboard-push", "clipboard-pull", "open-share",
             "replay-notifications", "voice-dictation"].contains(action) {
             return .captureDelight
         }
@@ -265,7 +267,7 @@ enum KeybindingsCatalog {
         )
     }
 
-    private static func humanTitle(for action: String) -> String {
+    static func humanTitle(for action: String) -> String {
         switch action {
         case "terminal": return "New terminal"
         case "web": return "Open browser"
@@ -298,6 +300,8 @@ enum KeybindingsCatalog {
         case "capture-annotate": return "Capture"
         case "capture-long": return "Long Screenshot (Scroll)"
         case "capture-record": return "Record Screen"
+        case "capture-review": return "AI Note (MogCap)"
+        case "capture-region": return "Capture Region"
         case "capture-pencil": return "Capture to Pencil"
         case "capture-modes": return "Capture modes"
         case "capture-host-display": return "Capture host screen"

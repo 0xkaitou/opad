@@ -82,6 +82,8 @@ struct BindingKey {
             .init(code:.keyboardC,input:"c",action:"capture-annotate",flags:[.alternate,.shift]),
             .init(code:.keyboardR,input:"r",action:"capture-record",flags:[.alternate,.shift]),
             .init(code:.keyboardA,input:"a",action:"capture-pencil",flags:[.alternate,.shift]),
+            .init(code:.keyboardE,input:"e",action:"capture-review",flags:[.alternate,.shift]),
+            .init(code:.keyboardG,input:"g",action:"capture-region",flags:[.alternate,.shift]),
             .init(code:.keyboardD,input:"d",action:"toggle-dnd",flags:[.alternate,.shift]),
             .init(code:.keyboardN,input:"n",action:"replay-notifications",flags:[.alternate,.shift]),
             .init(code:.keyboardX,input:"x",action:"voice-dictation",flags:[.alternate,.shift])

@@ -932,6 +932,8 @@ struct GuiAppLauncherPanel: View {
                     }
                 }
                 .frame(height: CGFloat(min(8, max(1, rows.count)) * 32))
+                .scrollClipDisabled(false)
+                .clipped()
                 .onChange(of: selected) { _, _ in
                     if rows.indices.contains(selected) {
                         scroll.scrollTo(rows[selected].id)

@@ -36,6 +36,9 @@ import UIKit
             ControlSettingKey.hostStats.rawValue: wm.widgets.telemetryEnabled,
             ControlSettingKey.agentsPill.rawValue: wm.agentUsage.enabled,
             ControlSettingKey.doNotDisturb.rawValue: wm.notifications.doNotDisturb,
+            ControlSettingKey.mogCapStyle.rawValue: wm.mogCap.style.rawValue,
+            ControlSettingKey.mogCapPalette.rawValue: wm.mogCap.mogNetPalette.rawValue,
+            ControlSettingKey.dockBottomClearance.rawValue: DockModel.bottomClearance(wm.config.dock).rawValue,
 
             // Keyboard & Terminal
             ControlSettingKey.superKey.rawValue: wm.leader.rawValue,
@@ -57,10 +60,11 @@ import UIKit
             ControlSettingKey.popupAllowlist.rawValue: ShieldsSettings.popupAllowlist(defaults),
             ControlSettingKey.searchEngine.rawValue: URLInputParser.engine(defaults).rawValue,
 
-            // Lock (safe toggles only — never exposes PIN state or hash)
+            // Lock (safe toggles only — never exposes secret hash/salt)
             ControlSettingKey.lockIdleSeconds.rawValue: max(0, (wm.config.lock?.afterMinutes ?? 0) * 60),
             ControlSettingKey.lockBiometric.rawValue: wm.config.lock?.biometric ?? true,
             ControlSettingKey.lockOnScreensaverWake.rawValue: wm.config.lock?.lockOnScreensaverWake ?? false,
+            ControlSettingKey.lockOnReopen.rawValue: (wm.config.lock?.lockOnReopen ?? .never).rawValue,
 
             // GameStream (120Hz)
             ControlSettingKey.gameStreamBitrateMbps.rawValue: GameStreamBitrate.stored(in: defaults),
@@ -139,6 +143,21 @@ import UIKit
                 if wm.notifications.doNotDisturb != enabled {
                     _ = wm.notifications.toggleDND()
                 }
+            case (.mogCapStyle, .string(let raw)):
+                if let style = MogCapStyle.parse(raw) {
+                    wm.mogCap.setStyle(style)
+                }
+            case (.mogCapPalette, .string(let raw)):
+                if let pal = MogCapMogNetPalette.parse(raw) {
+                    wm.mogCap.setMogNetPalette(pal)
+                }
+            case (.dockBottomClearance, .string(let raw)):
+                if let clearance = DockBottomClearance(rawValue: raw) {
+                    var dock = wm.config.dock ?? DockConfig()
+                    dock.bottomClearance = clearance.rawValue
+                    wm.config.dock = dock
+                    needsConfigSave = true
+                }
 
             // Keyboard & Terminal
             case (.superKey, .string(let raw)):
@@ -208,6 +227,13 @@ import UIKit
                 lock.lockOnScreensaverWake = enabled
                 wm.config.lock = lock
                 needsConfigSave = true
+            case (.lockOnReopen, .string(let raw)):
+                if let policy = LockReopenPolicy(rawValue: raw) {
+                    var lock = wm.config.lock ?? LockConfig()
+                    lock.lockOnReopen = policy
+                    wm.config.lock = lock
+                    needsConfigSave = true
+                }
 
             // GameStream (120Hz)
             case (.gameStreamBitrateMbps, .int(let mbps)):
@@ -298,12 +324,36 @@ import UIKit
             wm.run("escape")
         case .wake:
             wm.screensaver.wake()
+        case .lock:
+            wm.run("lock")
+        case .setupLock:
+            wm.run("setup-lock")
         case .startScreensaver:
             wm.run("start-screensaver")
         case .cycleWallpaper:
             wm.run("cycle-wallpaper")
         case .captureRecord:
             wm.run(ScreenRecorderPolicy.actionName)
+        case .captureWindow:
+            wm.run("capture-window")
+        case .captureWorkspace:
+            wm.run("capture-workspace")
+        case .captureRegion:
+            wm.run("capture-region")
+        case .captureLong:
+            wm.run("capture-long")
+        case .captureReview:
+            wm.run("capture-review")
+        case .captureQuick:
+            wm.run("capture-quick")
+        case .captureHotkey:
+            wm.run("capture-hotkey")
+        case .mogCapStyleOmarchy:
+            wm.run("mogcap-style-omarchy")
+        case .mogCapStyleMogNet:
+            wm.run("mogcap-style-mognet")
+        case .mogCapStyleToggle:
+            wm.run("mogcap-style-toggle")
         case .toggleDND:
             wm.run("toggle-dnd")
         case .toggleStayAwake:
@@ -331,6 +381,8 @@ import UIKit
             wm.preview = nil; wm.panel = LocalLinuxCompanion.panelName
         case .panelSetup:
             wm.openSetupTUI()
+        case .panelLockSetup:
+            wm.run("setup-lock")
         case .panelNone:
             wm.dismiss()
 
@@ -734,6 +786,14 @@ import UIKit
             "screensaverActive": wm.screensaver.isActive,
             "screensaverIdleSeconds": screensaverIdle,
             "locked": wm.lock.isLocked,
+            "lockCredentialKind": wm.lock.activeCredentialKind.rawValue,
+            "lockOnReopen": (wm.config.lock?.lockOnReopen ?? .never).rawValue,
+            "guidedAccessEnabled": wm.guidedAccessEnabled,
+            "dockEdgeFlush": wm.dockEdgeFlush,
+            "dockBottomClearance": DockModel.bottomClearance(wm.config.dock).rawValue,
+            "lockBiometricAvailable": LockController.biometryAvailableOnly,
+            "lockBiometryDiagnostic": LockController.biometryDiagnostic,
+            "lockLastBiometricError": wm.lock.lastBiometricError ?? NSNull(),
             "fullscreen": wm.desk.current.isFullscreen,
             "tileCount": wm.desk.current.root?.tiles.count ?? 0
         ]

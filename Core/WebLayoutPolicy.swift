@@ -668,7 +668,7 @@ enum CloudGamingPWAShim {
 
     static func matches(host: String?, path: String?) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return false }
-        if host == "play.geforcenow.com" {
+        if host == "play.geforcenow.com" || host == "play.xbox.com" || host.hasSuffix(".play.xbox.com") {
             return true
         }
         if host == "xbox.com" || host == "www.xbox.com" {
@@ -691,13 +691,22 @@ enum CloudGamingPWAShim {
             var p = (location.pathname || '').toLowerCase();
             var isGFN = (h === 'play.geforcenow.com');
             var segs = p.split('/').filter(Boolean);
-            var isXboxPlay = (h === 'xbox.com' || h === 'www.xbox.com') && (segs[0] === 'play' || segs[1] === 'play');
+            var isXboxPlay = (h === 'play.xbox.com' || h.endsWith('.play.xbox.com')) ||
+              ((h === 'xbox.com' || h === 'www.xbox.com') && (segs[0] === 'play' || segs[1] === 'play'));
             if (!isGFN && !isXboxPlay) return;
             try {
               Object.defineProperty(navigator, 'standalone', {
                 get: function() { return true; },
                 configurable: true
               });
+            } catch (_) {}
+            try {
+              if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+                Object.defineProperty(Navigator.prototype, 'standalone', {
+                  get: function() { return true; },
+                  configurable: true
+                });
+              }
             } catch (_) {}
             var origMatchMedia = window.matchMedia ? window.matchMedia.bind(window) : null;
             if (origMatchMedia) {

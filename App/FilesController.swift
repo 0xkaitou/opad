@@ -13,6 +13,8 @@ struct FilesPaneState {
     var listing: [String: [FileItem]] = [:]
     var tree = FileTree()
     var selection: String?
+    /// Multi-file selection paths (always includes `selection` when non-nil during normal interaction).
+    var selectedPaths: Set<String> = []
     /// `/` search results under the current folder, nil when not searching.
     var results: [FileItem]?
     var loading = false
@@ -29,6 +31,17 @@ struct FilesPaneState {
         return mode == .list ? tree.rows(items, children: listing).map(\.item) : items
     }
     var selected: FileItem? { selection.flatMap { s in rows.first { $0.path == s } } }
+
+    func isSelected(_ path: String) -> Bool {
+        selection == path || selectedPaths.contains(path)
+    }
+
+    var selectedItems: [FileItem] {
+        var set = selectedPaths
+        if let selection { set.insert(selection) }
+        guard !set.isEmpty else { return [] }
+        return rows.filter { set.contains($0.path) }
+    }
 }
 
 /// The right-click / long-press / Alt+Enter actions.
@@ -81,6 +94,12 @@ struct FilesSidebarEntry: Identifiable, Equatable {
     var id: String { section + "/" + title + "/" + String(describing: target) }
 }
 
+/// State for an open Omarchy context menu on a sidebar entry (Pinned folder or Trash).
+struct FilesSidebarContextMenu: Equatable {
+    let entry: FilesSidebarEntry
+    let windowPoint: CGPoint
+}
+
 @MainActor final class FilesController: ObservableObject {
     /// Each Files tile's controller while its view lives, by tile id (read by the control API).
     static let live = NSMapTable<NSUUID, FilesController>.strongToWeakObjects()
@@ -89,6 +108,9 @@ struct FilesSidebarEntry: Identifiable, Equatable {
 
     enum Focus: Equatable { case sidebar, pane(Int) }
     enum Field: Equatable { case path, search, rename(String) }
+
+    /// Pure Omarchy anchored Share popover controller (Option A — zero Apple sheets).
+    let shareController = OmarchyShareController()
 
     @Published var panes: [FilesPaneState]
     @Published var active = 0
@@ -99,7 +121,10 @@ struct FilesSidebarEntry: Identifiable, Equatable {
     /// Bumped to put the keyboard in the open field.
     @Published var fieldFocus = 0
     @Published var menu: FileItem?
+    @Published var menuPane = 0
+    @Published var menuWindowPoint: CGPoint?
     @Published var menuIndex = 0
+    @Published var sidebarMenu: FilesSidebarContextMenu?
     @Published var preview: FilePreviewState?
     @Published var shortcuts = false
     @Published var confirmMessage: String?
@@ -358,6 +383,7 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         cancelSearch(i)
         panes[i].nav.go(place)
         panes[i].selection = select
+        panes[i].selectedPaths = select.map { [$0] } ?? []
         if panes[i].location.map({ !$0.isRemote }) == true || place.location == nil { panes[i].tree = FileTree() }
         reload(i, select: select)
     }
@@ -458,13 +484,71 @@ struct FilesSidebarEntry: Identifiable, Equatable {
 
     // MARK: Selection and opening
 
-    func select(_ i: Int, _ path: String?) { guard panes.indices.contains(i) else { return }; active = i; focus = .pane(i); panes[i].selection = path }
+    func select(_ i: Int, _ path: String?, toggle: Bool = false, range: Bool = false) {
+        guard panes.indices.contains(i) else { return }
+        active = i
+        focus = .pane(i)
+        guard let path else {
+            panes[i].selection = nil
+            panes[i].selectedPaths = []
+            return
+        }
+        if toggle {
+            var set = panes[i].selectedPaths
+            if let existing = panes[i].selection { set.insert(existing) }
+            if set.contains(path) {
+                set.remove(path)
+                panes[i].selectedPaths = set
+                panes[i].selection = panes[i].rows.first(where: { set.contains($0.path) })?.path
+            } else {
+                set.insert(path)
+                panes[i].selectedPaths = set
+                panes[i].selection = path
+            }
+            return
+        }
+        if range, let anchorPath = panes[i].selection {
+            let rows = panes[i].rows
+            if let from = rows.firstIndex(where: { $0.path == anchorPath }),
+               let to = rows.firstIndex(where: { $0.path == path }) {
+                let lo = min(from, to), hi = max(from, to)
+                panes[i].selectedPaths = Set(rows[lo...hi].map(\.path))
+                panes[i].selection = path
+                return
+            }
+        }
+        panes[i].selection = path
+        panes[i].selectedPaths = [path]
+    }
+
+    func selectAll() {
+        let i = active
+        guard panes.indices.contains(i) else { return }
+        let rows = panes[i].rows
+        panes[i].selectedPaths = Set(rows.map(\.path))
+        if panes[i].selection == nil { panes[i].selection = rows.first?.path }
+    }
+
+    func extendSelection(_ delta: Int) {
+        let i = active
+        let rows = panes[i].rows
+        let index = panes[i].selection.flatMap { s in rows.firstIndex { $0.path == s } }
+        guard let next = FileSelection.step(index, count: rows.count, by: delta) else { return }
+        var set = panes[i].selectedPaths
+        if let current = panes[i].selection { set.insert(current) }
+        set.insert(rows[next].path)
+        panes[i].selectedPaths = set
+        panes[i].selection = rows[next].path
+    }
 
     func move(_ delta: Int) {
         let i = active
         let rows = panes[i].rows
         let index = panes[i].selection.flatMap { s in rows.firstIndex { $0.path == s } }
-        if let next = FileSelection.step(index, count: rows.count, by: delta) { panes[i].selection = rows[next].path }
+        if let next = FileSelection.step(index, count: rows.count, by: delta) {
+            panes[i].selection = rows[next].path
+            panes[i].selectedPaths = [rows[next].path]
+        }
         if preview != nil, let item = panes[i].selected { showPreview(item) }
     }
 
@@ -651,8 +735,9 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         if place == .trash { return [.restore, .share, .delete] }
         if PhotosVirtualPath.isPhotos(panes[i].location) {
             var out: [FileAction] = [!item.isDirectory && ViewerMedia.opensInViewer(item.name) ? .openInWindow : .open]
+            if !item.isDirectory, !hosts.isEmpty { out.append(.sendToDevice) }
             if item.isDirectory { out.append(.pin) }
-            out.append(.share)
+            if !item.isDirectory { out.append(.share) }
             return out
         }
         // Return on an image, video, audio file or PDF opens it in a Viewer window: the menu names it so.
@@ -692,12 +777,28 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         }
     }
 
-    func perform(_ action: FileAction, on item: FileItem, in i: Int) {
+    func menuItems(for item: FileItem, in i: Int) -> [FileItem] {
+        guard panes.indices.contains(i) else { return [item] }
+        if panes[i].isSelected(item.path) {
+            let multi = panes[i].selectedItems
+            if multi.count > 1 { return multi }
+        }
+        return [item]
+    }
+
+    func perform(_ action: FileAction, on item: FileItem, in i: Int, sourcePoint: CGPoint? = nil) {
         guard panes.indices.contains(i) else { return }
+        let anchor = sourcePoint ?? menuWindowPoint
+        let targets = menuItems(for: item, in: i)
         menu = nil
+        menuWindowPoint = nil
+        sidebarMenu = nil
         keyToken += 1
         active = i
-        panes[i].selection = item.path
+        if targets.count == 1, panes[i].rows.contains(where: { $0.path == item.path }) {
+            panes[i].selection = item.path
+            panes[i].selectedPaths = [item.path]
+        }
         switch action {
         case .open: open(item, in: i)
         case .openInWindow: openInWindow(item, in: i)
@@ -711,7 +812,7 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         case .rename: startRename(item)
         case .duplicate: duplicate(item, in: i)
         case .pin: togglePin(item, in: i)
-        case .share: share(item, in: i)
+        case .share: share(targets, in: i, sourcePoint: anchor)
         case .delete: delete(item, in: i)
         case .restore: restore(item, in: i)
         }
@@ -719,8 +820,52 @@ struct FilesSidebarEntry: Identifiable, Equatable {
 
     func openMenu() {
         guard let item = panes[active].selected else { return }
+        openMenu(for: item, in: active, windowPoint: nil)
+    }
+
+    func openMenu(for item: FileItem, in pane: Int, windowPoint: CGPoint?) {
+        guard panes.indices.contains(pane) else { return }
+        sidebarMenu = nil
+        shareController.dismiss()
+        active = pane
+        focus = .pane(pane)
+        if panes[pane].rows.contains(where: { $0.path == item.path }) {
+            if !panes[pane].selectedPaths.contains(item.path) {
+                panes[pane].selection = item.path
+                panes[pane].selectedPaths = [item.path]
+            } else {
+                panes[pane].selection = item.path
+            }
+        }
         menu = item
+        menuPane = pane
+        menuWindowPoint = windowPoint
         menuIndex = 0
+    }
+
+    func sidebarHasMenu(_ entry: FilesSidebarEntry) -> Bool {
+        if case .place(.folder) = entry.target, entry.section == "Pinned" { return true }
+        if case .place(.trash) = entry.target { return true }
+        return false
+    }
+
+    func openSidebarMenu(for entry: FilesSidebarEntry, windowPoint: CGPoint) {
+        guard sidebarHasMenu(entry) else { return }
+        menu = nil
+        menuWindowPoint = nil
+        sidebarMenu = FilesSidebarContextMenu(entry: entry, windowPoint: windowPoint)
+    }
+
+    func dismissMenus() {
+        menu = nil
+        menuWindowPoint = nil
+        sidebarMenu = nil
+        keyToken += 1
+    }
+
+    func canShare(_ item: FileItem?, in pane: Int) -> Bool {
+        guard let item, panes.indices.contains(pane) else { return false }
+        return actions(for: item, in: pane).contains(.share)
     }
 
     func startRename(_ item: FileItem) {
@@ -851,10 +996,15 @@ struct FilesSidebarEntry: Identifiable, Equatable {
 
     func copy(cut: Bool) {
         let i = active
-        guard let item = panes[i].selected else { return }
+        let targets = panes[i].selectedItems
+        guard !targets.isEmpty else { return }
         guard panes[i].nav.current != .trash || !cut else { status = "Restore it first"; return }
-        clipboard = FilesClipboard(items: [item], source: panes[i].location ?? documentsLocation, cut: cut)
-        status = (cut ? "Cut “" : "Copied “") + item.name + "”"
+        clipboard = FilesClipboard(items: targets, source: panes[i].location ?? documentsLocation, cut: cut)
+        if targets.count == 1 {
+            status = (cut ? "Cut “" : "Copied “") + targets[0].name + "”"
+        } else {
+            status = (cut ? "Cut " : "Copied ") + "\(targets.count) items"
+        }
     }
 
     func paste() {
@@ -921,25 +1071,68 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         }
     }
 
-    func share(_ item: FileItem, in i: Int) {
-        let loc = panes[i].location
-        Task {
-            do {
-                let exported = try await backend(loc).exportItem(item.path)
-                Self.presentShare(exported.url)
-            } catch { status = Self.message(error) }
-        }
+    func share(_ item: FileItem, in i: Int, sourcePoint: CGPoint? = nil) {
+        share([item], in: i, sourcePoint: sourcePoint)
     }
 
-    static func presentShare(_ url: URL) {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        guard var top = scene?.keyWindow?.rootViewController else { return }
-        while let next = top.presentedViewController { top = next }
-        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        sheet.popoverPresentationController?.sourceView = top.view
-        sheet.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
-        sheet.popoverPresentationController?.permittedArrowDirections = []
-        top.present(sheet, animated: true)
+    /// Opens OPad's pure Omarchy anchored Share popover for 1 or N selected items (zero Apple sheets).
+    func share(_ items: [FileItem], in i: Int, sourcePoint: CGPoint? = nil) {
+        guard panes.indices.contains(i) else { return }
+        let shareable = items.filter { canShare($0, in: i) }
+        guard !shareable.isEmpty else { return }
+        let loc = panes[i].location
+        let sourceBackend = backend(loc)
+        let payloads: [ShareSourceItem] = shareable.map { item in
+            ShareSourceItem(
+                id: item.path,
+                name: item.name,
+                path: item.path,
+                isDirectory: item.isDirectory,
+                size: item.size,
+                isImage: !item.isDirectory && FilePreviewKind.of(item.name) == .image,
+                export: { try await sourceBackend.exportItem(item.path) }
+            )
+        }
+        shareController.onCopyToFilesClipboard = { [weak self] in
+            guard let self else { return }
+            self.clipboard = FilesClipboard(items: shareable, source: loc ?? self.documentsLocation, cut: false)
+        }
+        shareController.onSavedToShared = { [weak self] in
+            guard let self else { return }
+            for idx in self.panes.indices where self.panes[idx].location?.isRemote == false {
+                self.reload(idx)
+            }
+        }
+        shareController.onSendViaSFTP = { [weak self] hostID, _ in
+            guard let self else { throw FilesError.unsupported("Files controller closed") }
+            return try await self.sendItemsOverSFTP(shareable, from: i, hostID: hostID)
+        }
+        shareController.open(items: payloads, anchorWindowPoint: sourcePoint, wm: wm)
+    }
+
+    private func sendItemsOverSFTP(_ items: [FileItem], from i: Int, hostID: String) async throws -> String {
+        guard panes.indices.contains(i),
+              let sourceLoc = panes[i].location,
+              let remote = backend(FileLocation(host: hostID, root: "/")) as? SFTPFilesBackend else {
+            throw FilesError.unsupported("Host is unavailable")
+        }
+        let home = try await remote.connect()
+        let plan = UniversalFilesTransferPlan.remoteUploadDirectory(
+            hostID: hostID,
+            otherPaneLocation: otherPaneLocation(excluding: i),
+            remoteHome: home
+        )
+        var targetDir = plan.directory
+        if plan.createIfMissing {
+            if (try? await remote.list(targetDir, hidden: true)) == nil {
+                if (try? await remote.makeFolder(targetDir)) == nil {
+                    targetDir = home
+                }
+            }
+        }
+        let made = try await FilesTransfer.paste(items, from: backend(sourceLoc), to: remote, into: targetDir, move: false)
+        for idx in panes.indices where panes[idx].location?.host == hostID { reload(idx) }
+        return made.last.map(FilePath.name) ?? (items.first?.name ?? "")
     }
 
     func ask(_ message: String, _ action: @escaping () -> Void) {
@@ -998,15 +1191,31 @@ struct FilesSidebarEntry: Identifiable, Equatable {
             default: return true
             }
         }
+        if shareController.isOpen {
+            if key.key == .escape {
+                if shareController.screen == .main {
+                    shareController.dismiss()
+                    keyToken += 1
+                } else {
+                    shareController.backToMain()
+                }
+            }
+            return true
+        }
         if let item = menu {
-            let list = actions(for: item, in: active)
+            let pane = panes.indices.contains(menuPane) ? menuPane : active
+            let list = actions(for: item, in: pane)
             switch key.key {
             case .up: menuIndex = max(0, menuIndex - 1)
             case .down: menuIndex = min(list.count - 1, menuIndex + 1)
-            case .enter: if list.indices.contains(menuIndex) { perform(list[menuIndex], on: item, in: active) }
-            case .escape: menu = nil; keyToken += 1
+            case .enter: if list.indices.contains(menuIndex) { perform(list[menuIndex], on: item, in: pane) }
+            case .escape: dismissMenus()
             default: break
             }
+            return true
+        }
+        if sidebarMenu != nil {
+            if key.key == .escape { dismissMenus() }
             return true
         }
         if shortcuts {
@@ -1044,6 +1253,9 @@ struct FilesSidebarEntry: Identifiable, Equatable {
         case .moveDown: move(panes[i].mode == .grid ? gridColumns : 1)
         case .moveLeft: moveLeft()
         case .moveRight: moveRight()
+        case .extendUp: extendSelection(panes[i].mode == .grid ? -gridColumns : -1)
+        case .extendDown: extendSelection(panes[i].mode == .grid ? gridColumns : 1)
+        case .selectAll: selectAll()
         case .open: if let item = panes[i].selected { open(item, in: i) }
         case .openMenu: openMenu()
         case .goUp: up(i)

@@ -46,6 +46,14 @@ struct DockConfig: Codable, Equatable {
     var backdrop: Bool?
     /// Launcher ids in dock order. Defaults to `DockModel.defaultPinned`.
     var pinned: [String]?
+    /// Bottom edge clearance: `"auto"` (flush in Guided Access, lifted outside), `"lifted"` (always above Home bar), or `"flush"`.
+    var bottomClearance: String?
+}
+
+enum DockBottomClearance: String, Codable, Equatable, CaseIterable, Sendable {
+    case auto = "auto"
+    case lifted = "lifted"
+    case flush = "flush"
 }
 
 /// Lenient per field: a value of the wrong type (`"autohide": "yes"`, `"position": 2`) is dropped and falls back to its
@@ -59,6 +67,7 @@ extension DockConfig {
         background = try? c.decodeIfPresent(String.self, forKey: .background)
         backdrop = try? c.decodeIfPresent(Bool.self, forKey: .backdrop)
         pinned = (try? c.decodeIfPresent([LenientString].self, forKey: .pinned))?.compactMap(\.value)
+        bottomClearance = try? c.decodeIfPresent(String.self, forKey: .bottomClearance)
     }
 }
 
@@ -205,6 +214,9 @@ enum DockModel {
 
     static func position(_ c: DockConfig?) -> DockPosition { .normalized(c?.position) }
     static func visibility(_ c: DockConfig?) -> DockVisibility { .normalized(c?.visibility, autohide: c?.autohide) }
+    static func bottomClearance(_ c: DockConfig?) -> DockBottomClearance {
+        c?.bottomClearance.flatMap(DockBottomClearance.init(rawValue:)) ?? .auto
+    }
     static func background(_ c: DockConfig?) -> DockBackground { .normalized(c?.background, backdrop: c?.backdrop) }
 
     /// `.desktop` suffix stripped, whitespace trimmed, duplicates dropped, order kept.

@@ -6,13 +6,15 @@ struct StockMenuRow: Identifiable {
     let id: String
     var title: String
     var checked = false
+    var destructive = false
     var submenu: [StockMenuRow]? = nil
     var action: () -> Void = {}
 
-    init(_ title: String, id: String? = nil, checked: Bool = false, submenu: [StockMenuRow]? = nil, action: @escaping () -> Void = {}) {
+    init(_ title: String, id: String? = nil, checked: Bool = false, destructive: Bool = false, submenu: [StockMenuRow]? = nil, action: @escaping () -> Void = {}) {
         self.id = id ?? title
         self.title = title
         self.checked = checked
+        self.destructive = destructive
         self.submenu = submenu
         self.action = action
     }
@@ -28,6 +30,8 @@ struct StockPopupMenu: View {
     /// The space the menu may use, in its own coordinates (origin = the card's top-left). A submenu flips to the left or
     /// slides up to stay inside it. Nil: no limit (opens to the right, level with its row).
     var room: CGRect? = nil
+    /// Optional keyboard-selected row index (highlighted in accent tint, used by keyboard-opened menus).
+    var selectedIndex: Int? = nil
     @State private var hovered: String?
     @State private var open: String?
     @State private var cardSize: CGSize = .zero
@@ -68,16 +72,18 @@ struct StockPopupMenu: View {
 
     private func card(_ list: [StockMenuRow], highlight: String?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(list) { row in
+            ForEach(Array(list.enumerated()), id: \.element.id) { index, row in
+                let isSelected = selectedIndex == index
+                let isHighlighted = hovered == row.id || highlight == row.id
                 HStack(spacing: 12) {
-                    Text(row.title).lineLimit(1).foregroundStyle(Color(theme.fg))
+                    Text(row.title).lineLimit(1).foregroundStyle(Color(row.destructive ? theme.err : theme.fg))
                     Spacer(minLength: 0)
                     if row.checked { Text("✓").foregroundStyle(Color(theme.accent)) }
                     else if row.submenu != nil { Text("›").foregroundStyle(Color(theme.fg)) }
                 }
                 .padding(.horizontal, Self.labelInset)
                 .frame(minWidth: Self.minWidth, maxWidth: .infinity, minHeight: Self.rowHeight, maxHeight: Self.rowHeight, alignment: .leading)
-                .background(hovered == row.id || highlight == row.id ? Color(theme.fg).opacity(Self.hoverAlpha) : .clear)
+                .background(isSelected ? Color(theme.accent).opacity(0.22) : (isHighlighted ? Color(theme.fg).opacity(Self.hoverAlpha) : .clear))
                 .contentShape(Rectangle())
                 .onHover { inside in
                     if inside { hovered = row.id; if row.submenu != nil { open = row.id } }
@@ -118,15 +124,21 @@ struct StockPopupLayer: View {
     var place: ((CGSize) -> CGPoint)? = nil
     /// Where submenus may open, in the host's coordinates (default `stage`); the dock keeps them off its own icons.
     var submenuRoom: CGRect? = nil
+    /// Optional keyboard-selected row index.
+    var selectedIndex: Int? = nil
     @State private var size: CGSize = .zero
 
     var body: some View {
         let origin = place?(size) ?? anchor
         let x = Self.clamp(origin.x, size.width, stage.minX, stage.maxX), y = Self.clamp(origin.y, size.height, stage.minY, stage.maxY)
         ZStack(alignment: .topLeading) {
-            Color.clear.contentShape(Rectangle()).onTapGesture { dismiss() }
+            Color.clear.contentShape(Rectangle())
+                .onTapGesture { dismiss() }
+                .onSecondaryClick { _ in dismiss() }
             // `size` is the parent card only (submenus are overlays), so opening one never moves the card.
-            StockPopupMenu(theme: theme, rows: rows, dismiss: dismiss, room: (submenuRoom ?? stage).offsetBy(dx: -x, dy: -y))
+            StockPopupMenu(theme: theme, rows: rows, dismiss: dismiss,
+                           room: (submenuRoom ?? stage).offsetBy(dx: -x, dy: -y),
+                           selectedIndex: selectedIndex)
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { size = $0 }
                 .offset(x: x - stage.minX, y: y - stage.minY)
                 .opacity(size == .zero ? 0 : 1)
@@ -141,14 +153,50 @@ struct StockPopupLayer: View {
     }
 }
 
-/// Reports a pointer secondary click (location in the view's own coordinates).
+/// Holds a weak UIView reference so SwiftUI gestures (e.g. touch long-press) and tile overlays can convert points
+/// to/from window coordinates without adding a GeometryReader per row.
+@MainActor final class SecondaryClickViewBox {
+    weak var view: UIView?
+
+    var centerInWindow: CGPoint? {
+        guard let view else { return nil }
+        return view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    }
+
+    func localPoint(fromWindow point: CGPoint) -> CGPoint? {
+        guard let view else { return nil }
+        return view.convert(point, from: nil)
+    }
+}
+
+/// Invisible non-interactive anchor placed in a tile's background so the tile can convert window-space click points
+/// into its own local coordinate space (for `StockPopupLayer` anchoring inside scrollable subviews).
+struct TileCoordinateProbe: UIViewRepresentable {
+    let box: SecondaryClickViewBox
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        box.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { box.view = view }
+}
+
+/// Reports a pointer secondary click (location in the view's own coordinates, and optionally in window coordinates).
 /// The overlay view only claims secondary-button pointer events, so taps, drags and hover still reach the content below.
 struct SecondaryClickCatcher: UIViewRepresentable {
     let onSecondaryClick: (CGPoint) -> Void
+    var onSecondaryClickInWindow: ((CGPoint) -> Void)? = nil
+    var viewBox: SecondaryClickViewBox? = nil
 
     func makeUIView(context: Context) -> CatcherView {
         let view = CatcherView()
         view.backgroundColor = .clear
+        viewBox?.view = view
         let click = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.clicked(_:)))
         click.buttonMaskRequired = .secondary
         click.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
@@ -156,13 +204,28 @@ struct SecondaryClickCatcher: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: CatcherView, context: Context) { context.coordinator.handler = onSecondaryClick }
-    func makeCoordinator() -> Coordinator { Coordinator(onSecondaryClick) }
+    func updateUIView(_ view: CatcherView, context: Context) {
+        viewBox?.view = view
+        context.coordinator.handler = onSecondaryClick
+        context.coordinator.windowHandler = onSecondaryClickInWindow
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(onSecondaryClick, windowHandler: onSecondaryClickInWindow) }
 
     final class Coordinator: NSObject {
         var handler: (CGPoint) -> Void
-        init(_ handler: @escaping (CGPoint) -> Void) { self.handler = handler }
-        @objc func clicked(_ recognizer: UITapGestureRecognizer) { handler(recognizer.location(in: recognizer.view)) }
+        var windowHandler: ((CGPoint) -> Void)?
+        init(_ handler: @escaping (CGPoint) -> Void, windowHandler: ((CGPoint) -> Void)? = nil) {
+            self.handler = handler
+            self.windowHandler = windowHandler
+        }
+        @objc func clicked(_ recognizer: UITapGestureRecognizer) {
+            let local = recognizer.location(in: recognizer.view)
+            handler(local)
+            if let windowHandler {
+                let inWindow = recognizer.view.map { $0.convert(local, to: nil) } ?? local
+                windowHandler(inWindow)
+            }
+        }
     }
 
     final class CatcherView: UIView {
@@ -178,5 +241,10 @@ extension View {
     /// per call site so it can be ordered against that view's own tap and drag gestures.
     func onSecondaryClick(_ open: @escaping (CGPoint) -> Void) -> some View {
         overlay { SecondaryClickCatcher(onSecondaryClick: open) }
+    }
+
+    /// Pointer right-click handler reporting window-space coordinates (works cleanly inside ScrollViews and Miller columns).
+    func onSecondaryClickInWindow(viewBox: SecondaryClickViewBox? = nil, _ open: @escaping (CGPoint) -> Void) -> some View {
+        overlay { SecondaryClickCatcher(onSecondaryClick: { _ in }, onSecondaryClickInWindow: open, viewBox: viewBox) }
     }
 }

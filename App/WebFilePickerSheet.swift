@@ -292,6 +292,8 @@ struct WebFilePickerModal: View {
             .padding(.vertical, 6)
         }
         .frame(width: 176)
+        .scrollClipDisabled(false)
+        .clipped()
         .background(Color(theme.bg).opacity(0.6))
     }
 
@@ -354,6 +356,8 @@ struct WebFilePickerModal: View {
                     }
                     .padding(10)
                 }
+                .scrollClipDisabled(false)
+                .clipped()
             } else {
                 ScrollView {
                     LazyVStack(spacing: 2) {
@@ -383,6 +387,8 @@ struct WebFilePickerModal: View {
                     }
                     .padding(6)
                 }
+                .scrollClipDisabled(false)
+                .clipped()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

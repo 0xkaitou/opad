@@ -108,6 +108,8 @@ final class ControlUseTests: XCTestCase {
             "hostStats": false,
             "agentsPill": true,
             "doNotDisturb": true,
+            "mogCapStyle": "mognet",
+            "mogCapPalette": "ivalice",
             "superKey": "rightOption",
             "graveAsEscape": true,
             "dictationHotkey": "controlTap",
@@ -127,6 +129,8 @@ final class ControlUseTests: XCTestCase {
             "lockIdleSeconds": 300,
             "lockBiometric": false,
             "lockOnScreensaverWake": true,
+            "lockOnReopen": "immediate",
+            "dockBottomClearance": "lifted",
             "gameStreamBitrateMbps": 80,
             "gameStreamResolution": "1600p",
             "onDeviceLinuxKeepAlive": true,
@@ -140,6 +144,8 @@ final class ControlUseTests: XCTestCase {
         XCTAssertEqual(patch.values[.terminalFontSize], .int(TerminalZoom.maxSize))
         XCTAssertEqual(patch.values[.gameStreamBitrateMbps], .int(80))
         XCTAssertEqual(patch.values[.gameStreamResolution], .string("1600p"))
+        XCTAssertEqual(patch.values[.mogCapStyle], .string("mognet"))
+        XCTAssertEqual(patch.values[.mogCapPalette], .string("ivalice"))
         XCTAssertEqual(patch.values[.popupAllowlist], .stringArray(["instagram.com", "reddit.com"]))
 
         // Lower font clamp
@@ -160,6 +166,8 @@ final class ControlUseTests: XCTestCase {
             (#"{"screensaverIdleSeconds":-10}"#, "screensaverIdleSeconds"),
             (#"{"wallpaperIndex":-1}"#, "wallpaperIndex"),
             (#"{"lockIdleSeconds":-5}"#, "lockIdleSeconds"),
+            (#"{"lockOnReopen":"bogus"}"#, "lockOnReopen"),
+            (#"{"dockBottomClearance":"bogus"}"#, "dockBottomClearance"),
             (#"{"terminalFontSize":13.5}"#, "terminalFontSize"),
             (#"{"theme":"   "}"#, "theme"),
             (#"{"superKey":"meta"}"#, "superKey"),
@@ -169,6 +177,8 @@ final class ControlUseTests: XCTestCase {
             (#"{"searchEngine":"bing"}"#, "searchEngine"),
             (#"{"gameStreamBitrateMbps":40}"#, "gameStreamBitrateMbps"),
             (#"{"gameStreamResolution":"4k"}"#, "gameStreamResolution"),
+            (#"{"mogCapStyle":"neon"}"#, "mogCapStyle"),
+            (#"{"mogCapPalette":"rainbow"}"#, "mogCapPalette"),
         ]
         for (raw, badKey) in invalidBodies {
             let res = await router.handle(req("POST", "/v1/settings", body: raw), drive: echoDrive, execute: okCmd)
@@ -186,6 +196,8 @@ final class ControlUseTests: XCTestCase {
             XCTAssertEqual(ControlAction.parse(.action, query: "", body: body), .success(.shellAction(action)))
         }
         XCTAssertFalse(ControlShellAction.startScreensaver.countsAsActivity)
+        XCTAssertFalse(ControlShellAction.lock.countsAsActivity)
+        XCTAssertTrue(ControlShellAction.setupLock.countsAsActivity)
         XCTAssertTrue(ControlShellAction.wake.countsAsActivity)
 
         for bad in ["", "lock", "unlock", "panel:Secret", "rm -rf /"] {

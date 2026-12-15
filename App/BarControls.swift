@@ -151,7 +151,7 @@ struct BarSecondaryClick: UIGestureRecognizerRepresentable {
         } else {
             tap.buttonMaskRequired = .secondary
         }
-        tap.cancelsTouchesInView = false
+        tap.cancelsTouchesInView = true
         tap.delaysTouchesBegan = false
         tap.delaysTouchesEnded = false
         tap.delegate = context.coordinator
@@ -194,8 +194,10 @@ struct BarScrollWheel: UIGestureRecognizerRepresentable {
 }
 
 extension View {
+    /// Captures pointer right-click (via `SecondaryClickCatcher` hit-testing so the underlying primary button/tap
+    /// never sees secondary-button clicks) as well as a two-finger direct touch tap on touchscreen iPads.
     func barSecondaryClick(_ action: @escaping () -> Void) -> some View {
-        gesture(BarSecondaryClick(action: action))
+        onSecondaryClick { _ in action() }
             .gesture(BarSecondaryClick(twoFingerTap: true, action: action))
     }
 }

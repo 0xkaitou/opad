@@ -79,7 +79,7 @@ INT_SETTINGS = {
     "lockIdleSeconds", "gameStreamBitrateMbps", "onDeviceLinuxRamMB",
 }
 STR_SETTINGS = {
-    "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution",
+    "theme", "superKey", "dictationHotkey", "searchEngine", "gameStreamResolution", "mogCapStyle", "mogCapPalette", "lockOnReopen", "dockBottomClearance",
 }
 LIST_SETTINGS = {
     "popupAllowlist",

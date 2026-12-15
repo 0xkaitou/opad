@@ -81,10 +81,13 @@ struct KeybindingsSheet: View {
                         settledHeight = KeybindingsSheetLayout.settled(settledHeight, content: $0)
                     }
                 }
+                .scrollClipDisabled(false)
+                .clipped()
             }
             // R24b n-N9: the card used to re-centre as results shrank, sliding the search box from y170 to y575.
             .frame(height: KeybindingsSheetLayout.height(settled: settledHeight, content: contentHeight,
                                                          cap: max(430, UIScreen.main.bounds.height * 0.6)))
+            .clipped()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("keybindings-sheet")

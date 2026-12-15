@@ -57,6 +57,7 @@ enum BarGlyphMetrics {
         0xF0379: Ink(xMin: 0, xMax: 918, yMin: -56, yMax: 776),
         0xF03D8: Ink(xMin: 0, xMax: 750, yMin: -15, yMax: 735),
         0xF0403: Ink(xMin: 50, xMax: 550, yMin: -56, yMax: 776),
+        0xF0414: Ink(xMin: 1, xMax: 835, yMin: 38, yMax: 682),
         0xF0415: Ink(xMin: 9, xMax: 591, yMin: 69, yMax: 651),
         0xF044A: Ink(xMin: 9, xMax: 591, yMin: 69, yMax: 651),
         0xF0450: Ink(xMin: 0, xMax: 668, yMin: 26, yMax: 694),

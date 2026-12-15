@@ -119,6 +119,8 @@ struct ClipboardModalView: View {
                 Text(" ").frame(maxWidth: .infinity)
             }
         }
+        .scrollClipDisabled(false)
+        .clipped()
     }
 
     private var listColumn: some View {
@@ -226,6 +228,8 @@ struct ClipboardModalView: View {
                         }
                     }
                     .frame(maxHeight: .infinity)
+                    .scrollClipDisabled(false)
+                    .clipped()
                     .onChange(of: selected) {
                         if entries.indices.contains(selected) {
                             scroll.scrollTo(entries[selected].id.uuidString)

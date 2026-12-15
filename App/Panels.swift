@@ -19,11 +19,14 @@ struct ShellPanel: View {
         ("New notes","⌥ ⇧ W","notes"),("Files","⌥ ⇧ F","files"),("Private browser","⌥ ⌃ ⇧ B","browser-private"),("Calculator","⌥ ⇧ Q","calculator"),("Apps › Linux GUI app…","⌥ G","gui-app"),("Omarchy Menu","⌥ Space","Omarchy Menu"),
         ("Switch theme","⌥ ⌃ T","Themes"),(Wireless.panelTitle,"⌥ ⌃ N","Wi-Fi"),("Settings / Hosts","⌥ ,","Settings / Hosts"),
         ("Toggle monocle","⌥ ⌃ F","monocle"),("True fullscreen","⌥ F","fullscreen"),("Toggle split","⌥ J","togglesplit"),
-        ("Cycle layout: tiling / floating / scrolling","⌥ L","layout"),("Float / tuck window","⌥ T","popout-toggle"),("Pin pop-out window","⌥ O","popout-pin"),("Lock Screen","⌥ ⌃ L","lock"),("Minimize window","⌥ M","minimize"),("Restore minimized window","⌥ ⇧ M","unminimize"),
+        ("Cycle layout: tiling / floating / scrolling","⌥ L","layout"),("Float / tuck window","⌥ T","popout-toggle"),("Pin pop-out window","⌥ O","popout-pin"),("Lock Screen","⌥ ⌃ L","lock"),("Set up Lock Screen / Password","","setup-lock"),("Minimize window","⌥ M","minimize"),("Restore minimized window","⌥ ⇧ M","unminimize"),
         ("Close tile","⌥ W","close"),("Toggle headers","⌥ U","minimal"),
         ("Toggle scratchpad","⌥ S","scratchpad"),("Move to or from scratchpad","⌥ ⇧ S","move-scratchpad"),
         ("Keybindings","⌥ K","Keybindings"),("Run setup again","","Setup"),
         ("Capture","⌥ ⇧ C","capture-annotate"),("Capture to Pencil (annotate)","⌥ ⇧ A","capture-pencil"),("Capture modes","","capture-modes"),("Capture workspace","","capture-workspace"),
+        ("MogCap style: Omarchy","","mogcap-style-omarchy"),("MogCap style: MogNet","","mogcap-style-mognet"),("Toggle MogCap style","","mogcap-style-toggle"),
+        ("MogCap palette: Pistachio","","mogcap-palette-pistachio"),("MogCap palette: Post","","mogcap-palette-post"),("MogCap palette: Ivalice","","mogcap-palette-ivalice"),
+        ("Set capture hotkey…","","capture-hotkey"),
         ("Cycle wallpaper","⌥ ⌃ Space","cycle-wallpaper"),("Show or hide the bar","⌥ ⇧ Space","toggle-bar"),("Start screensaver","","start-screensaver"),
         ("Clipboard history","⌥ ⌃ V","Clipboard"),("Plugin Store","","Plugin Store"),("Toggle Do Not Disturb","⌥ ⇧ D","toggle-dnd"),
         ("Replay notifications","⌥ ⇧ N","replay-notifications"),("Voice dictation","⌥ ⇧ X","voice-dictation"),
@@ -122,6 +125,7 @@ struct ShellPanel: View {
             }
             if name == "Command palette" { EmptyView() }
             else if name == "Linux GUI app" { GuiAppLauncherPanel(wm:wm) }
+            else if name == "Lock Setup" { LockSetupPanel(wm: wm) }
             else if name == "Keybindings" {
                 KeybindingsSheet(wm: wm)
             } else {
@@ -143,7 +147,7 @@ struct ShellPanel: View {
                                 }.foregroundStyle(Color(i == selected ? t.accent : t.fg)).id(choice.id)
                             }
                         }
-                    }.frame(height:CGFloat(min(11,choices.count)*32)).onChange(of:selected) { if choices.indices.contains(selected) { scroll.scrollTo(choices[selected].id) } }
+                    }.frame(height:CGFloat(min(11,choices.count)*32)).scrollClipDisabled(false).clipped().onChange(of:selected) { if choices.indices.contains(selected) { scroll.scrollTo(choices[selected].id) } }
                 }
             }
         }.onAppear { if name == "Themes" { selected = Theme.all.firstIndex { $0.id == wm.theme.id } ?? 0 } }
@@ -196,9 +200,6 @@ struct SettingsForm: View {
     @AppStorage(ClipboardHistory.persistPreferenceKey) private var persistClipboard = false
     @State private var site = ""
     @State private var message = ""
-    @State private var newPIN = ""
-    @State private var confirmPIN = ""
-    @State private var pinMessage = ""
     private var t: Theme { wm.theme }
     private func lockBinding<V>(_ path: WritableKeyPath<LockConfig, V?>, default fallback: V) -> Binding<V> {
         Binding(get: { wm.config.lock?[keyPath: path] ?? fallback },
@@ -241,6 +242,27 @@ struct SettingsForm: View {
                 Toggle("Host stats",isOn:Binding(get:{ wm.widgets.telemetryEnabled },set:{ wm.widgets.setTelemetryEnabled($0) }))
                 Toggle("Agents pill",isOn:Binding(get:{ wm.agentUsage.enabled },set:{ wm.agentUsage.setEnabled($0) }))
                     .accessibilityIdentifier("settings-agents-pill")
+                Text("MogCap style")
+                SharpChoice(title: "MogCap style", theme: t,
+                            options: MogCapStyle.allCases.map { (label: $0.title, value: $0) },
+                            selection: Binding(
+                    get: { wm.mogCap.style },
+                    set: { wm.mogCap.setStyle($0) }
+                ))
+                .accessibilityIdentifier("settings-mogcap-style")
+                Text("MogNet palette")
+                SharpChoice(title: "MogNet palette", theme: t,
+                            options: MogCapMogNetPalette.allCases.map { (label: $0.title, value: $0) },
+                            selection: Binding(
+                    get: { wm.mogCap.mogNetPalette },
+                    set: { wm.mogCap.setMogNetPalette($0) }
+                ))
+                .accessibilityIdentifier("settings-mogcap-palette")
+                Button("Set capture hotkey (\(wm.mogCap.hotkey.displayTitle))…") {
+                    wm.dismiss()
+                    wm.mogCap.openHotkeyPicker()
+                }
+                .accessibilityIdentifier("settings-mogcap-hotkey")
                 Button("Cycle wallpaper") { wm.run("cycle-wallpaper") }
                 Text("Idle screensaver")
                 SharpChoice(title: "Idle screensaver", theme: t,
@@ -403,6 +425,8 @@ struct SettingsForm: View {
                                 }
                             }
                         }
+                        .scrollClipDisabled(false)
+                        .clipped()
                     }
                     .padding(.vertical, 2)
                 }
@@ -458,6 +482,8 @@ struct SettingsForm: View {
                             .textSelection(.enabled)
                             .accessibilityIdentifier("settings-generated-public-key")
                     }
+                    .scrollClipDisabled(false)
+                    .clipped()
                     HStack(spacing: 12) {
                         Button("Copy public key") {
                             AppPasteboard.board.string = publicKey
@@ -528,33 +554,8 @@ struct SettingsForm: View {
                     do { try wm.saveConfig(); message = "Web app pinned"; site = "" } catch { message = error.localizedDescription }
                 }
             }
-            SettingsGroup("Lock", theme: t) {
-                Text(LockPINPolicy.status(wm.config.lock)).foregroundStyle(Color(t.fgMuted)).accessibilityIdentifier("settings-lock-status")
-                Text("Lock after idle")
-                SharpChoice(title: "Lock after idle", theme: t,
-                            options: [("Never", 0), ("1 min", 1), ("5 min", 5), ("15 min", 15), ("30 min", 30)],
-                            selection: lockBinding(\.afterMinutes, default: 0))
-                Toggle("Unlock with Face ID / Touch ID", isOn: lockBinding(\.biometric, default: true))
-                    .disabled(!LockController.biometricAvailable)
-                Toggle("Lock when the screensaver wakes", isOn: lockBinding(\.lockOnScreensaverWake, default: false))
-                SecureField(wm.config.lock?.pinConfigured == true ? "New PIN (4-12 digits)" : "PIN (4-12 digits)", text: $newPIN)
-                    .keyboardType(.asciiCapable).textContentType(.oneTimeCode).accessibilityIdentifier("settings-lock-pin").hardwareKeyboardQuiet()
-                SecureField("Repeat PIN", text: $confirmPIN)
-                    .keyboardType(.asciiCapable).textContentType(.oneTimeCode).accessibilityIdentifier("settings-lock-pin-confirm").hardwareKeyboardQuiet()
-                HStack(spacing: 8) {
-                    Button(wm.config.lock?.pinConfigured == true ? "Change PIN" : "Set PIN") {
-                        if let problem = LockPINPolicy.problem(pin: newPIN, confirm: confirmPIN) { pinMessage = problem; return }
-                        wm.lock.setPIN(newPIN)
-                        newPIN = ""; confirmPIN = ""
-                        pinMessage = "PIN saved"
-                    }.accessibilityIdentifier("settings-lock-set")
-                    if wm.config.lock?.pinConfigured == true {
-                        Button("Clear PIN") { wm.lock.setPIN(""); newPIN = ""; confirmPIN = ""; pinMessage = "PIN cleared" }
-                            .accessibilityIdentifier("settings-lock-clear")
-                    }
-                    Button("Lock now") { wm.dismiss(); wm.run("lock") }
-                }
-                if !pinMessage.isEmpty { Text(pinMessage).foregroundStyle(Color(t.fgMuted)) }
+            SettingsGroup("Lock & Security", theme: t) {
+                LockSecurityControls(wm: wm, includeScreensaver: false)
             }
             SettingsGroup("About", theme: t) { Text("OPad · MIT"); Text("Terminal by SwiftTerm. SSH by Citadel. Stock palettes from Omarchy.") }
             if !message.isEmpty { Text(message).foregroundStyle(Color(t.accent)) }
@@ -1237,6 +1238,225 @@ private struct UniversalClipboardSettingsSection: View {
             }
         } catch {
             feedback = error.localizedDescription
+        }
+    }
+}
+
+
+/// Standalone Omarchy Lock & Security modal (`panel: "Lock Setup"`), reachable via `opad-ctl action setup-lock`,
+/// Omarchy Menu → Setup → Security, or Command Palette — so users and agents never have to navigate Settings.
+struct LockSetupPanel: View {
+    @ObservedObject var wm: WindowManager
+    private var t: Theme { wm.theme }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                LockSecurityControls(wm: wm, includeScreensaver: true)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(t.bg))
+        .toggleStyle(SharpToggleStyle(theme: t))
+        .buttonStyle(SharpButtonStyle(theme: t))
+        .textFieldStyle(SharpFieldStyle(theme: t))
+        .font(StockAppearance.font(size: 13))
+        .foregroundStyle(Color(t.fg))
+        .tint(Color(t.accent))
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .accessibilityIdentifier("lock-setup-panel")
+    }
+}
+
+/// Shared Omarchy 4.6 lock & security controls (Password or PIN in Keychain, Face ID / Touch ID, lock on sleep/reopen,
+/// idle lock, screensaver). Used by both `LockSetupPanel` and `SettingsForm`.
+struct LockSecurityControls: View {
+    @ObservedObject var wm: WindowManager
+    let includeScreensaver: Bool
+    @AppStorage(ScreensaverState.preferenceKey) private var screensaverIdleSeconds = ScreensaverState.defaultIdleSeconds
+    @State private var mode: LockCredentialKind = .password
+    @State private var currentSecret = ""
+    @State private var newSecret = ""
+    @State private var confirmSecret = ""
+    @State private var statusMessage = ""
+    @State private var verifyingOwner = false
+    private var t: Theme { wm.theme }
+
+    private var activeKind: LockCredentialKind { wm.lock.activeCredentialKind }
+    private var hasCredential: Bool { activeKind != .none }
+
+    private func lockBinding<V>(_ path: WritableKeyPath<LockConfig, V?>, default fallback: V) -> Binding<V> {
+        Binding(
+            get: { wm.config.lock?[keyPath: path] ?? fallback },
+            set: { value in
+                var lock = wm.config.lock ?? LockConfig()
+                lock[keyPath: path] = value
+                wm.config.lock = lock
+                try? wm.saveConfig()
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(LockPINPolicy.status(wm.config.lock))
+                .foregroundStyle(Color(t.fgMuted))
+                .accessibilityIdentifier("settings-lock-status")
+
+            Text("Credential type")
+            SharpChoice(
+                title: "Credential type",
+                theme: t,
+                options: [("Password", LockCredentialKind.password), ("PIN", LockCredentialKind.pin)],
+                selection: $mode
+            )
+
+            if hasCredential {
+                SecureField(
+                    activeKind == .password ? "Current password (or leave blank for \(wm.lock.biometricLabel))" : "Current PIN (or leave blank for \(wm.lock.biometricLabel))",
+                    text: $currentSecret
+                )
+                .keyboardType(.asciiCapable)
+                .textContentType(.oneTimeCode)
+                .accessibilityIdentifier("settings-lock-current")
+                .hardwareKeyboardQuiet()
+            }
+
+            SecureField(
+                mode == .password
+                    ? (hasCredential ? "New password (4+ chars)" : "Password (4+ chars)")
+                    : (hasCredential ? "New PIN (4-12 digits)" : "PIN (4-12 digits)"),
+                text: $newSecret
+            )
+            .keyboardType(.asciiCapable)
+            .textContentType(.oneTimeCode)
+            .accessibilityIdentifier("settings-lock-pin")
+            .hardwareKeyboardQuiet()
+
+            SecureField(mode == .password ? "Repeat password" : "Repeat PIN", text: $confirmSecret)
+                .keyboardType(.asciiCapable)
+                .textContentType(.oneTimeCode)
+                .accessibilityIdentifier("settings-lock-pin-confirm")
+                .hardwareKeyboardQuiet()
+
+            HStack(spacing: 8) {
+                Button(hasCredential ? (mode == .password ? "Change Password" : "Change PIN") : (mode == .password ? "Set Password" : "Set PIN")) {
+                    saveCredential()
+                }
+                .disabled(verifyingOwner)
+                .accessibilityIdentifier("settings-lock-set")
+
+                if hasCredential {
+                    Button(activeKind == .password ? "Clear Password" : "Clear PIN") {
+                        clearExistingCredential()
+                    }
+                    .disabled(verifyingOwner)
+                    .accessibilityIdentifier("settings-lock-clear")
+                }
+
+                Button("Lock now") { wm.dismiss(); wm.run("lock") }
+            }
+
+            if !statusMessage.isEmpty {
+                Text(statusMessage).foregroundStyle(Color(t.accent))
+            }
+
+            Toggle("Unlock with \(wm.lock.biometricLabel)", isOn: lockBinding(\.biometric, default: true))
+                .disabled(!LockController.biometricAvailable)
+
+            Text("Lock on sleep / reopen")
+            SharpChoice(
+                title: "Lock on sleep / reopen",
+                theme: t,
+                options: LockReopenPolicy.allCases.map { ($0.label, $0) },
+                selection: lockBinding(\.lockOnReopen, default: .never)
+            )
+
+            Text("Lock after idle")
+            SharpChoice(
+                title: "Lock after idle",
+                theme: t,
+                options: [("Never", 0), ("1 min", 1), ("5 min", 5), ("15 min", 15), ("30 min", 30)],
+                selection: lockBinding(\.afterMinutes, default: 0)
+            )
+
+            if includeScreensaver {
+                Text("Screensaver after idle")
+                SharpChoice(
+                    title: "Screensaver after idle",
+                    theme: t,
+                    options: [("Off", 0), ("1 min", 60), ("2.5 min", 150), ("5 min", 300), ("10 min", 600)],
+                    selection: Binding(
+                        get: { screensaverIdleSeconds },
+                        set: { value in
+                            screensaverIdleSeconds = value
+                            wm.screensaver.reloadPreference()
+                        }
+                    )
+                )
+            }
+
+            Toggle("Lock when the screensaver wakes", isOn: lockBinding(\.lockOnScreensaverWake, default: false))
+
+            Text("Stored in iOS Keychain (never written to config.json).")
+                .foregroundStyle(Color(t.fgMuted))
+        }
+        .onAppear {
+            if activeKind == .pin { mode = .pin } else { mode = .password }
+        }
+    }
+
+    private func requireOwnerAuthThen(_ action: @escaping @MainActor () -> Void) {
+        guard hasCredential else { action(); return }
+        if !currentSecret.isEmpty {
+            if wm.lock.verifyCurrentCredential(currentSecret) {
+                action()
+            } else {
+                statusMessage = activeKind == .password ? "Current password is incorrect" : "Current PIN is incorrect"
+            }
+            return
+        }
+        guard LockController.biometricAvailable else {
+            statusMessage = activeKind == .password ? "Enter your current password first" : "Enter your current PIN first"
+            return
+        }
+        verifyingOwner = true
+        wm.lock.authenticateOwnerWithBiometrics { ok in
+            verifyingOwner = false
+            if ok { action() } else { statusMessage = "Verification cancelled" }
+        }
+    }
+
+    private func saveCredential() {
+        let problem = mode == .password
+            ? LockPasswordPolicy.problem(password: newSecret, confirm: confirmSecret)
+            : LockPINPolicy.problem(pin: newSecret, confirm: confirmSecret)
+        if let problem { statusMessage = problem; return }
+        let secretToSave = newSecret
+        let chosenMode = mode
+        requireOwnerAuthThen {
+            if chosenMode == .password {
+                wm.lock.setPassword(secretToSave)
+                statusMessage = "Password saved"
+            } else {
+                wm.lock.setPIN(secretToSave)
+                statusMessage = "PIN saved"
+            }
+            currentSecret = ""
+            newSecret = ""
+            confirmSecret = ""
+        }
+    }
+
+    private func clearExistingCredential() {
+        requireOwnerAuthThen {
+            wm.lock.clearCredential()
+            currentSecret = ""
+            newSecret = ""
+            confirmSecret = ""
+            statusMessage = "Lock credential cleared"
         }
     }
 }

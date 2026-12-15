@@ -66,6 +66,12 @@ enum BarGlyph {
     static var clipboardPush: String { g(0xF0C57) }
     static var tileActions: String { g(0xF13B8) }
     static var recordDot: String { g(0xF044A) }
+    static var camera: String { g(0xF0100) }
+    static var eraser: String { g(0xF01FE) }
+    static var undo: String { g(0xF054C) }
+    static var crop: String { g(0xF019E) }
+    static var play: String { g(0xF040A) }
+    static var pause: String { g(0xF03E4) }
     /// Workspace layout glyphs: a square tiles, a circle scrolls, a triangle floats.
     static var layoutTiling: String { g(0xF14FB) }
     static var layoutScrolling: String { g(0xF0765) }

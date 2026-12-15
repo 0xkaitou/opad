@@ -1041,6 +1041,7 @@ struct TileChromeButton: ButtonStyle {
                 .opacity(TileChromeButton.opacity(enabled: enabled))
                 .frame(minWidth:24,minHeight:24)
                 .background(inside || configuration.isPressed ? Color(hover) : .clear)
+                .clipped()
                 .contentShape(Rectangle())
                 .hoverEffectDisabled(true).focusEffectDisabled(true)
                 .onHover { value in

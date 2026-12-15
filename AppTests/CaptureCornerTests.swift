@@ -204,7 +204,7 @@ final class CaptureCornerTests: XCTestCase {
     func testTheModeListListsHostModesOnlyWithAHostCommand() {
         let wm = WindowManager(storage: dir)
         wm.run("capture-modes")
-        XCTAssertEqual(wm.capturePreview.picker?.modes, [.window, .full, .screenRecord])
+        XCTAssertEqual(wm.capturePreview.picker?.modes, [.window, .full, .long, .screenRecord])
         wm.captureModeKey(.down)
         XCTAssertEqual(wm.capturePreview.picker?.current, .full)
         wm.captureModeKey(.letter("R"))
